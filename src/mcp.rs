@@ -43,6 +43,8 @@ pub struct Connection {
     server: Server,
     link: Link,
     next_id: u64,
+    /// False from the moment something is asked until its answer has come.
+    sound: bool,
 }
 
 impl Connection {
@@ -76,6 +78,7 @@ impl Connection {
             server: server.clone(),
             link,
             next_id: 0,
+            sound: true,
         };
         let hello = json!({
             "protocolVersion": PROTOCOL,
@@ -91,7 +94,18 @@ impl Connection {
         Ok(connection)
     }
 
+    /// Whether it can be used again. A server that answered with an error still can.
+    pub fn is_sound(&self) -> bool {
+        self.sound
+    }
+
     pub async fn tools(&mut self) -> Result<Vec<Tool>> {
+        tokio::time::timeout(START, self.list())
+            .await
+            .context(to_model::SERVER_SLOW_LIST)?
+    }
+
+    async fn list(&mut self) -> Result<Vec<Tool>> {
         let mut tools = Vec::new();
         let mut params = json!({});
         loop {
@@ -128,11 +142,18 @@ impl Connection {
     }
 
     async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.sound = false;
+        let reply = self.reply(method, params).await?;
+        self.sound = true;
+        result(reply)
+    }
+
+    async fn reply(&mut self, method: &str, params: Value) -> Result<Value> {
         self.next_id += 1;
         let id = self.next_id;
         let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         if let Some(reply) = self.send(&message).await? {
-            return result(reply);
+            return Ok(reply);
         }
         let Link::Process { lines, .. } = &mut self.link else {
             bail!(to_model::SERVER_SILENT);
@@ -140,7 +161,7 @@ impl Connection {
         while let Some(line) = lines.next_line().await? {
             match serde_json::from_str::<Value>(&line) {
                 Ok(reply) if reply["id"] == id && reply["method"].is_null() => {
-                    return result(reply);
+                    return Ok(reply);
                 }
                 _ => {}
             }

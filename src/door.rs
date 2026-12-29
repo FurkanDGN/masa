@@ -1,14 +1,14 @@
-//! `masa kapi`: the one MCP server every agent starts with. Six small tools stand in for
+//! `masa kapi`: the one MCP server every agent starts with. A few small tools stand in for
 //! hundreds, and everything that leaves the project folder passes the user first.
 use crate::permits::Permit;
 use crate::texts::{to_model, to_user};
 use crate::{
-    agents::search_path,
+    agents::{Group, search_path},
     alarm::{self, Alarm},
     approval::{self, Question},
     catalog::{self, Catalog, Server},
     icons, login,
-    mcp::Connection,
+    mcp::{Connection, Tool},
     model::Provider,
     store::Store,
     watch::{self, Watch},
@@ -18,11 +18,18 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    process::Stdio,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::Command,
+    signal::unix::{SignalKind, signal},
+    task::JoinSet,
 };
 
 const OUTPUT: usize = 8000;
@@ -87,8 +94,13 @@ pub struct Door {
     agent: String,
     /// Another agent does the work; this one may only look.
     pub reads: bool,
-    open: HashMap<String, Connection>,
+    open: Mutex<HashMap<String, Slot>>,
+    /// What commands left running; it ends together with the door.
+    left: Mutex<Vec<Group>>,
 }
+
+/// Calls to one server wait for each other, calls to different ones do not.
+type Slot = Arc<tokio::sync::Mutex<Option<Connection>>>;
 
 impl Door {
     pub fn new(root: PathBuf, folder: PathBuf, job: String, agent: String) -> Self {
@@ -98,7 +110,8 @@ impl Door {
             job,
             agent,
             reads: false,
-            open: HashMap::new(),
+            open: Default::default(),
+            left: Default::default(),
         }
     }
 
@@ -114,25 +127,44 @@ impl Door {
         Ok(door)
     }
 
-    pub async fn serve(mut self) -> Result<()> {
+    /// Answers side by side, so a long command does not hold up the rest.
+    pub async fn serve(self) -> Result<()> {
+        let door = Arc::new(self);
         let mut lines = BufReader::new(tokio::io::stdin()).lines();
         let mut out = tokio::io::stdout();
-        while let Some(line) = lines.next_line().await? {
+        let mut end = signal(SignalKind::terminate())?;
+        let mut working = JoinSet::new();
+        loop {
+            let line = tokio::select! {
+                line = lines.next_line() => line?,
+                Some(reply) = working.join_next() => {
+                    let reply: Value = reply?;
+                    out.write_all(format!("{reply}\n").as_bytes()).await?;
+                    out.flush().await?;
+                    continue;
+                }
+                _ = end.recv() => None,
+            };
+            let Some(line) = line else {
+                break;
+            };
             let Ok(message) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
             if message["id"].is_null() || message["method"].is_null() {
                 continue;
             }
-            let result = self.reply(&message).await;
-            let reply = json!({ "jsonrpc": "2.0", "id": message["id"], "result": result });
-            out.write_all(format!("{reply}\n").as_bytes()).await?;
-            out.flush().await?;
+            let door = door.clone();
+            working.spawn(async move {
+                let result = door.reply(&message).await;
+                json!({ "jsonrpc": "2.0", "id": message["id"], "result": result })
+            });
         }
+        working.shutdown().await;
         Ok(())
     }
 
-    async fn reply(&mut self, message: &Value) -> Value {
+    async fn reply(&self, message: &Value) -> Value {
         let params = &message["params"];
         match message["method"].as_str() {
             Some("initialize") => json!({
@@ -183,7 +215,7 @@ impl Door {
         }
     }
 
-    pub async fn call(&mut self, tool: &str, input: &Value) -> Result<String> {
+    pub async fn call(&self, tool: &str, input: &Value) -> Result<String> {
         let text = |name: &str| input[name].as_str().unwrap_or_default().trim().to_string();
         match tool {
             "bul" => Ok(Catalog::load(&self.root).search(&text("ne"))),
@@ -227,7 +259,7 @@ impl Door {
         let agent = Provider::ALL.into_iter().find(|p| p.name() == self.agent);
         let agent = agent.filter(|_| !self.job.is_empty() && self.job != "takip");
         let mut watch = Watch {
-            id: crate::model::now_millis().to_string(),
+            id: stamp().to_string(),
             job: self.job.clone(),
             agent: agent.context(to_model::WATCH_NOT_HERE)?,
             reason: text("neden").unwrap_or_default(),
@@ -265,7 +297,7 @@ impl Door {
         Ok(to_model::watch_set(&watch.id, first))
     }
 
-    async fn open(&mut self, name: &str) -> Result<String> {
+    async fn open(&self, name: &str) -> Result<String> {
         let mut catalog = Catalog::load(&self.root);
         if name == "alarmlar" {
             let alarms = alarm::known(&self.root);
@@ -308,8 +340,8 @@ impl Door {
             Some((server, tool)) => (server, Some(tool)),
             None => (name, None),
         };
-        let tools = self.connection(&catalog, server).await?.tools().await?;
-        catalog.save_tools(server, tools.clone())?;
+        let tools = self.ask_tools(&catalog, server).await?;
+        catalog.save_tools(server, tools.clone()).ok();
         match tool {
             Some(tool) => {
                 let tool = tools.iter().find(|t| t.name == tool);
@@ -368,20 +400,38 @@ impl Door {
         self.fit(parts.join("\n\n"))
     }
 
-    async fn connection(&mut self, catalog: &Catalog, name: &str) -> Result<&mut Connection> {
-        if !self.open.contains_key(name) {
-            let server = catalog
-                .servers
-                .get(name)
-                .with_context(|| to_model::nothing_named(name))?;
-            let connection = connect(&self.root, name, server).await?;
-            self.open.insert(name.into(), connection);
+    fn slot(&self, server: &str) -> Slot {
+        let mut open = self.open.lock().unwrap();
+        open.entry(server.into()).or_default().clone()
+    }
+
+    async fn connection<'a>(
+        &self,
+        slot: &'a mut Option<Connection>,
+        catalog: &Catalog,
+        name: &str,
+    ) -> Result<&'a mut Connection> {
+        if slot.is_none() {
+            let server = catalog.servers.get(name);
+            let server = server.with_context(|| to_model::nothing_named(name))?;
+            *slot = Some(connect(&self.root, name, server).await?);
         }
-        self.open.get_mut(name).context(to_model::NOT_CONNECTED)
+        slot.as_mut().context(to_model::NOT_CONNECTED)
+    }
+
+    async fn ask_tools(&self, catalog: &Catalog, server: &str) -> Result<Vec<Tool>> {
+        let slot = self.slot(server);
+        let mut slot = slot.lock().await;
+        let connection = self.connection(&mut slot, catalog, server).await?;
+        let tools = connection.tools().await;
+        if !connection.is_sound() {
+            *slot = None;
+        }
+        tools
     }
 
     async fn use_tool(
-        &mut self,
+        &self,
         server: &str,
         tool: &str,
         input: Value,
@@ -389,8 +439,8 @@ impl Door {
     ) -> Result<String> {
         let mut catalog = Catalog::load(&self.root);
         if !catalog.tools.contains_key(server) {
-            let tools = self.connection(&catalog, server).await?.tools().await?;
-            catalog.save_tools(server, tools)?;
+            let tools = self.ask_tools(&catalog, server).await?;
+            catalog.save_tools(server, tools).ok();
         }
         let known = catalog.tools[server].iter().find(|t| t.name == tool);
         let known = known.with_context(|| to_model::not_in_server(server, tool))?;
@@ -402,13 +452,12 @@ impl Door {
             )
             .await?;
         }
-        let result = self
-            .connection(&catalog, server)
-            .await?
-            .call(tool, input)
-            .await;
-        if result.is_err() {
-            self.open.remove(server);
+        let slot = self.slot(server);
+        let mut slot = slot.lock().await;
+        let connection = self.connection(&mut slot, &catalog, server).await?;
+        let result = connection.call(tool, input).await;
+        if !connection.is_sound() {
+            *slot = None;
         }
         result
     }
@@ -421,16 +470,23 @@ impl Door {
             self.permit(reason, command.into(), Permit::Command(command.into()))
                 .await?;
         }
-        let output = Command::new("/bin/zsh")
+        let child = Command::new("/bin/zsh")
             .args(["-c", command])
             .current_dir(&self.folder)
             .env("PATH", search_path())
-            .stdin(std::process::Stdio::null())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
             .kill_on_drop(true)
-            .output();
-        let output = tokio::time::timeout(COMMAND, output)
+            .spawn()?;
+        let group = child.id().map(|id| Group(id as i32));
+        let output = tokio::time::timeout(COMMAND, child.wait_with_output())
             .await
             .context(to_model::COMMAND_TOO_LONG)??;
+        if let Some(group) = group.filter(Group::is_alive) {
+            self.left.lock().unwrap().push(group);
+        }
         let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
         text.push_str(&String::from_utf8_lossy(&output.stderr));
         if !output.status.success() {
@@ -469,7 +525,7 @@ impl Door {
         }
         let folder = self.root.join("ciktilar");
         std::fs::create_dir_all(&folder)?;
-        let file = folder.join(format!("{}.txt", crate::model::now_millis()));
+        let file = folder.join(format!("{}.txt", stamp()));
         std::fs::write(&file, &text)?;
         let head: String = text.chars().take(OUTPUT / 2).collect();
         let tail: String = text.chars().skip(length - OUTPUT / 2).collect();
@@ -480,6 +536,15 @@ impl Door {
             &tail,
         ))
     }
+}
+
+/// The time in milliseconds, never the same twice.
+fn stamp() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::model::now_millis();
+    let next = |last: u64| Some(now.max(last + 1));
+    let last = LAST.try_update(Ordering::Relaxed, Ordering::Relaxed, next);
+    now.max(last.unwrap_or_default() + 1)
 }
 
 async fn connect(root: &Path, name: &str, server: &Server) -> Result<Connection> {

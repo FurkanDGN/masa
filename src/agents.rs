@@ -314,6 +314,13 @@ impl Agents {
 /// Stops the agent and everything it started.
 pub struct Group(pub i32);
 
+impl Group {
+    pub fn is_alive(&self) -> bool {
+        // SAFETY: signal 0 only asks whether the group is there.
+        unsafe { libc::kill(-self.0, 0) == 0 }
+    }
+}
+
 impl Drop for Group {
     fn drop(&mut self) {
         // SAFETY: signals only the process group created for this agent.

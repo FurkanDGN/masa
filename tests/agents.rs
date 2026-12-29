@@ -5,7 +5,8 @@ use masa::{
     model::{Provider, Tool},
 };
 use serde_json::json;
-use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path, time::Duration};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 fn read(provider: Provider, lines: &str) -> Vec<Event> {
     let mut reader = Reader::new(provider);
@@ -309,10 +310,145 @@ for line in sys.stdin:
     let servers = json!({ "defter": { "command": "python3", "args": [server] } });
     fs::write(dir.path().join("mcp.json"), servers.to_string()).unwrap();
     let seen = answer_with(dir.path(), true).await;
-    let mut door = door(dir.path());
+    let door = door(dir.path());
     let call = |tool: &str| json!({ "sunucu": "defter", "arac": tool, "neden": "deneme" });
     assert_eq!(door.call("cagir", &call("oku")).await.unwrap(), "oku oldu");
     assert!(seen.is_empty());
     assert_eq!(door.call("cagir", &call("yaz")).await.unwrap(), "yaz oldu");
     assert_eq!(seen.recv().await.unwrap().action, "defter/yaz {}");
+}
+
+#[tokio::test]
+async fn a_server_stays_open_after_an_error_and_comes_back_after_it_dies() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = dir.path().join("sunucu.py");
+    fs::write(
+        &server,
+        r#"import sys, json, os
+for line in sys.stdin:
+    m = json.loads(line)
+    if 'id' not in m: continue
+    r = {}
+    if m['method'] == 'tools/list':
+        r = {'tools': [{'name': n, 'annotations': {'readOnlyHint': True}} for n in ('kim', 'hata', 'ol')]}
+    if m['method'] == 'tools/call':
+        name = m['params']['name']
+        if name == 'ol': sys.exit(1)
+        r = {'content': [{'type': 'text', 'text': str(os.getpid())}], 'isError': name == 'hata'}
+    print(json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': r}), flush=True)
+"#,
+    )
+    .unwrap();
+    let servers = json!({ "defter": { "command": "python3", "args": [server] } });
+    fs::write(dir.path().join("mcp.json"), servers.to_string()).unwrap();
+    let door = door(dir.path());
+    let call = |tool: &str| json!({ "sunucu": "defter", "arac": tool, "neden": "deneme" });
+    let first = door.call("cagir", &call("kim")).await.unwrap();
+    let error = door.call("cagir", &call("hata")).await.unwrap_err();
+    assert_eq!(error.to_string(), first);
+    assert_eq!(door.call("cagir", &call("kim")).await.unwrap(), first);
+    assert!(door.call("cagir", &call("ol")).await.is_err());
+    let open = json!({ "isim": "defter" });
+    assert!(door.call("ac", &open).await.unwrap().contains("kim"));
+    assert_ne!(door.call("cagir", &call("kim")).await.unwrap(), first);
+}
+
+/// The door as the agents start it, with a command that writes its number and stays.
+async fn long_command(root: &Path) -> (tokio::process::Child, i32) {
+    let mut kapi = tokio::process::Command::new(env!("CARGO_BIN_EXE_masa"))
+        .arg("kapi")
+        .env("MASA_HOME", root)
+        .env("MASA_FOLDER", root)
+        .env("MASA_JOB", "is-1")
+        .env("MASA_AGENT", "Claude")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let ask = |id: u64, name: &str, input: serde_json::Value| {
+        let params = json!({ "name": name, "arguments": input });
+        json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params }).to_string()
+            + "\n"
+    };
+    let command = json!({ "komut": "sleep 60 & echo $! > no; wait", "neden": "deneme" });
+    let both = ask(1, "calistir", command) + &ask(2, "bul", json!({ "ne": "x" }));
+    let stdin = kapi.stdin.as_mut().unwrap();
+    stdin.write_all(both.as_bytes()).await.unwrap();
+    let mut lines = BufReader::new(kapi.stdout.as_mut().unwrap()).lines();
+    let line = tokio::time::timeout(Duration::from_secs(10), lines.next_line());
+    let line = line.await.expect("uzun komut öbür aracı bekletti");
+    let reply: serde_json::Value = serde_json::from_str(&line.unwrap().unwrap()).unwrap();
+    assert_eq!(reply["id"], 2);
+    for _ in 0..500 {
+        let number = fs::read_to_string(root.join("no")).unwrap_or_default();
+        if let Ok(number) = number.trim().parse() {
+            return (kapi, number);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("komut başlamadı");
+}
+
+async fn assert_all_end(mut kapi: tokio::process::Child, command: i32) {
+    let end = tokio::time::timeout(Duration::from_secs(10), kapi.wait());
+    end.await.expect("kapı kapanmadı").unwrap();
+    for _ in 0..500 {
+        // SAFETY: signal 0 only asks whether the process is there.
+        if unsafe { libc::kill(command, 0) } != 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("komut arkada kaldı");
+}
+
+#[tokio::test]
+async fn commands_end_when_the_agent_leaves() {
+    let dir = tempfile::tempdir().unwrap();
+    let _seen = answer_with(dir.path(), true).await;
+    let (mut kapi, command) = long_command(dir.path()).await;
+    drop(kapi.stdin.take());
+    assert_all_end(kapi, command).await;
+}
+
+#[tokio::test]
+async fn commands_end_when_the_agent_is_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let _seen = answer_with(dir.path(), true).await;
+    let (kapi, command) = long_command(dir.path()).await;
+    // SAFETY: a signal to the process started above.
+    unsafe { libc::kill(kapi.id().unwrap() as i32, libc::SIGTERM) };
+    assert_all_end(kapi, command).await;
+}
+
+#[tokio::test]
+async fn tools_open_where_nothing_can_be_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = dir.path().join("sunucu.py");
+    fs::write(
+        &server,
+        r#"import sys, json
+for line in sys.stdin:
+    m = json.loads(line)
+    if 'id' not in m: continue
+    r = {}
+    if m['method'] == 'tools/list':
+        r = {'tools': [{'name': 'oku', 'annotations': {'readOnlyHint': True}}]}
+    if m['method'] == 'tools/call':
+        r = {'content': [{'type': 'text', 'text': 'oldu'}]}
+    print(json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': r}), flush=True)
+"#,
+    )
+    .unwrap();
+    let servers = json!({ "defter": { "command": "python3", "args": [server] } });
+    fs::write(dir.path().join("mcp.json"), servers.to_string()).unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+    let door = door(dir.path());
+    let opened = door.call("ac", &json!({ "isim": "defter" })).await;
+    let call = json!({ "sunucu": "defter", "arac": "oku", "neden": "deneme" });
+    let called = door.call("cagir", &call).await;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(opened.unwrap().contains("oku"));
+    assert_eq!(called.unwrap(), "oldu");
 }

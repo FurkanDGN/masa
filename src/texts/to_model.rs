@@ -221,6 +221,7 @@ pub const NO_INPUT: &str = "girdi açılamadı";
 pub const NO_OUTPUT: &str = "çıktı açılamadı";
 pub const SERVER_NO_ADDRESS: &str = "Sunucunun komutu ya da adresi yok";
 pub const SERVER_SLOW_START: &str = "Sunucu bir dakikada açılmadı";
+pub const SERVER_SLOW_LIST: &str = "Sunucu araç listesini bir dakikada vermedi";
 pub const TOOL_TOO_LONG: &str = "Araç 10 dakikada bitmedi";
 pub const SERVER_SILENT: &str = "Sunucu cevap vermedi";
 pub const SERVER_CLOSED: &str = "Sunucu cevap vermeden kapandı";
