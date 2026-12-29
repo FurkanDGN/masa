@@ -1126,7 +1126,12 @@ impl Workspace {
         let root = self.backend.store.root().to_path_buf();
         let watches = watch::all(&root);
         for watch in &watches {
-            let job = self.job(&watch.job).filter(|j| j.trashed_at.is_none());
+            let job = self.job(&watch.job);
+            // Its file could not be read this time; that is no reason to forget the watch.
+            if job.is_none() && self.backend.store.has_job(&watch.job) {
+                continue;
+            }
+            let job = job.filter(|j| j.trashed_at.is_none());
             let Some(busy) = job.map(Job::is_running) else {
                 watch::end(&root, &watch.id);
                 continue;
@@ -1450,6 +1455,13 @@ impl Workspace {
     pub fn restore(&mut self, id: &str, cx: &mut Context<Self>) {
         self.set_trashed(id, None, cx);
         self.settle(id, cx);
+    }
+
+    /// Going on with a job in the trash takes it out of there.
+    fn take_back(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.job(id).is_some_and(|j| j.trashed_at.is_some()) {
+            self.restore(id, cx);
+        }
     }
 
     fn set_trashed(&mut self, id: &str, at: Option<u64>, cx: &mut Context<Self>) {
@@ -2120,6 +2132,7 @@ impl Workspace {
                 id
             }
         };
+        self.take_back(&id, cx);
         let Some(job) = self.job_mut(&id) else {
             return false;
         };
@@ -2148,6 +2161,11 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let notes = notes.await;
             this.update(cx, |this, cx| {
+                // Stopped and gone on with while the notes were looked for.
+                let mut running = this.running.keys();
+                if running.any(|key| key.0 == id && key.1 == turn_ix) {
+                    return;
+                }
                 match notes {
                     Ok(Ok(notes)) => {
                         if let Some(job) = this.job_mut(&id) {
@@ -2442,6 +2460,7 @@ impl Workspace {
         prompt: String,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.take_back(id, cx);
         let models = Provider::ALL.map(|p| (p, self.settings.model(p)));
         let Some(job) = self.job_mut(id) else {
             return false;
@@ -2559,6 +2578,7 @@ impl Workspace {
             self.show_notice(to_user::agent_missing_now(provider), cx);
             return;
         }
+        self.take_back(&key.0, cx);
         let model = self.settings.model(provider);
         // The old session already holds this question, so the agent starts over.
         if let Some(job) = self.job_mut(&key.0) {

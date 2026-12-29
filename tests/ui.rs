@@ -789,8 +789,9 @@ echo '{"type":"item.completed","item":{"id":"i1","type":"command_execution","agg
 #[gpui_kit::test]
 fn a_stopped_agent_hears_that_the_user_did_it(cx: &mut TestAppContext) {
     const HEARS: &str = r#"dir=$(dirname "$0"); cat >> "$dir/duydu"
+[ -e "$dir/ilk" ] && again=1; touch "$dir/ilk"
 echo '{"type":"thread.started","thread_id":"t1"}'
-[ -e "$dir/ilk" ] || { touch "$dir/ilk"; exec sleep 30; }
+[ "$again" ] || exec sleep 30
 echo '{"type":"turn.completed"}'"#;
     let (world, workspace, cx) = open(cx, HEARS, &[Provider::Chatgpt]);
     let id = workspace.update(cx, |w, cx| {
@@ -1186,4 +1187,84 @@ fn pinning_and_sorting_decide_what_comes_first(cx: &mut TestAppContext) {
     workspace.read_with(cx, |w, _| assert_eq!(*w.shelf(), saved));
     cx.simulate_keystrokes("cmd-l cmd-p escape");
     assert_eq!(first("cmd-l down", cx), "armut");
+}
+
+#[gpui_kit::test]
+fn writing_to_a_job_in_the_trash_takes_it_back(cx: &mut TestAppContext) {
+    let (world, workspace, cx) = open(cx, ANSWERS, &[Provider::Chatgpt]);
+    workspace.update(cx, |w, cx| {
+        assert!(w.send("bir".into(), vec![Provider::Chatgpt], cx))
+    });
+    settle(&workspace, cx);
+    let id = workspace.read_with(cx, |w, _| w.jobs()[0].id.clone());
+    cx.update(|window, cx| {
+        workspace.update(cx, |w, cx| {
+            w.trash(&id, window, cx);
+            w.select(Some(id.clone()), window, cx);
+            assert!(w.jobs()[0].trashed_at.is_some());
+            assert!(w.send("iki".into(), vec![Provider::Chatgpt], cx));
+        })
+    });
+    settle(&workspace, cx);
+    let job = world.store.jobs().unwrap().0.remove(0);
+    assert_eq!((job.turns.len(), job.trashed_at), (2, None));
+}
+
+#[gpui_kit::test]
+fn an_answer_that_went_on_before_the_notes_came_starts_once(cx: &mut TestAppContext) {
+    let side = tempfile::tempdir().unwrap();
+    let started = side.path().join("baslayan");
+    let came = side.path().join("notlar");
+    let script = format!("echo x >> '{}'\nexec sleep 30", started.display());
+    let notes = format!(
+        "import time\ntime.sleep(1)\nopen({:?}, 'w').close()\nprint('{{\"records\":[]}}')\n",
+        came.display().to_string()
+    );
+    fs::write(side.path().join("beyin.py"), notes).unwrap();
+    let (_world, workspace, cx) = open(cx, &script, &[Provider::Chatgpt]);
+    workspace.update(cx, |w, cx| {
+        w.settings.vault = Some(side.path().into());
+        assert!(w.send("bir".into(), vec![Provider::Chatgpt], cx));
+        assert!(w.send("iki".into(), vec![Provider::Chatgpt], cx));
+        w.stop("Esc", cx);
+    });
+    let mut after = 0;
+    for _ in 0..1000 {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+        after += usize::from(came.exists());
+        if after > 100 {
+            break;
+        }
+    }
+    assert!(after > 100, "notlar gelmedi");
+    assert_eq!(fs::read_to_string(&started).unwrap().lines().count(), 1);
+    workspace.update(cx, |w, cx| w.stop("Esc", cx));
+}
+
+#[gpui_kit::test]
+fn a_watch_outlives_a_job_file_that_cannot_be_read(cx: &mut TestAppContext) {
+    let (world, workspace, cx) = open(cx, ANSWERS, &[Provider::Chatgpt]);
+    let root = world.store.root();
+    fs::write(root.join("jobs/bozuk.json"), "{").unwrap();
+    for job in ["bozuk", "yok"] {
+        let watch = Watch {
+            id: job.into(),
+            job: job.into(),
+            agent: Provider::Chatgpt,
+            reason: "bak".into(),
+            folder: root.into(),
+            command: None,
+            every: Some(600),
+            at: None,
+            repeat: true,
+            due: u64::MAX,
+            started: false,
+            found: None,
+        };
+        watch.add(root).unwrap();
+    }
+    workspace.update(cx, |w, cx| w.watch(cx));
+    let left: Vec<_> = watch::all(root).into_iter().map(|w| w.job).collect();
+    assert_eq!(left, ["bozuk"]);
 }
