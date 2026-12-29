@@ -1,5 +1,6 @@
 //! Skills and MCP servers, listed only when an agent looks for them.
 use crate::mcp::Tool;
+use crate::store::write_json;
 use crate::texts::{to_model, to_user};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -55,11 +56,21 @@ impl Catalog {
         }
     }
 
+    /// They are known here from now on even when the file cannot be written, as in Gemini's sandbox.
     pub fn save_tools(&mut self, server: &str, tools: Vec<Tool>) -> Result<()> {
-        self.tools.insert(server.into(), tools);
+        self.tools.insert(server.into(), tools.clone());
         let path = self.root.join("araclar.json");
-        fs::write(&path, serde_json::to_vec_pretty(&self.tools)?)
-            .with_context(|| to_user::not_written(&path))
+        // Several doors learn tools at once; each adds to what the others have written.
+        let lock = path.with_extension("lock");
+        let lock = fs::File::options().create(true).append(true).open(&lock);
+        let lock = lock.with_context(|| to_user::not_written(&path))?;
+        lock.lock()?;
+        let known = fs::read(&path).unwrap_or_default();
+        if let Ok(known) = serde_json::from_slice(&known) {
+            self.tools = known;
+            self.tools.insert(server.into(), tools);
+        }
+        write_json(&path, &self.tools)
     }
 
     /// One short line per match, best first.

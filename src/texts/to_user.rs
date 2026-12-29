@@ -168,6 +168,7 @@ pub const WANTS_TO_READ: &str = "Klasör dışındaki bir dosyayı okumak istiyo
 pub const WANTS_TO_WRITE: &str = "Klasör dışındaki bir dosyayı değiştirmek istiyor.";
 pub const WANTS_MORE: &str = "Kendi izninin dışında bir iş yapmak istiyor.";
 pub const DOOR_FAILED: &str = "İzin kapısı açılamadı. Masa'yı kapatıp yeniden aç.";
+pub const ALREADY_OPEN: &str = "Masa zaten açık. Yanında bir tane daha denemek için ayrı klasör ver: MASA_HOME=~/masa-deneme cargo run";
 pub const SOCKET_FAILED: &str = "izin kapısı açılamadı";
 pub const EMPTY_QUESTION: &str = "boş soru";
 

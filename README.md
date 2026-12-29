@@ -8,7 +8,7 @@ Claude, ChatGPT ve Gemini'yi tek pencerede, aynı işin üstünde çalıştıran
 ./kur.sh
 ```
 
-Derler, `~/Applications/Masa.app` olarak kurar ve Mac açılınca başlatır. Geliştirirken `cargo run` yeter.
+Derler, `~/Applications/Masa.app` olarak kurar ve Mac açılınca başlatır. Geliştirirken `cargo run` yeter; kurulu Masa açıksa ayrı klasör ister: `MASA_HOME=~/masa-deneme cargo run`.
 
 Cevapları `claude`, `codex` (ChatGPT uygulamasının içinde) ve `agy` programları verir; Masa onları arkada, kendi aboneliklerinle çalıştırır. API anahtarı yoktur. Programlardan biri yoksa öbürleri çalışmaya devam eder.
 
@@ -23,7 +23,7 @@ Ortak notlar [Beyin](https://github.com/avenoxai/avenoxbeyin)'den gelir. Kuruluy
 - **Metinler:** Modele giden her şey `src/texts/to_model.rs` içinde (çizim kuralları `assets/cizim.md`), ekranda görünen her yazı `src/texts/to_user.rs` içinde. Başka dosyaya metin yazılmaz.
 - **Düzen:** Alanlar projeleri, projeler sohbetleri tutar (`src/shelf.rs`). Sohbet klasörüne göre yerleşir; elle taşıdığın yerinde kalır. Fareyle sürüklenir ya da ⌘L ile açıp klavyeyle taşınır.
 - **Oturum:** Her ajan kendi oturumunu sürdürür, ona yalnız görmediği kısım gönderilir (`Job::news`, `src/model.rs`).
-- **Kapı:** Ajanlar bütün skill ve MCP'leri değil, dört küçük aracı görür: `bul`, `ac`, `cagir`, `calistir` (`src/door.rs`). Gerisini ihtiyaç oldukça açarlar.
+- **Kapı:** Ajanlar bütün skill ve MCP'leri değil, beş küçük aracı görür: `bul`, `ac`, `cagir`, `calistir`, `izle` (`src/door.rs`). Gerisini ihtiyaç oldukça açarlar.
 - **İzin:** Ajan işin klasöründe serbesttir. Gönderme, silme ve klasör dışı işler kapıdan geçer. Masa bunlara kendisi izin verir; ayarlardaki "Önce bana sor" açıksa sana sorulur. Pencere kapalıysa ve maskot kendi başına çalışırken cevap hayırdır.
 - **Ekler:** Resim ve dosyalar yapıştırarak, sürükleyerek ya da ⌘U ile eklenir (`src/attach.rs`). Resimler `ekler/` klasörüne kopyalanır, öbür dosyalar yerinde kalır. Limitler ⇧⌘L ile görünür (`src/limits.rs`), sormak kullanım harcamaz.
 - **İzleme:** Ajan cevabı bitince kapanır; bekleyecekse `izle` aracını kurar (`src/watch.rs`). Masa komuta bakar ya da saati bekler, sonuç gelince ajanı aynı cevapta uyandırır. Kurulular `izle/` klasöründe durur, Masa kapalıyken bakılmaz.
@@ -39,7 +39,7 @@ Ortak notlar [Beyin](https://github.com/avenoxai/avenoxbeyin)'den gelir. Kuruluy
 - **Alarmlar:** `alarm.json` içindeki komut (`{"komut": ["kubectl", ...]}`) dakikada bir çalışır ve Alertmanager'ın alarm listesini okur (`src/alarm.rs`). Yeni alarm hemen bildirilir; maskot günde en çok on kez nedenini kendisi, yalnız okuyarak araştırır. Çalan alarmlar her ajanın sorusuna birer satır eklenir.
 - **Çizim:** Ajan cevabının içine `cizim` bloğu (JSON) yazar. `src/figure.rs` yerleri hesaplar, `src/ui/show.rs` GPUI ile çizip adım adım oynatır. Resim üretilmez. Aynı anda yalnız bir çizim kendiliğinden oynar. Simgeler ve logolar `assets/simgeler/simgeler.tsv` içinde (Lucide, Simple Icons; `topla.py` yeniden üretir), olmayanı ajan `cizimler` alanında SVG ile kendisi çizer. Ajanın okuduğu kurallar `assets/cizim.md` içindedir; oradaki örnekler testte de çizilir.
 - **Maskot:** Model dosyası yoktur, kareleri açılışta kod çizer (`src/mascot.rs`).
-- **Çöp kutusu:** Atılan iş 30 gün durur, sonra açılışta silinir.
+- **Çöp kutusu:** Atılan iş 30 gün durur, sonra açılışta silinir. Çöpteki işe yazınca iş geri gelir. Uzun çıktıların tamamı da 30 gün saklanır.
 - **Arşiv:** Eski programlardan gelen işlerin yalnız başlığı yüklenir, gövdesi açınca okunur.
 
 Bilinen sınırlar: Gemini'nin ağı tamamen kesilemez, yalnız `curl`, `ssh` gibi araçları kapalıdır. ChatGPT ve Gemini'nin proje içinde dosya silmesi yalnız talimatla yasaktır.

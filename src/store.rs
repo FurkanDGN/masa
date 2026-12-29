@@ -8,9 +8,13 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::{BTreeMap, HashSet},
-    fs,
+    fs::{self, File, TryLockError},
     path::{Path, PathBuf},
+    time::Duration,
 };
+
+/// How long the whole of a long output is kept.
+const KEPT: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -59,6 +63,31 @@ impl Store {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Only one Masa works on a folder at a time. None when another one already does; the folder
+    /// is free again once the file is dropped.
+    pub fn claim(&self) -> Result<Option<File>> {
+        let path = self.root.join("masa.lock");
+        let file = File::options().create(true).append(true).open(&path);
+        let file = file.with_context(|| to_user::not_opened(&path))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
+    /// Clears away the long outputs nobody has needed for a while.
+    pub fn tidy(&self) {
+        let outputs = fs::read_dir(self.root.join("ciktilar"));
+        for output in outputs.into_iter().flatten().flatten() {
+            let written = output.metadata().and_then(|data| data.modified());
+            let age = written.ok().and_then(|at| at.elapsed().ok());
+            if age.is_some_and(|age| age > KEPT) {
+                fs::remove_file(output.path()).ok();
+            }
+        }
     }
 
     pub fn default_root() -> Result<PathBuf> {
@@ -131,8 +160,10 @@ impl Store {
             }
         }
         for job in jobs.extract_if(.., |j| j.days_left() == Some(0)) {
-            self.remove_job(&job.id)?;
-            attach::forget(&self.root, &job.files(0));
+            // What cannot be removed now is tried again next time.
+            if self.remove_job(&job.id).is_ok() {
+                attach::forget(&self.root, &job.files(0));
+            }
         }
         jobs.sort_by_key(|j| std::cmp::Reverse(j.updated_at));
         Ok((jobs, unreadable))
@@ -140,6 +171,15 @@ impl Store {
 
     fn archive(&self, id: &str) -> PathBuf {
         self.root.join("arsiv").join(format!("{id}.json"))
+    }
+
+    /// Whether the job is on disk, even if its file cannot be read.
+    pub fn has_job(&self, id: &str) -> bool {
+        self.job_file(id).exists() || self.archive(id).exists()
+    }
+
+    fn job_file(&self, id: &str) -> PathBuf {
+        self.root.join("jobs").join(format!("{id}.json"))
     }
 
     /// The whole of a job whose title came from the archive.
@@ -150,20 +190,18 @@ impl Store {
     }
 
     pub fn save_job(&self, job: &Job) -> Result<()> {
-        write_json(
-            &self.root.join("jobs").join(format!("{}.json", job.id)),
-            job,
-        )
+        write_json(&self.job_file(&job.id), job)
     }
 
     fn remove_job(&self, id: &str) -> Result<()> {
-        for path in [
-            self.root.join("jobs").join(format!("{id}.json")),
-            self.archive(id),
-        ] {
+        for path in [self.job_file(id), self.archive(id)] {
             if path.exists() {
                 fs::remove_file(&path).with_context(|| to_user::not_deleted(&path))?;
             }
+        }
+        // An id that is not one plain name would reach other folders.
+        if Path::new(id).file_name() == Some(id.as_ref()) {
+            fs::remove_dir_all(self.root.join("gemini").join(id)).ok();
         }
         Ok(())
     }
@@ -174,7 +212,7 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     serde_json::from_slice(&bytes).with_context(|| to_user::broken(path))
 }
 
-fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let temp = path.with_extension("tmp");
     fs::write(&temp, serde_json::to_vec_pretty(value)?)
         .with_context(|| to_user::not_written(&temp))?;
@@ -207,6 +245,31 @@ mod tests {
     }
 
     #[test]
+    fn one_masa_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().into()).unwrap();
+        let first = store.claim().unwrap();
+        assert!(first.is_some());
+        assert!(store.claim().unwrap().is_none());
+        drop(first);
+        assert!(store.claim().unwrap().is_some());
+    }
+
+    #[test]
+    fn only_old_outputs_are_cleared_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().into()).unwrap();
+        let folder = dir.path().join("ciktilar");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("yeni.txt"), "").unwrap();
+        let old = File::create(folder.join("eski.txt")).unwrap();
+        let long_ago = std::time::SystemTime::now() - KEPT - Duration::from_secs(60);
+        old.set_modified(long_ago).unwrap();
+        store.tidy();
+        assert!(folder.join("yeni.txt").exists() && !folder.join("eski.txt").exists());
+    }
+
+    #[test]
     fn settings_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().into()).unwrap();
@@ -234,6 +297,9 @@ mod tests {
         };
         store.save_job(&job("yeni-cop", Some(29))).unwrap();
         store.save_job(&job("eski-cop", Some(30))).unwrap();
+        for id in ["yeni-cop", "eski-cop"] {
+            fs::create_dir_all(dir.path().join("gemini").join(id)).unwrap();
+        }
         fs::create_dir(dir.path().join("arsiv")).unwrap();
         let old = Job {
             archived: true,
@@ -250,7 +316,9 @@ mod tests {
         let mut ids: Vec<_> = jobs.iter().map(|j| j.id.as_str()).collect();
         ids.sort();
         assert_eq!(ids, ["arsivli", "yeni-cop"]);
-        assert!(!dir.path().join("jobs/eski-cop.json").exists());
+        assert!(!store.has_job("eski-cop") && store.has_job("yeni-cop"));
+        assert!(!dir.path().join("gemini/eski-cop").exists());
+        assert!(dir.path().join("gemini/yeni-cop").exists());
         assert!(!store.archived_job("arsivli").unwrap().archived);
     }
 }

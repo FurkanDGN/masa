@@ -4,7 +4,7 @@ use crate::{
     agents::{self, Agents, Event, Request},
     alarm::Alarm,
     model::{Job, Provider, Waiting, now_millis},
-    store::Store,
+    store::{Store, write_json},
     watch::Watch,
 };
 use anyhow::{Context, Result, bail};
@@ -114,9 +114,7 @@ impl Follow {
     }
 
     pub fn save(&self, root: &Path) -> Result<()> {
-        let path = root.join("takip.json");
-        fs::write(&path, serde_json::to_vec_pretty(self)?)
-            .with_context(|| to_user::not_written(&path))
+        write_json(&root.join("takip.json"), self)
     }
 
     /// The one thing to show now.

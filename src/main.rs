@@ -20,7 +20,10 @@ fn system_reduces_motion() -> bool {
 fn main() -> Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
     if std::env::args().nth(1).as_deref() == Some("kapi") {
-        return runtime.block_on(Door::from_env()?.serve());
+        let served = runtime.block_on(Door::from_env()?.serve());
+        // A read of the input that is still waiting would hold up an ordinary end.
+        runtime.shutdown_background();
+        return served;
     }
     if let (Some("simge"), Some(file)) =
         (std::env::args().nth(1).as_deref(), std::env::args().nth(2))
@@ -31,8 +34,13 @@ fn main() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("araclar") {
         return runtime.block_on(masa::door::learn_tools(&root));
     }
+    let store = Store::open(root.clone())?;
+    let Some(_claim) = store.claim()? else {
+        anyhow::bail!(to_user::ALREADY_OPEN);
+    };
+    store.tidy();
     let backend = Backend {
-        store: Store::open(root.clone())?,
+        store,
         agents: Agents::find(root),
         runtime: runtime.handle().clone(),
         installed_vault: beyin::find_installed(),
