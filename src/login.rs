@@ -17,7 +17,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
 };
 
 const WAIT: Duration = Duration::from_secs(300);
@@ -252,35 +252,44 @@ async fn post_form(client: &Client, url: &str, fields: &[(&str, &str)]) -> Resul
     Ok(reply.json().await?)
 }
 
+/// A browser may open connections it says nothing on, so none of them holds up the others.
 async fn wait_for_code(listener: &TcpListener, state: &str) -> Result<String> {
+    let mut visits = tokio::task::JoinSet::new();
     loop {
-        let (mut stream, _) = listener.accept().await?;
-        let mut data = vec![0; 8192];
-        let mut length = 0;
-        while length < data.len() && !data[..length].windows(2).any(|w| w == b"\r\n") {
-            match stream.read(&mut data[length..]).await {
-                Ok(0) | Err(_) => break,
-                Ok(read) => length += read,
+        tokio::select! {
+            visit = listener.accept() => {
+                visits.spawn(read_code(visit?.0, state.to_string()));
             }
+            Some(Ok(Some(code))) = visits.join_next() => return code,
         }
-        let request = String::from_utf8_lossy(&data[..length]).into_owned();
-        let target = request.split_whitespace().nth(1).unwrap_or_default();
-        let url = Url::parse(&format!("http://127.0.0.1{target}")).ok();
-        let query: BTreeMap<String, String> = url
-            .filter(|url| url.path() == "/callback")
-            .map(|url| url.query_pairs().into_owned().collect())
-            .unwrap_or_default();
-        if query.get("state").is_none_or(|s| s != state) {
-            let _ = stream.write_all(WRONG.as_bytes()).await;
-            continue;
-        }
-        let done = format!("{DONE}<h2>{}</h2>", to_user::SIGNED_IN_PAGE);
-        let _ = stream.write_all(done.as_bytes()).await;
-        return query
-            .get("code")
-            .cloned()
-            .context(to_user::SIGN_IN_NOT_APPROVED);
     }
+}
+
+/// None when the visit was not the return from the sign in.
+async fn read_code(mut stream: TcpStream, state: String) -> Option<Result<String>> {
+    let mut data = vec![0; 8192];
+    let mut length = 0;
+    while length < data.len() && !data[..length].windows(2).any(|w| w == b"\r\n") {
+        match stream.read(&mut data[length..]).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => length += read,
+        }
+    }
+    let request = String::from_utf8_lossy(&data[..length]).into_owned();
+    let target = request.split_whitespace().nth(1).unwrap_or_default();
+    let url = Url::parse(&format!("http://127.0.0.1{target}")).ok();
+    let query: BTreeMap<String, String> = url
+        .filter(|url| url.path() == "/callback")
+        .map(|url| url.query_pairs().into_owned().collect())
+        .unwrap_or_default();
+    if query.get("state") != Some(&state) {
+        let _ = stream.write_all(WRONG.as_bytes()).await;
+        return None;
+    }
+    let done = format!("{DONE}<h2>{}</h2>", to_user::SIGNED_IN_PAGE);
+    let _ = stream.write_all(done.as_bytes()).await;
+    let code = query.get("code").cloned();
+    Some(code.context(to_user::SIGN_IN_NOT_APPROVED))
 }
 
 fn random() -> Result<String> {
@@ -368,6 +377,8 @@ mod tests {
             let back = query["redirect_uri"].clone();
             let good = format!("{back}?code=k1&state={}", query["state"]);
             tokio::spawn(async move {
+                let address = Url::parse(&back).unwrap().port().unwrap();
+                let _silent = TcpStream::connect(("127.0.0.1", address)).await.unwrap();
                 let forged = format!("{back}?code=kotu&state=baska");
                 assert_eq!(reqwest::get(forged).await.unwrap().status(), 404);
                 reqwest::get(good).await.unwrap();
