@@ -1,0 +1,2738 @@
+use super::*;
+use crate::attach;
+use crate::model::Tool;
+use crate::texts::to_user;
+use crate::{catalog::fold, shelf::Sort};
+use gpui_kit::{
+    component::{
+        ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+        button::{Button, ButtonVariants as _},
+        h_flex,
+        input::{Input, Textarea},
+        text::TextView,
+        tooltip::Tooltip,
+        v_flex,
+    },
+    prelude::FluentBuilder as _,
+};
+use std::time::Duration;
+
+const ENTER: Duration = Duration::from_millis(180);
+const RAIL: f32 = 48.;
+const RAIL_OPEN: f32 = 268.;
+const ROW: f32 = 32.;
+/// Closer than this to the end counts as being there.
+const AT_END: f32 = 12.;
+const SETTLE: Duration = Duration::from_millis(700);
+const BREATH: Duration = Duration::from_millis(1800);
+
+/// Waiting jobs, then the rest, then parked thoughts; or what is in the trash.
+pub(super) fn rail_order<'a>(jobs: &'a [Job], query: &str, trash: bool) -> Vec<&'a Job> {
+    let query = fold(query.trim());
+    let mut order: Vec<_> = jobs
+        .iter()
+        .filter(|j| j.trashed_at.is_some() == trash)
+        .filter(|j| query.is_empty() || fold(&j.title).contains(&query))
+        .collect();
+    order.sort_by_key(|j| match (j.waiting(), j.is_parked()) {
+        (Some(waiting), _) => (0, Some(waiting)),
+        (None, false) => (1, None),
+        (None, true) => (2, None),
+    });
+    order
+}
+
+/// The agent has said its part and only a command in the background still runs.
+fn waits_behind(answer: &Answer) -> bool {
+    let quiet = answer.steps.iter().all(|s| s.behind || !s.running);
+    let spoke = answer
+        .steps
+        .last()
+        .is_some_and(|s| answer.text.len() > s.at);
+    answer.works_behind() && quiet && spoke
+}
+
+/// What the job is at, in one line.
+pub(super) fn doing(job: &Job) -> String {
+    match (job.waiting(), job.working()) {
+        (Some(Waiting::Asking), _) => to_user::ASKING.into(),
+        (Some(Waiting::Failed), _) => to_user::FAILED.into(),
+        (Some(Waiting::Finished), _) => to_user::FINISHED.into(),
+        (None, Some(answer)) => {
+            if waits_behind(answer) {
+                return to_user::WAITS_FOR_COMMAND.into();
+            }
+            let step = answer.steps.last().filter(|s| answer.text.len() <= s.at);
+            match step.and_then(|s| Some((s.tool?, s))) {
+                Some((tool, step)) => to_user::step(tool, &step.what, step.running),
+                None if answer.text.is_empty() => to_user::THINKING.into(),
+                None => to_user::WRITING.into(),
+            }
+        }
+        (None, None) => String::new(),
+    }
+}
+
+/// The end of the last answer, or why there is none.
+pub(super) fn last_words(job: &Job) -> String {
+    let answers = job.turns.last().into_iter().flat_map(|t| &t.answers);
+    let mut ends = answers.map(|answer| {
+        if let Some(error) = &answer.error {
+            return error.clone();
+        }
+        let from = answer.steps.iter().map(|s| s.at).max().unwrap_or(0);
+        let from = answer.text.floor_char_boundary(from);
+        let mut words = String::new();
+        for part in crate::figure::split(&answer.text[from..], false) {
+            if let crate::figure::Part::Text(text) = part {
+                words.push_str(text);
+            }
+        }
+        let parts: Vec<_> = words.trim().split("\n\n").collect();
+        parts[parts.len().saturating_sub(3)..].join("\n\n")
+    });
+    ends.find(|end| !end.is_empty()).unwrap_or_default()
+}
+
+pub(super) fn provider_rgb(provider: Provider) -> u32 {
+    match provider {
+        Provider::Claude => 0xD97757,
+        Provider::Chatgpt => 0x10A37F,
+        Provider::Gemini => 0x4C8DF6,
+    }
+}
+
+pub(super) fn provider_color(provider: Provider) -> Hsla {
+    rgb(provider_rgb(provider)).into()
+}
+
+/// Something the user added; a click opens it.
+fn attachment(id: &str, file: &std::path::Path, cx: &App) -> Stateful<Div> {
+    let name = attach::name(file);
+    let open = file.to_path_buf();
+    div()
+        .id(SharedString::from(format!("{id}-{}", file.display())))
+        .role(Role::Button)
+        .aria_label(name.clone())
+        .flex_shrink_0()
+        .h(px(56.))
+        .rounded(cx.theme().radius)
+        .overflow_hidden()
+        .border_1()
+        .border_color(cx.theme().border)
+        .cursor_pointer()
+        .hover(|this| this.border_color(cx.theme().muted_foreground))
+        .map(|this| match attach::is_shown(file) {
+            true => this.w(px(72.)).child(
+                img(file.to_path_buf())
+                    .size_full()
+                    .object_fit(ObjectFit::Cover),
+            ),
+            false => this.max_w(px(220.)).child(
+                h_flex()
+                    .size_full()
+                    .px_3()
+                    .gap_2()
+                    .text_sm()
+                    .child(Icon::new(IconName::FileText).small())
+                    .child(div().min_w_0().truncate().child(name)),
+            ),
+        })
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            cx.open_with_system(&open)
+        })
+}
+
+fn attachments(id: &str, files: &[PathBuf], cx: &App) -> Option<Div> {
+    let shown = files.iter().map(|file| attachment(id, file, cx));
+    (!files.is_empty()).then(|| h_flex().flex_wrap().gap_2().children(shown))
+}
+
+/// The user's own words, on the user's side.
+fn said(id: &str, text: &str, hint: Option<&'static str>, cx: &App) -> AnyElement {
+    let (text, files) = attach::split(text);
+    let bubble = v_flex()
+        .max_w(relative(0.8))
+        .px_3()
+        .py_2()
+        .rounded(cx.theme().radius * 1.5)
+        .bg(cx.theme().foreground.opacity(0.1))
+        .gap_2()
+        .when(!text.is_empty(), |this| this.child(text.to_string()))
+        .children(attachments(id, &files, cx))
+        .children(hint.map(|hint| {
+            let hint = div().text_xs().child(hint);
+            hint.text_color(cx.theme().muted_foreground)
+        }));
+    h_flex()
+        .w_full()
+        .flex_shrink_0()
+        .justify_end()
+        .child(bubble)
+        .into_any_element()
+}
+
+fn picture_id(((job, turn, answer), ix): &DrawingKey) -> String {
+    format!("{job}-{turn}-{answer}-{ix}")
+}
+
+/// A large square button under a drawing.
+fn control(
+    id: String,
+    icon: IconName,
+    label: &'static str,
+    height: f32,
+    cx: &App,
+) -> Stateful<Div> {
+    let ink = cx.theme().foreground;
+    h_flex()
+        .id(SharedString::from(id))
+        .role(Role::Button)
+        .aria_label(label)
+        .flex_shrink_0()
+        .size(px(height))
+        .justify_center()
+        .rounded(cx.theme().radius)
+        .bg(ink.opacity(0.08))
+        .hover(|this| this.bg(ink.opacity(0.2)))
+        .cursor_pointer()
+        .child(Icon::new(icon))
+}
+
+pub(super) fn dot(color: Hsla) -> Div {
+    div().size_2().flex_shrink_0().rounded_full().bg(color)
+}
+
+pub(super) fn breathing_dot(id: impl Into<ElementId>, color: Hsla) -> impl IntoElement {
+    dot(color).with_animation(
+        id,
+        Animation::new(BREATH)
+            .repeat()
+            .with_easing(bounce(ease_in_out)),
+        |this, delta| this.opacity(1. - delta * 0.65),
+    )
+}
+
+fn drop_tile(name: &'static str, color: Hsla, action: &'static str) -> Stateful<Div> {
+    v_flex()
+        .id(name)
+        .aria_label(format!("{name} {action}"))
+        .flex_1()
+        .h(px(88.))
+        .items_center()
+        .justify_center()
+        .rounded(px(14.))
+        .border_2()
+        .border_dashed()
+        .border_color(color.opacity(0.6))
+        .bg(color.opacity(0.08))
+        .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
+        .child(div().text_sm().child(action))
+        .drag_over::<CardDrag>(move |this, _, _, _| {
+            this.bg(color.opacity(0.35)).border_color(color)
+        })
+}
+
+fn held_label(name: SharedString, cx: &App) -> Div {
+    div()
+        .max_w(px(260.))
+        .px_4()
+        .py_3()
+        .rounded(cx.theme().radius * 2.)
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().popover)
+        .text_color(cx.theme().foreground)
+        .text_sm()
+        .shadow_lg()
+        .truncate()
+        .child(name)
+}
+
+impl Render for RowDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        held_label(self.name.clone(), cx)
+    }
+}
+
+impl Render for AreaDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        held_label(self.name.clone(), cx)
+    }
+}
+
+impl Render for CardDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let color = provider_color(self.provider);
+        h_flex()
+            .gap_2()
+            .px_4()
+            .py_3()
+            .rounded(cx.theme().radius * 2.)
+            .border_2()
+            .border_color(color)
+            .bg(cx.theme().popover)
+            .text_color(cx.theme().foreground)
+            .text_sm()
+            .shadow_lg()
+            .child(dot(color))
+            .child(to_user::answer_of(self.provider))
+    }
+}
+
+/// What one answer card allows right now.
+#[derive(Clone, Copy)]
+struct CardState {
+    single: bool,
+    open: bool,
+    narrow: bool,
+    can_ask: bool,
+}
+
+fn pin_icon() -> Icon {
+    Icon::empty().data(include_bytes!("../../assets/pin.svg"))
+}
+
+fn pin_mark(color: Hsla) -> Div {
+    div().pr_4().child(pin_icon().xsmall().text_color(color))
+}
+
+impl Workspace {
+    fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = self.rail_open || self.searching || self.navigating;
+        let on_stage = self.settings_page.is_none() && self.viewed_turn().is_none();
+        let trash = self.show_trash;
+        let count = self.rows(open, cx).len();
+        let naming = self.naming.is_some();
+        let danger = cx.theme().danger;
+        v_flex()
+            .id("rail")
+            .py_2()
+            .absolute()
+            .top_0()
+            .left_0()
+            .h_full()
+            .overflow_hidden()
+            .bg(cx.theme().sidebar)
+            .border_r_1()
+            .border_color(cx.theme().sidebar_border)
+            .when(open, |this| this.shadow_lg())
+            .occlude()
+            .on_mouse_move(cx.listener(|this, event, _, cx| this.mouse_over_rail(true, event, cx)))
+            .child(
+                self.rail_button("new-job", IconName::Plus, to_user::NEW_JOB, "⌘N", cx)
+                    .on_click(cx.listener(|this, _, window, cx| this.select(None, window, cx))),
+            )
+            .child(
+                h_flex()
+                    .id("search")
+                    .key_context("RailSearch")
+                    .w(px(RAIL_OPEN))
+                    .h(px(36.))
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .child(
+                        h_flex()
+                            .w(px(RAIL))
+                            .justify_center()
+                            .child(Icon::new(IconName::Search)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .pr_3()
+                            .child(Input::new(&self.search).small()),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| this.find_job(window, cx))),
+            )
+            .child(
+                h_flex()
+                    .w(px(RAIL_OPEN))
+                    .h(px(36.))
+                    .flex_shrink_0()
+                    .px_2()
+                    .gap_1()
+                    .when(open, |this| {
+                        this.child(
+                            h_flex()
+                                .id("areas")
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .overflow_x_scroll()
+                                .children(self.area_tabs(cx)),
+                        )
+                        .child(
+                            Button::new("sort")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::ChevronsUpDown)
+                                .label(match self.shelf.sort {
+                                    Sort::Manual => to_user::SORT_MANUAL,
+                                    Sort::Recent => to_user::SORT_RECENT,
+                                    Sort::Name => to_user::SORT_NAME,
+                                })
+                                .tooltip(to_user::SORT)
+                                .on_click(cx.listener(|this, _, _, cx| this.next_sort(cx))),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .id("list")
+                    .track_focus(&self.rail_focus)
+                    .when(!naming, |this| this.key_context("RailList"))
+                    .w(px(RAIL_OPEN))
+                    .flex_1()
+                    .min_h_0()
+                    .my_1()
+                    .child(
+                        uniform_list(
+                            "jobs",
+                            count,
+                            cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
+                                let rows = this.rows(open, cx);
+                                let rows = rows.into_iter().skip(range.start).take(range.len());
+                                rows.map(|row| this.rail_item(row, open, window, cx))
+                                    .collect::<Vec<_>>()
+                            }),
+                        )
+                        .track_scroll(&self.rail_scroll)
+                        .size_full(),
+                    )
+                    .on_drag_move(cx.listener(|this, event: &DragMoveEvent<RowDrag>, _, cx| {
+                        this.scroll_while_dragging(event, cx)
+                    }))
+                    .on_drop(cx.listener(|this, drag: &RowDrag, _, cx| {
+                        if !this.is_filtered(cx) {
+                            this.drop_on(drag.row.clone(), None, cx)
+                        }
+                    })),
+            )
+            // While the big one is on the desk there is no second one here.
+            .when(!on_stage, |this| {
+                this.child(
+                    h_flex()
+                        .id("helper")
+                        .role(Role::Button)
+                        .aria_label(to_user::HELPER)
+                        .w(px(RAIL_OPEN))
+                        .h(px(48.))
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .text_sm()
+                        .hover(|this| this.bg(cx.theme().sidebar_accent))
+                        .child(
+                            h_flex()
+                                .w(px(RAIL))
+                                .justify_center()
+                                .relative()
+                                .children(self.still.clone().map(|image| img(image).size(px(42.))))
+                                .when(self.has_question(), |this| {
+                                    let mark = dot(cx.theme().warning);
+                                    this.child(div().absolute().top_1().right(px(6.)).child(mark))
+                                }),
+                        )
+                        .child(div().flex_1().child(match self.mood() {
+                            _ if self.has_question() => to_user::HAS_A_QUESTION,
+                            Mood::Thinking if self.looking => to_user::LOOKING_FOR_YOU,
+                            _ => to_user::WHAT_DID_I_FORGET,
+                        }))
+                        .child(
+                            div()
+                                .pr_4()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("⌘G"),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| this.ask_helper(window, cx))),
+                )
+            })
+            .child(
+                self.rail_button(
+                    "trash",
+                    Icon::empty().data(include_bytes!("../../assets/trash.svg")),
+                    if trash {
+                        to_user::BACK_TO_JOBS
+                    } else {
+                        to_user::TRASH
+                    },
+                    "",
+                    cx,
+                )
+                .when(trash, |this| this.text_color(danger))
+                .drag_over::<RowDrag>(move |this, _, _, _| {
+                    this.bg(danger.opacity(0.35)).text_color(danger)
+                })
+                .on_drop(
+                    cx.listener(|this, drag: &RowDrag, window, cx| match &drag.row {
+                        Row::Job(id) => this.trash(id, window, cx),
+                        Row::Project(id) => this.remove_project(id, cx),
+                        _ => {}
+                    }),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.show_trash = !this.show_trash;
+                    cx.notify();
+                })),
+            )
+            .child(
+                self.rail_button("settings", IconName::Settings, to_user::SETTINGS, "⌘,", cx)
+                    .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
+            )
+            .with_animation(
+                if open { "rail-open" } else { "rail-closed" },
+                Animation::new(ENTER).with_easing(ease_out_quint()),
+                move |this, delta| {
+                    let (from, to) = if open {
+                        (RAIL, RAIL_OPEN)
+                    } else {
+                        (RAIL_OPEN, RAIL)
+                    };
+                    this.w(px(from + (to - from) * delta))
+                },
+            )
+    }
+
+    /// GPUI's own hover ends as soon as a button is pressed, which would close the rail
+    /// under a click or a drag.
+    fn mouse_over_rail(&mut self, over: bool, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let free = event.pressed_button.is_none() && !cx.has_active_drag();
+        if free && self.rail_open != over {
+            self.rail_open = over;
+            cx.notify();
+        }
+    }
+
+    fn rail_button(
+        &self,
+        id: &'static str,
+        icon: impl Into<Icon>,
+        label: &'static str,
+        shortcut: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        h_flex()
+            .id(id)
+            .role(Role::Button)
+            .aria_label(label)
+            .w(px(RAIL_OPEN))
+            .h(px(36.))
+            .flex_shrink_0()
+            .cursor_pointer()
+            .text_sm()
+            .hover(|this| this.bg(cx.theme().sidebar_accent))
+            .child(h_flex().w(px(RAIL)).justify_center().child(icon.into()))
+            .child(div().flex_1().child(label))
+            .child(
+                div()
+                    .pr_4()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(shortcut),
+            )
+    }
+
+    fn area_tabs(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let places = self.shelf.places();
+        let waiting: Vec<usize> = self
+            .jobs
+            .iter()
+            .filter(|j| j.trashed_at.is_none() && j.waiting().is_some())
+            .filter_map(|j| Some(places.of(j)?.0))
+            .collect();
+        let (accent, muted) = (cx.theme().primary, cx.theme().muted_foreground);
+        let mut tabs: Vec<AnyElement> = Vec::new();
+        for (ix, area) in self.shelf.areas.iter().enumerate() {
+            let here = ix == self.shelf.area;
+            if self.naming == Some(Naming::Area(area.id.clone())) {
+                let name = div().w(px(120.)).flex_shrink_0();
+                tabs.push(
+                    name.child(Input::new(&self.name).small())
+                        .into_any_element(),
+                );
+                continue;
+            }
+            let (id, onto) = (area.id.clone(), area.id.clone());
+            let drag = AreaDrag {
+                id: area.id.clone(),
+                name: area.name.clone().into(),
+            };
+            let tab = h_flex()
+                .id(SharedString::from(format!("area-{}", area.id)))
+                .role(Role::Button)
+                .aria_label(area.name.clone())
+                .flex_shrink_0()
+                .h(px(28.))
+                .px_3()
+                .gap_2()
+                .rounded(cx.theme().radius)
+                .cursor_pointer()
+                .text_sm()
+                .when(here, |this| {
+                    this.bg(cx.theme().sidebar_accent)
+                        .font_weight(FontWeight::SEMIBOLD)
+                })
+                .when(!here, |this| this.text_color(muted))
+                .hover(|this| this.bg(cx.theme().sidebar_accent))
+                .child(area.name.clone())
+                .when(!here && waiting.contains(&ix), |this| {
+                    this.child(dot(cx.theme().warning))
+                })
+                .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                .drag_over::<RowDrag>(move |this, _, _, _| this.bg(accent.opacity(0.35)))
+                .drag_over::<AreaDrag>(move |this, _, _, _| this.bg(accent.opacity(0.35)))
+                // Holding something over an area opens it, so it can go into a project there.
+                .on_drag_move(
+                    cx.listener(move |this, event: &DragMoveEvent<RowDrag>, _, cx| {
+                        if event.bounds.contains(&event.event.position) {
+                            this.show_area(ix, cx);
+                        }
+                    }),
+                )
+                .on_drop(cx.listener(move |this, drag: &RowDrag, _, cx| {
+                    this.show_area(ix, cx);
+                    this.drop_on(drag.row.clone(), None, cx)
+                }))
+                .on_drop(cx.listener(move |this, drag: &AreaDrag, _, cx| {
+                    this.shelf.move_area(&drag.id, &onto);
+                    this.save_shelf(cx)
+                }))
+                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    match event.click_count() {
+                        2 => this.rename(Naming::Area(id.clone()), window, cx),
+                        _ => this.show_area(ix, cx),
+                    }
+                }));
+            tabs.push(tab.into_any_element());
+        }
+        tabs.push(
+            Button::new("new-area")
+                .ghost()
+                .small()
+                .icon(IconName::Plus)
+                .tooltip(to_user::NEW_AREA_KEY)
+                .on_click(cx.listener(|this, _, window, cx| this.new_area(window, cx)))
+                .into_any_element(),
+        );
+        tabs
+    }
+
+    fn rail_item(
+        &self,
+        row: Row,
+        open: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let reached = open
+            && self.navigating
+            && self.rail_focus.is_focused(window)
+            && self.cursor.as_ref() == Some(&row);
+        let held = self.held.as_ref() == Some(&row);
+        let accent = cx.theme().primary;
+        let plain = |label: &'static str| {
+            h_flex()
+                .id(label)
+                .role(Role::Button)
+                .aria_label(label)
+                .w(px(RAIL_OPEN))
+                .h(px(ROW))
+                .pl(px(RAIL))
+                .text_sm()
+                .cursor_pointer()
+                .text_color(cx.theme().muted_foreground)
+                .hover(|this| this.bg(cx.theme().sidebar_accent))
+                .child(label)
+        };
+        let item = match &row {
+            Row::Job(id) => self.job(id).map(|job| self.rail_row(job, open, cx)),
+            Row::Project(id) => Some(self.project_row(id, cx)),
+            Row::NewProject => Some(
+                plain(to_user::NEW_PROJECT)
+                    .on_click(cx.listener(|this, _, window, cx| this.new_project(window, cx)))
+                    .into_any_element(),
+            ),
+            Row::DropArea => Some(
+                plain(to_user::REMOVE_AREA)
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.activate(Row::DropArea, window, cx)),
+                    )
+                    .into_any_element(),
+            ),
+        };
+        div()
+            .relative()
+            .w(px(RAIL_OPEN))
+            .h(px(ROW))
+            .when(held, |this| this.opacity(0.45))
+            .when(reached, |this| this.bg(accent.opacity(0.22)))
+            .children(item)
+            .when(reached, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .w(px(3.))
+                        .h_full()
+                        .bg(accent),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// What can be done with the row under the mouse, on its right end.
+    fn row_buttons(
+        &self,
+        group: &'static str,
+        row: Row,
+        pinned: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let reached = self.navigating && self.cursor.as_ref() == Some(&row);
+        let project = match &row {
+            Row::Project(id) => Some(id.clone()),
+            _ => None,
+        };
+        h_flex()
+            .absolute()
+            .right_0()
+            .top_0()
+            .h_full()
+            .px_1()
+            .bg(cx.theme().sidebar_accent)
+            .when(!reached, |this| {
+                this.invisible().group_hover(group, |this| this.visible())
+            })
+            .child(
+                Button::new("pin")
+                    .ghost()
+                    .xsmall()
+                    .icon(pin_icon())
+                    .tooltip(match pinned {
+                        true => to_user::UNPIN,
+                        false => to_user::PIN,
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_pin(&row, cx)
+                    })),
+            )
+            .when_some(project, |this, project| {
+                this.child(
+                    Button::new("new-in-project")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Plus)
+                        .tooltip(to_user::NEW_JOB_HERE)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.new_job_in(&project, window, cx)
+                        })),
+                )
+            })
+    }
+
+    fn project_row(&self, id: &str, cx: &mut Context<Self>) -> AnyElement {
+        let Some(project) = self.shelf.project(id) else {
+            return div().into_any_element();
+        };
+        let jobs = self.jobs_in(id);
+        let waiting = !project.open && jobs.iter().any(|j| j.waiting().is_some());
+        let running = !project.open && jobs.iter().any(|j| j.is_running());
+        let (accent, muted) = (cx.theme().primary, cx.theme().muted_foreground);
+        let arrow = match project.open {
+            true => IconName::ChevronDown,
+            false => IconName::ChevronRight,
+        };
+        let row = h_flex()
+            .relative()
+            .id(SharedString::from(format!("project-{id}")))
+            .group("project")
+            .w(px(RAIL_OPEN))
+            .h(px(ROW))
+            .text_sm()
+            .child(
+                h_flex()
+                    .w(px(RAIL))
+                    .flex_shrink_0()
+                    .justify_center()
+                    .child(Icon::new(arrow).small().text_color(muted)),
+            );
+        if self.naming == Some(Naming::Project(id.into())) {
+            let name = div().flex_1().pr_3().child(Input::new(&self.name).small());
+            return row.child(name).into_any_element();
+        }
+        let drag = RowDrag {
+            row: Row::Project(id.into()),
+            name: project.name.clone().into(),
+        };
+        let (target, clicked) = (id.to_string(), id.to_string());
+        let pinned = project.pinned;
+        row.role(Role::Button)
+            .aria_label(project.name.clone())
+            .cursor_pointer()
+            .hover(|this| this.bg(cx.theme().sidebar_accent))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(project.name.clone()),
+            )
+            .when(waiting, |this| this.child(dot(cx.theme().warning)))
+            .when(running && !waiting, |this| {
+                this.child(breathing_dot("project-running", accent))
+            })
+            .child(
+                div()
+                    .pl_2()
+                    .pr(px(if pinned { 6. } else { 16. }))
+                    .text_xs()
+                    .text_color(muted)
+                    .child(jobs.len().to_string()),
+            )
+            .when(pinned, |this| this.child(pin_mark(muted)))
+            .child(self.row_buttons("project", Row::Project(id.into()), pinned, cx))
+            .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+            .drag_over::<RowDrag>(move |this, _, _, _| this.bg(accent.opacity(0.35)))
+            .on_drop(cx.listener(move |this, drag: &RowDrag, _, cx| {
+                this.drop_on(drag.row.clone(), Some(Row::Project(target.clone())), cx)
+            }))
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                match event.click_count() {
+                    2 => this.rename(Naming::Project(clicked.clone()), window, cx),
+                    _ => this.toggle_project(&clicked, cx),
+                }
+            }))
+            .into_any_element()
+    }
+
+    /// The list follows what is held near its top or bottom edge.
+    fn scroll_while_dragging(&mut self, event: &DragMoveEvent<RowDrag>, cx: &mut Context<Self>) {
+        let (at, bounds) = (event.event.position, event.bounds);
+        if !bounds.contains(&at) {
+            return;
+        }
+        let by = match () {
+            _ if at.y < bounds.top() + px(ROW) => px(14.),
+            _ if at.y > bounds.bottom() - px(ROW) => px(-14.),
+            _ => return,
+        };
+        let handle = self.rail_scroll.0.borrow().base_handle.clone();
+        let mut offset = handle.offset();
+        offset.y = (offset.y + by).clamp(-handle.max_offset().y, px(0.));
+        handle.set_offset(offset);
+        cx.notify();
+    }
+
+    fn rail_row(&self, job: &Job, open: bool, cx: &mut Context<Self>) -> AnyElement {
+        let id = job.id.clone();
+        let restore_id = id.clone();
+        let days_left = job.days_left();
+        let drag = RowDrag {
+            row: Row::Job(id.clone()),
+            name: job.title.clone().into(),
+        };
+        let target = (!self.is_filtered(cx)).then(|| job.id.clone());
+        let pinned = self.shelf.is_pinned(&job.id);
+        let accent = cx.theme().primary;
+        let selected = self.settings_page.is_none() && self.selected.as_ref() == Some(&job.id);
+        let parked = job.is_parked();
+        let waiting = job.waiting();
+        let mark = waiting.map(|w| match w {
+            Waiting::Asking => cx.theme().warning,
+            Waiting::Failed => cx.theme().danger,
+            Waiting::Finished => cx.theme().primary,
+        });
+        let running = job
+            .turns
+            .last()
+            .and_then(|t| t.answers.iter().find(|a| a.status == AnswerStatus::Running))
+            .map(|a| a.provider);
+        let state = match waiting {
+            _ if days_left.is_some() => None,
+            Some(Waiting::Asking) => Some(to_user::ASKING),
+            Some(Waiting::Failed) => Some(to_user::FAILED),
+            Some(Waiting::Finished) => Some(to_user::FINISHED),
+            None if running.is_some() => Some(to_user::WRITING),
+            None if parked => Some(to_user::PARKED),
+            None => None,
+        };
+        let muted = cx.theme().muted_foreground;
+        let row = h_flex()
+            .id(SharedString::from(format!("job-{}", job.id)))
+            .group("job")
+            .role(Role::Button)
+            .aria_label(job.title.clone())
+            .relative()
+            .w(px(RAIL_OPEN))
+            .h(px(ROW))
+            .flex_shrink_0()
+            .text_sm()
+            .cursor_pointer()
+            .when(selected && open, |this| this.bg(cx.theme().sidebar_accent))
+            .hover(|this| this.bg(cx.theme().sidebar_accent))
+            .child(
+                h_flex()
+                    .w(px(RAIL))
+                    .flex_shrink_0()
+                    .justify_center()
+                    .when_some(mark, |this, color| this.child(dot(color)))
+                    .when_some(running.filter(|_| mark.is_none()), |this, provider| {
+                        this.child(breathing_dot("running", provider_color(provider)))
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .pr_3()
+                    .truncate()
+                    .when(parked, |this| this.text_color(muted))
+                    .child(job.title.clone()),
+            )
+            .when(open && pinned, |this| this.child(pin_mark(muted)))
+            .when_some(state, |this, state| {
+                this.child(div().px_3().text_xs().text_color(muted).child(state))
+            })
+            .when_some(days_left, |this, days| {
+                this.child(div().text_xs().text_color(muted).child(to_user::days(days)))
+                    .child(
+                        div().px_2().child(
+                            Button::new("restore")
+                                .outline()
+                                .xsmall()
+                                .label(to_user::RESTORE)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.restore(&restore_id, cx)
+                                })),
+                        ),
+                    )
+            })
+            .when(open && days_left.is_none(), |this| {
+                this.child(self.row_buttons("job", Row::Job(job.id.clone()), pinned, cx))
+            })
+            .when(days_left.is_none(), |this| {
+                this.on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+            })
+            .when_some(target.filter(|_| open), |this, target| {
+                this.drag_over::<RowDrag>(move |this, _, _, _| this.bg(accent.opacity(0.2)))
+                    .on_drop(cx.listener(move |this, drag: &RowDrag, _, cx| {
+                        this.drop_on(drag.row.clone(), Some(Row::Job(target.clone())), cx)
+                    }))
+            })
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.select(Some(id.clone()), window, cx)),
+            );
+        row.with_animation(
+            SharedString::from(format!("row-{}-{}", job.id, waiting.is_some())),
+            Animation::new(ENTER).with_easing(ease_out_quint()),
+            |this, delta| this.opacity(delta).left(px((1. - delta) * -14.)),
+        )
+        .into_any_element()
+    }
+
+    /// Which question of the job this is on the left, the one job worth looking at next on the right.
+    fn top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let count = self.selected_job().map_or(0, |j| j.turns.len());
+        let muted = cx.theme().muted_foreground;
+        let turns = self.viewed_turn().filter(|_| count > 1).map(|now| {
+            let step =
+                |id: &'static str, icon, tip: &'static str, by, off, cx: &mut Context<Self>| {
+                    Button::new(id)
+                        .ghost()
+                        .small()
+                        .icon(Icon::new(icon))
+                        .tooltip(tip)
+                        .disabled(off)
+                        .on_click(cx.listener(move |this, _, _, cx| this.step_turn(by, cx)))
+                };
+            let (first, last) = (now == 0, now + 1 == count);
+            h_flex()
+                .gap_1()
+                .text_sm()
+                .text_color(muted)
+                .child(step(
+                    "earlier",
+                    IconName::ChevronLeft,
+                    to_user::PREVIOUS_QUESTION,
+                    -1,
+                    first,
+                    cx,
+                ))
+                .child(format!("{} / {count}", now + 1))
+                .child(step(
+                    "later",
+                    IconName::ChevronRight,
+                    to_user::NEXT_QUESTION,
+                    1,
+                    last,
+                    cx,
+                ))
+                .child(div().text_xs().opacity(0.6).child("⌘←  ⌘→"))
+        });
+        h_flex()
+            .w_full()
+            .h(px(52.))
+            .flex_shrink_0()
+            .px_6()
+            .gap_4()
+            .child(h_flex().flex_1().min_w_0().children(turns))
+    }
+
+    pub(super) fn helper(&self, id: &'static str, size: f32) -> impl IntoElement {
+        let image = self.moods.get(&self.mood()).cloned();
+        div()
+            .size(px(size))
+            .flex_shrink_0()
+            .when_some(image, |this, image| {
+                this.child(img(image).id(id).size(px(size)))
+            })
+    }
+
+    fn desk(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let viewed = self.selected.clone().zip(self.viewed_turn());
+        for (((job, turn, _), _), show) in &self.shows {
+            let here = viewed.as_ref().is_some_and(|(j, t)| (j, t) == (job, turn));
+            if !here && show.read(cx).playing {
+                show.update(cx, |show, _| show.put_off());
+            }
+        }
+        let viewed = self
+            .viewed_turn()
+            .and_then(|ix| Some((ix, self.selected_job()?.clone())));
+        let Some((turn_ix, job)) = viewed else {
+            return self.empty_desk(cx);
+        };
+        let turn = &job.turns[turn_ix];
+        let count = turn.answers.len();
+        let open = self.open_card.filter(|ix| *ix < count);
+        let can_ask = turn_ix + 1 == job.turns.len() && !job.is_running();
+        let cards: Vec<_> = (0..count)
+            .map(|ix| {
+                let state = CardState {
+                    single: count == 1,
+                    open: count == 1 || open == Some(ix),
+                    narrow: open.is_some_and(|o| o != ix),
+                    can_ask,
+                };
+                self.card((job.id.clone(), turn_ix, ix), turn, state, window, cx)
+            })
+            .collect();
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .px_6()
+            .gap_4()
+            .child(self.prompt(turn, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .gap_3()
+                    .items_start()
+                    .justify_center()
+                    .children(cards),
+            )
+            .into_any_element()
+    }
+
+    fn prompt(&self, turn: &Turn, cx: &mut Context<Self>) -> impl IntoElement {
+        let sources: Vec<_> = turn.notes.iter().map(|n| n.source.clone()).collect();
+        let heading = turn.heading();
+        let (whole, files) = attach::split(&turn.prompt);
+        let hidden = heading != whole;
+        let shown = if self.whole_prompt { whole } else { heading };
+        let long = shown.chars().count() > 90 || shown.lines().count() > 2;
+        v_flex()
+            .w_full()
+            .flex_shrink_0()
+            .gap_1()
+            .child(
+                div()
+                    .id("question")
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .map(|this| {
+                        if long {
+                            this.text_base()
+                        } else {
+                            this.text_xl()
+                        }
+                    })
+                    .when(long || hidden || self.whole_prompt, |this| {
+                        this.cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.whole_prompt = !this.whole_prompt;
+                                cx.notify();
+                            }))
+                    })
+                    .map(|this| match self.whole_prompt {
+                        true => this.max_h(px(260.)).overflow_y_scroll(),
+                        false => this.line_clamp(2).text_ellipsis(),
+                    })
+                    .child(shown.to_string()),
+            )
+            .children(attachments("question", &files, cx))
+            .when(!sources.is_empty(), |this| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(to_user::from_your_notes(&sources.join(", "))),
+                )
+            })
+    }
+
+    /// What the agent did in one go. More than a few fold into a line that opens.
+    fn steps_view(
+        &self,
+        key: &AnswerKey,
+        steps: &[Step],
+        start: usize,
+        live: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        const FEW: usize = 3;
+        let id = format!("{}-{}-{}-{start}", key.0, key.1, key.2);
+        let muted = cx.theme().muted_foreground;
+        let group = (key.clone(), start, true);
+        let open = self.open_steps.contains(&group);
+        let head = (steps.len() > FEW).then(|| {
+            let tools: Vec<_> = steps.iter().filter_map(|s| s.tool).collect();
+            let arrow = if open {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            };
+            h_flex()
+                .id(SharedString::from(format!("steps-{id}")))
+                .role(Role::Button)
+                .gap_2()
+                .py_1()
+                .cursor_pointer()
+                .hover(|this| this.text_color(cx.theme().foreground))
+                .child(Icon::new(arrow).small())
+                .child(to_user::steps(&tools))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_steps(group.clone(), cx)
+                }))
+        });
+        let shown = match () {
+            _ if open || head.is_none() => 0,
+            _ if live => steps.len() - 1,
+            _ => steps.len(),
+        };
+        let rows = steps.iter().enumerate();
+        let rows = rows.filter(|(ix, step)| *ix >= shown || step.running);
+        let rows = rows.map(|(ix, step)| {
+            let one = (key.clone(), start + ix, false);
+            let open = self.open_steps.contains(&one);
+            let tool = step.tool.unwrap_or(Tool::Other);
+            let icon = match tool {
+                Tool::Read => IconName::BookOpen,
+                Tool::Write => IconName::FileText,
+                Tool::Run => IconName::SquareTerminal,
+                Tool::Web | Tool::Page => IconName::Globe,
+                Tool::Find => IconName::Search,
+                Tool::Open => IconName::FolderOpen,
+                Tool::Use | Tool::Other => IconName::Settings2,
+            };
+            let mark = match (step.running, step.failed) {
+                (true, _) => {
+                    let color = provider_color(Provider::Claude);
+                    let dot = breathing_dot(SharedString::from(format!("live-{id}-{ix}")), color);
+                    div().px_1().child(dot).into_any_element()
+                }
+                (_, true) => Icon::new(IconName::CircleX)
+                    .small()
+                    .text_color(cx.theme().danger)
+                    .into_any_element(),
+                _ => Icon::new(icon).small().into_any_element(),
+            };
+            let line = h_flex()
+                .id(SharedString::from(format!("step-{id}-{ix}")))
+                .role(Role::Button)
+                .w_full()
+                .gap_2()
+                .py_0p5()
+                .cursor_pointer()
+                .when(step.running, |this| this.text_color(cx.theme().foreground))
+                .hover(|this| this.text_color(cx.theme().foreground))
+                .child(mark)
+                .child(div().flex_1().min_w_0().truncate().child(to_user::step(
+                    tool,
+                    &step.what,
+                    step.running,
+                )))
+                .when(step.behind, |this| {
+                    let color = cx.theme().warning;
+                    this.child(
+                        div()
+                            .flex_shrink_0()
+                            .px_2()
+                            .rounded_full()
+                            .text_xs()
+                            .bg(color.opacity(0.15))
+                            .text_color(color)
+                            .child(match step.running {
+                                true => to_user::RUNS_BEHIND,
+                                false => to_user::RAN_BEHIND,
+                            }),
+                    )
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_steps(one.clone(), cx)
+                }));
+            let whole = open.then(|| {
+                let output = match (step.output.is_empty(), step.running) {
+                    (false, _) => step.output.clone(),
+                    (true, false) => to_user::NO_STEP_OUTPUT.into(),
+                    (true, true) => String::new(),
+                };
+                v_flex()
+                    .id(SharedString::from(format!("whole-{id}-{ix}")))
+                    .ml_6()
+                    .my_1()
+                    .p_3()
+                    .gap_2()
+                    .max_h(px(320.))
+                    .overflow_y_scroll()
+                    .rounded(cx.theme().radius)
+                    .bg(cx.theme().background.opacity(0.6))
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_xs()
+                    .child(
+                        div()
+                            .text_color(cx.theme().foreground)
+                            .child(step.detail.clone()),
+                    )
+                    .when(!output.is_empty(), |this| this.child(output))
+            });
+            v_flex().w_full().child(line).children(whole)
+        });
+        v_flex()
+            .w_full()
+            .flex_shrink_0()
+            .text_sm()
+            .text_color(muted)
+            .children(head)
+            .children(rows)
+            .into_any_element()
+    }
+
+    /// Always in the same place, so pressing again needs no aiming.
+    fn step_button(
+        &self,
+        key: &DrawingKey,
+        by: isize,
+        height: f32,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let (now, count) = self.frame(key, cx).unwrap_or_default();
+        let usable = now.checked_add_signed(by).is_some_and(|ix| ix < count);
+        let (name, icon, label) = match by {
+            ..0 => ("back", IconName::ChevronLeft, to_user::PREVIOUS_PICTURE),
+            _ => ("on", IconName::ChevronRight, to_user::NEXT_PICTURE),
+        };
+        let id = format!("{name}-{}", picture_id(key));
+        let key = key.clone();
+        control(id, icon, label, height, cx)
+            .when(!usable, |this| this.opacity(0.35))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.step_picture(key.clone(), by, cx)
+            }))
+    }
+
+    /// One figure that moves. `whole` is the version that fills the window.
+    fn figure(
+        &self,
+        key: DrawingKey,
+        whole: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let show = self.shows.get(&key)?.clone();
+        let state = show.read(cx);
+        let muted = cx.theme().muted_foreground;
+        let Some(spec) = &state.spec else {
+            let text = div().text_sm().text_color(muted);
+            return Some(text.child(to_user::BROKEN_FIGURE).into_any_element());
+        };
+        let (now, count) = (state.at, spec.steps());
+        let (playing, over) = (state.playing, state.is_over());
+        let title = spec.title().to_string();
+        let caption = spec.caption(now).to_string();
+        let longest = (0..count).map(|ix| spec.caption(ix).chars().count());
+        let longest = longest.max().unwrap_or(0);
+        let id = picture_id(&key);
+        let height = if whole { 56. } else { 36. };
+        let accent = cx.theme().primary;
+        let faint = cx.theme().foreground.opacity(0.18);
+        let open_key = key.clone();
+        let paper = div()
+            .id(SharedString::from(format!("figure-{id}")))
+            .role(Role::Button)
+            .aria_label(title)
+            .w_full()
+            .rounded(cx.theme().radius * 1.5)
+            .overflow_hidden()
+            .bg(rgb(0x14161b))
+            .map(|this| match whole {
+                true => this.flex_1().min_h_0(),
+                false => this.flex_shrink_0(),
+            })
+            .child(show::paper(&show, whole, window, cx))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.stage = (!whole).then(|| open_key.clone());
+                cx.notify();
+            }));
+        let controls = (count > 1).then(|| {
+            let (icon, label) = match (playing, over) {
+                (true, _) => (IconName::Pause, to_user::PAUSE_FIGURE),
+                (_, true) => (IconName::RotateCw, to_user::REPLAY_FIGURE),
+                _ => (IconName::Play, to_user::PLAY_FIGURE),
+            };
+            let play_key = key.clone();
+            let play = control(format!("play-{id}"), icon, label, height, cx).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.touched = Some(play_key.clone());
+                    show.update(cx, |show, cx| show.play_or_pause(cx))
+                }),
+            );
+            let back = self.step_button(&key, -1, height, cx);
+            let on = self.step_button(&key, 1, height, cx);
+            let steps = (0..count).map(|ix| {
+                let key = key.clone();
+                h_flex()
+                    .id(SharedString::from(format!("step-{id}-{ix}")))
+                    .role(Role::Button)
+                    .aria_label(format!("{} / {count}", ix + 1))
+                    .flex_1()
+                    .max_w(px(90.))
+                    .h(px(height))
+                    .cursor_pointer()
+                    .hover(|this| this.opacity(0.7))
+                    .child(div().w_full().h(px(5.)).rounded_full().bg(if ix <= now {
+                        accent
+                    } else {
+                        faint
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.show_picture(key.clone(), ix, cx)
+                    }))
+            });
+            h_flex()
+                .w_full()
+                .flex_shrink_0()
+                .gap_2()
+                .child(back)
+                .child(play)
+                .child(on)
+                .children(steps)
+        });
+        // Room for the longest sentence, so the buttons stay where they are.
+        let lines = (longest as f32 / 85.).ceil();
+        Some(
+            v_flex()
+                .w_full()
+                .max_w(px(if whole { 4000. } else { 900. }))
+                .gap_2()
+                .when(whole, |this| this.h_full())
+                .when(!whole, |this| this.flex_shrink_0())
+                .child(paper)
+                .when(longest > 0, |this| {
+                    this.child(
+                        div()
+                            .flex_shrink_0()
+                            .min_h(px(lines * if whole { 30. } else { 24. }))
+                            .font_weight(FontWeight::MEDIUM)
+                            .when(whole, |this| this.text_xl())
+                            .child(caption),
+                    )
+                })
+                .children(controls)
+                .into_any_element(),
+        )
+    }
+
+    /// One drawing with its steps. `whole` is the version that fills the window.
+    fn picture(&self, key: DrawingKey, whole: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let drawing = self.drawing(&key)?;
+        let count = drawing.pictures.len();
+        let now = self.pictures.get(&key).copied().unwrap_or(0).min(count - 1);
+        let picture = &drawing.pictures[now];
+        let accent = cx.theme().primary;
+        let id = picture_id(&key);
+        let height = if whole { 72. } else { 48. };
+        let back = self.step_button(&key, -1, height, cx);
+        let on = self.step_button(&key, 1, height, cx);
+        let strip = (count > 1).then(|| {
+            let small = drawing.pictures.iter().enumerate().map(|(ix, small)| {
+                let key = key.clone();
+                div()
+                    .id(SharedString::from(format!("small-{id}-{ix}")))
+                    .role(Role::Button)
+                    .aria_label(format!("{} / {count}", ix + 1))
+                    .flex_shrink_0()
+                    .h(px(height))
+                    .w(px(height * small.ratio))
+                    .rounded(cx.theme().radius)
+                    .overflow_hidden()
+                    .border_2()
+                    .border_color(if ix == now {
+                        accent
+                    } else {
+                        transparent_black()
+                    })
+                    .when(ix != now, |this| this.opacity(0.55))
+                    .hover(|this| this.opacity(1.))
+                    .cursor_pointer()
+                    .child(
+                        img(small.file.clone())
+                            .size_full()
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.show_picture(key.clone(), ix, cx)
+                    }))
+            });
+            h_flex()
+                .id(SharedString::from(format!("strip-{id}")))
+                .flex_shrink_0()
+                .max_w_full()
+                .overflow_x_scroll()
+                .gap_2()
+                .child(back)
+                .child(on)
+                .children(small)
+        });
+        let open_key = key.clone();
+        let image = div()
+            .id(SharedString::from(format!("picture-{id}")))
+            .role(Role::Button)
+            .aria_label(drawing.title.clone())
+            .rounded(cx.theme().radius * 1.5)
+            .overflow_hidden()
+            .bg(rgb(0x14161b))
+            .map(|this| match whole {
+                true => this.w_full().flex_1().min_h_0(),
+                false => this
+                    .flex_shrink_0()
+                    .w(px(300. * picture.ratio))
+                    .max_w_full()
+                    .aspect_ratio(picture.ratio),
+            })
+            .child(
+                img(picture.file.clone())
+                    .size_full()
+                    .object_fit(ObjectFit::Contain)
+                    .with_animation(
+                        SharedString::from(format!("picture-{id}-{now}-{whole}")),
+                        Animation::new(ENTER).with_easing(ease_out_quint()),
+                        |this, delta| this.opacity(0.4 + 0.6 * delta),
+                    ),
+            )
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.stage = (!whole).then(|| open_key.clone());
+                cx.notify();
+            }));
+        let caption = Some(picture.caption.clone()).filter(|c| !c.is_empty());
+        Some(
+            v_flex()
+                .w_full()
+                .gap_2()
+                .when(whole, |this| this.h_full())
+                .when(!whole, |this| this.flex_shrink_0())
+                .child(image)
+                .children(strip)
+                .children(caption.map(|caption| {
+                    div()
+                        .flex_shrink_0()
+                        .child(caption)
+                        .map(|this| match whole {
+                            true => this.text_xl(),
+                            false => this.text_sm(),
+                        })
+                }))
+                .into_any_element(),
+        )
+    }
+
+    fn stage_view(&self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let key = self.stage.clone()?;
+        let picture = match self.shows.contains_key(&key) {
+            true => self.figure(key, true, window, cx),
+            false => self.picture(key, true, cx),
+        }?;
+        Some(
+            div()
+                .id("stage")
+                .track_focus(&self.stage_focus)
+                .key_context("Stage")
+                .absolute()
+                .inset_0()
+                .p_8()
+                .occlude()
+                .bg(cx.theme().background)
+                .child(picture),
+        )
+    }
+
+    /// Goes along with the end of the answer until the user scrolls up. Says whether there is
+    /// more below, and whether any of it is new.
+    fn follow_down(&mut self, key: &AnswerKey, answer: &Answer) -> (ScrollHandle, Option<bool>) {
+        let place = self.places.entry(key.clone()).or_default();
+        let size = answer.text.len() + answer.steps.len();
+        let left = place.scroll.max_offset().y + place.scroll.offset().y;
+        let at_end = left <= px(AT_END);
+        if std::mem::take(&mut place.moved) {
+            place.loose = !at_end;
+        }
+        if !place.loose {
+            if place.size != Some(size) {
+                place.changed = Some(Instant::now());
+            }
+            place.size = Some(size);
+            // Text and drawings take a few frames to reach their height.
+            let settling = place.changed.is_some_and(|at| at.elapsed() < SETTLE);
+            if settling || answer.status == AnswerStatus::Running {
+                place.scroll.scroll_to_bottom();
+                return (place.scroll.clone(), None);
+            }
+        }
+        let new = place.size.is_some_and(|seen| size > seen);
+        (place.scroll.clone(), (!at_end).then_some(new))
+    }
+
+    fn choice_row(
+        &self,
+        key: &AnswerKey,
+        provider: Provider,
+        choices: Vec<String>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let buttons = choices.into_iter().enumerate().map(|(ix, choice)| {
+            let (job, text) = (key.0.clone(), choice.clone());
+            Button::new(SharedString::from(format!("pick-{}-{ix}", key.2)))
+                .small()
+                .when(ix == 0, |this| this.primary())
+                .label(choice)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.reply_in(&job, Some(provider), text.clone(), cx);
+                }))
+        });
+        let row = h_flex().flex_shrink_0().py_1().gap_2().flex_wrap();
+        row.children(buttons).into_any_element()
+    }
+
+    fn down_arrow(
+        &self,
+        key: &AnswerKey,
+        new: bool,
+        color: Hsla,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let key = key.clone();
+        let arrow = h_flex()
+            .id("down")
+            .role(Role::Button)
+            .aria_label(to_user::TO_THE_END)
+            .h(px(32.))
+            .min_w(px(32.))
+            .justify_center()
+            .gap_1()
+            .rounded_full()
+            .border_1()
+            .shadow_md()
+            .text_sm()
+            .cursor_pointer()
+            .map(|this| match new {
+                true => this
+                    .px_3()
+                    .bg(color)
+                    .border_color(color)
+                    .text_color(gpui_kit::white())
+                    .child(to_user::NEW_BELOW),
+                false => this
+                    .bg(cx.theme().background)
+                    .border_color(cx.theme().border)
+                    .hover(|this| this.border_color(color)),
+            })
+            .child(Icon::new(IconName::ArrowDown).small())
+            .tooltip(|window, cx| Tooltip::new(to_user::TO_THE_END_KEY).build(window, cx))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.places.remove(&key);
+                cx.notify();
+            }));
+        h_flex()
+            .absolute()
+            .bottom_2()
+            .left_0()
+            .right_0()
+            .justify_center()
+            .child(arrow)
+    }
+
+    fn card(
+        &mut self,
+        key: AnswerKey,
+        turn: &Turn,
+        state: CardState,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let answer = &turn.answers[key.2];
+        let provider = answer.provider;
+        let color = provider_color(provider);
+        let running = answer.status == AnswerStatus::Running;
+        let muted = cx.theme().muted_foreground;
+        let card_ix = key.2;
+        let id = format!("{}-{}-{}", key.0, key.1, key.2);
+        let pieces = match state.narrow {
+            true => Vec::new(),
+            false => self.pieces(&key, cx),
+        };
+        let last = pieces.len().saturating_sub(1);
+        let pieces: Vec<_> = pieces
+            .into_iter()
+            .enumerate()
+            .filter_map(|(ix, piece)| match piece {
+                Piece::Text(text, _) => Some(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .child(
+                            TextView::new(&text)
+                                .on_link_click({
+                                    let (this, id) = (cx.entity().downgrade(), Some(key.0.clone()));
+                                    move |link, _, _, cx| {
+                                        this.update(cx, |this, cx| {
+                                            this.open_link(link, id.as_deref(), cx)
+                                        })
+                                        .ok();
+                                    }
+                                })
+                                .selectable(state.open)
+                                .stream_fade(running && ix == last),
+                        )
+                        .into_any_element(),
+                ),
+                Piece::Figure(key) => self.figure(key, false, window, cx),
+                Piece::Did(steps) => Some(self.steps_view(
+                    &key,
+                    &answer.steps[steps.clone()],
+                    steps.start,
+                    running && ix == last,
+                    cx,
+                )),
+                Piece::Said(step) => Some(said(
+                    &format!("said-{}-{}-{}-{step}", key.0, key.1, key.2),
+                    &answer.steps[step].what,
+                    None,
+                    cx,
+                )),
+                Piece::Choices(choices) => {
+                    let open = ix == last && state.can_ask && !state.narrow;
+                    open.then(|| self.choice_row(&key, provider, choices, cx))
+                }
+                Piece::Unfinished => Some(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap_2()
+                        .text_sm()
+                        .text_color(muted)
+                        .child(breathing_dot("drawing", color))
+                        .child(to_user::DRAWING)
+                        .into_any_element(),
+                ),
+            })
+            .collect();
+        let status = match answer.status {
+            AnswerStatus::Running if answer.text.is_empty() => Some(to_user::THINKING.to_string()),
+            AnswerStatus::Running if waits_behind(answer) => {
+                Some(to_user::WAITS_FOR_COMMAND.into())
+            }
+            AnswerStatus::Running => Some(to_user::WRITING.into()),
+            AnswerStatus::Stopped => Some(match &answer.stopped_by {
+                Some(by) => to_user::stopped_by(by),
+                None => to_user::STOPPED.into(),
+            }),
+            AnswerStatus::Failed => Some(to_user::FAILED.into()),
+            AnswerStatus::Done => None,
+        };
+        let held = self.dragging.as_ref().map(|d| d.key.clone());
+        let is_held = held.as_ref() == Some(&key);
+        let accepts = held.is_some()
+            && !is_held
+            && state.can_ask
+            && answer.is_shareable()
+            && self.has_agent(provider);
+        let drag = (!running && !answer.text.trim().is_empty()).then(|| CardDrag {
+            key: key.clone(),
+            provider,
+        });
+        let workspace = cx.entity().downgrade();
+        let pick_up = move |drag: &CardDrag, _: Point<Pixels>, _: &mut Window, cx: &mut App| {
+            workspace
+                .update(cx, |this, cx| {
+                    this.dragging = Some(drag.clone());
+                    cx.notify();
+                })
+                .ok();
+            cx.new(|_| drag.clone())
+        };
+        let header = h_flex()
+            .id("header")
+            .flex_shrink_0()
+            .gap_2()
+            .px_4()
+            .py_3()
+            .text_sm()
+            .map(|this| match running {
+                true => this.child(breathing_dot("breath", color)),
+                false => this.child(dot(color)),
+            })
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(provider.name()),
+            )
+            .when(state.open, |this| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(answer.model.clone()),
+                )
+            })
+            .when(answer.reads && !state.narrow, |this| {
+                let reads = if running {
+                    to_user::ONLY_READING
+                } else {
+                    to_user::ONLY_READ
+                };
+                this.child(div().text_xs().text_color(muted).child(reads))
+            })
+            .when_some(status, |this, status| {
+                this.child(div().text_xs().text_color(muted).child(status))
+            })
+            .when(state.open && !state.single, |this| {
+                this.child(div().flex_1()).child(
+                    Button::new("shrink")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Minimize)
+                        .tooltip(to_user::SHRINK)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_card(card_ix, cx)
+                        })),
+                )
+            })
+            // An open card keeps its text selectable, so only its header is a handle.
+            .when(state.open, |this| match drag.clone() {
+                Some(drag) => this.cursor_grab().on_drag(drag, pick_up.clone()),
+                None => this,
+            });
+        let (scroll, below) = self.follow_down(&key, answer);
+        let wheeled = key.clone();
+        let body = v_flex()
+            .id("body")
+            .flex_initial()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&scroll)
+            .on_scroll(cx.listener(move |this, _, _, cx| {
+                if let Some(place) = this.places.get_mut(&wheeled) {
+                    place.moved = true;
+                }
+                cx.notify();
+            }))
+            .px_4()
+            .pb_3()
+            .gap_2()
+            .when(!state.narrow, |this| {
+                let drawings = 0..answer.drawings.len();
+                this.children(drawings.filter_map(|ix| self.picture((key.clone(), ix), false, cx)))
+            })
+            .children(pieces)
+            .when_some(
+                answer.error.clone().filter(|_| !state.narrow),
+                |this, error| {
+                    this.child(div().text_sm().text_color(cx.theme().danger).child(error))
+                },
+            );
+        let grow = |open: Option<usize>| match open {
+            Some(ix) if ix == card_ix => 6.,
+            _ => 1.,
+        };
+        let (from, to) = (grow(self.previous_card), grow(self.open_card));
+        let target_key = key.clone();
+        v_flex()
+            .id(SharedString::from(format!("card-{id}")))
+            .group("card")
+            .role(Role::Button)
+            .aria_label(to_user::answer_of(provider))
+            .relative()
+            .flex_basis(px(0.))
+            .min_w(px(150.))
+            .max_h_full()
+            .when(state.single, |this| this.max_w(px(820.)))
+            .overflow_hidden()
+            .rounded(cx.theme().radius * 2.)
+            .border_1()
+            .border_color(color.opacity(0.45))
+            .bg(color.opacity(0.07))
+            .when(is_held, |this| this.opacity(0.4))
+            .hover(|this| this.border_color(color).bg(color.opacity(0.1)))
+            .child(header)
+            .child(
+                v_flex()
+                    .relative()
+                    .flex_initial()
+                    .min_h_0()
+                    .child(body)
+                    .children(below.map(|new| self.down_arrow(&key, new, color, cx))),
+            )
+            .when(!running && !state.narrow, |this| {
+                this.child(self.card_actions(key, turn, state, cx))
+            })
+            .when(!state.open, |this| {
+                this.cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_card(card_ix, cx)))
+                    .when_some(drag, |this, drag| this.on_drag(drag, pick_up))
+            })
+            .when(accepts, |this| {
+                this.child(
+                    h_flex()
+                        .id("merge")
+                        .absolute()
+                        .inset_0()
+                        .justify_center()
+                        .bg(cx.theme().background.opacity(0.8))
+                        .text_color(cx.theme().foreground)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(to_user::MERGE)
+                        .drag_over::<CardDrag>(move |this, _, _, _| this.bg(color.opacity(0.85)))
+                        .on_drop(cx.listener(move |this, drag: &CardDrag, _, cx| {
+                            this.dragging = None;
+                            if drag.key != target_key {
+                                this.merge(&[drag.provider, provider], provider, cx);
+                            }
+                        })),
+                )
+            })
+            .with_animation(
+                SharedString::from(format!("size-{id}-{:?}", self.open_card)),
+                Animation::new(ENTER).with_easing(ease_out_quint()),
+                move |mut this, delta| {
+                    this.style().flex_grow = Some(from + (to - from) * delta);
+                    this
+                },
+            )
+            .into_any_element()
+    }
+
+    fn card_actions(
+        &self,
+        key: AnswerKey,
+        turn: &Turn,
+        state: CardState,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let answer = &turn.answers[key.2];
+        let author = answer.provider;
+        let has_text = !answer.text.trim().is_empty();
+        let done = answer.status == AnswerStatus::Done;
+        let text = answer.words();
+        let (save_key, retry_key) = (key.clone(), key);
+        let checkers: Vec<_> = Provider::ALL
+            .into_iter()
+            .filter(|p| *p != author && self.has_agent(*p))
+            .collect();
+        let authors: Vec<_> = turn
+            .answers
+            .iter()
+            .filter(|a| a.is_shareable())
+            .map(|a| a.provider)
+            .collect();
+        h_flex()
+            .flex_shrink_0()
+            .px_3()
+            .pb_3()
+            .gap_1()
+            .flex_wrap()
+            .when(done && !state.open, |this| {
+                this.opacity(0.)
+                    .group_hover("card", |this| this.opacity(1.))
+            })
+            .when(!done && state.can_ask, |this| {
+                this.child(
+                    Button::new("retry")
+                        .outline()
+                        .xsmall()
+                        .label(to_user::RETRY)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.retry(retry_key.clone(), cx)
+                        })),
+                )
+            })
+            .when(has_text, |this| {
+                this.child(
+                    Button::new("copy")
+                        .ghost()
+                        .xsmall()
+                        .label(to_user::COPY)
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
+                        }),
+                )
+            })
+            .when(done && has_text && self.settings.vault.is_some(), |this| {
+                this.child(
+                    Button::new("save")
+                        .ghost()
+                        .xsmall()
+                        .disabled(answer.saved)
+                        .label(if answer.saved {
+                            to_user::SAVED_TO_NOTES
+                        } else {
+                            to_user::SAVE_TO_NOTES
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.save_to_beyin(save_key.clone(), cx)
+                        })),
+                )
+            })
+            .when(done && has_text && state.can_ask && state.open, |this| {
+                this.children(checkers.into_iter().map(|checker| {
+                    Button::new(checker.name())
+                        .ghost()
+                        .xsmall()
+                        .label(to_user::let_check(checker))
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.ask_to_check(author, checker, cx)
+                            }),
+                        )
+                }))
+                .when(authors.len() > 1, |this| {
+                    this.child(
+                        Button::new("merge-all")
+                            .ghost()
+                            .xsmall()
+                            .label(to_user::MERGE_ALL)
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.merge(&authors, author, cx)),
+                            ),
+                    )
+                })
+            })
+    }
+
+    /// Takes the composer's place while a card is held.
+    fn drop_tray(&self, drag: &CardDrag, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let job = self.job(&drag.key.0)?;
+        let answer = job.turns.get(drag.key.1)?.answers.get(drag.key.2)?;
+        let done = answer.status == AnswerStatus::Done;
+        let can_ask = done && drag.key.1 + 1 == job.turns.len() && !job.is_running();
+        let neutral = cx.theme().foreground;
+        let author = drag.provider;
+        let mut tiles: Vec<Stateful<Div>> = Provider::ALL
+            .into_iter()
+            .filter(|p| can_ask && *p != author && self.has_agent(*p))
+            .map(|checker| {
+                drop_tile(
+                    checker.name(),
+                    provider_color(checker),
+                    to_user::SHOULD_CHECK,
+                )
+                .on_drop(cx.listener(move |this, drag: &CardDrag, _, cx| {
+                    this.dragging = None;
+                    this.ask_to_check(drag.provider, checker, cx)
+                }))
+            })
+            .collect();
+        if done && !answer.saved && self.settings.vault.is_some() {
+            tiles.push(
+                drop_tile(to_user::NOTES, neutral, to_user::KEEP).on_drop(cx.listener(
+                    |this, drag: &CardDrag, _, cx| {
+                        this.dragging = None;
+                        this.save_to_beyin(drag.key.clone(), cx)
+                    },
+                )),
+            );
+        }
+        let text = answer.words();
+        tiles.push(
+            drop_tile(to_user::CLIPBOARD, neutral, to_user::DROP_COPY).on_drop(cx.listener(
+                move |this, _: &CardDrag, _, cx| {
+                    this.dragging = None;
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                    cx.notify();
+                },
+            )),
+        );
+        Some(
+            h_flex()
+                .relative()
+                .w_full()
+                .flex_shrink_0()
+                .px_6()
+                .py_5()
+                .gap_3()
+                .children(tiles)
+                .with_animation(
+                    "tray",
+                    Animation::new(ENTER).with_easing(ease_out_quint()),
+                    |this, delta| this.opacity(delta).top(px((1. - delta) * 24.)),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn question_card(
+        &self,
+        question: &approval::Question,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let color = cx.theme().warning;
+        v_flex()
+            .relative()
+            .w_full()
+            .max_w(px(868.))
+            .mx_auto()
+            .flex_shrink_0()
+            .px_6()
+            .py_5()
+            .child(
+                v_flex()
+                    .gap_3()
+                    .p_4()
+                    .rounded(cx.theme().radius * 2.)
+                    .border_2()
+                    .border_color(color)
+                    .bg(color.opacity(0.08))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(to_user::asks_permission(&question.agent)),
+                    )
+                    .when(!question.reason.is_empty(), |this| {
+                        this.child(div().text_sm().child(question.reason.clone()))
+                    })
+                    .child(
+                        div()
+                            .id("action")
+                            .max_h(px(160.))
+                            .overflow_y_scroll()
+                            .p_3()
+                            .rounded(cx.theme().radius)
+                            .bg(cx.theme().muted)
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_xs()
+                            .child(question.action.clone()),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("allow")
+                                    .primary()
+                                    .small()
+                                    .label(to_user::YES)
+                                    .tooltip("⌘Enter")
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.answer_question(true, cx)
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                Button::new("deny")
+                                    .ghost()
+                                    .small()
+                                    .label(to_user::NO)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.answer_question(false, cx)
+                                    })),
+                            ),
+                    ),
+            )
+            .with_animation(
+                "question",
+                Animation::new(ENTER).with_easing(ease_out_quint()),
+                |this, delta| this.opacity(delta).top(px((1. - delta) * 24.)),
+            )
+    }
+
+    fn key_sheet(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let groups = to_user::SHORTCUTS.iter().map(|(title, keys)| {
+            v_flex()
+                .flex_1()
+                .gap_3()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(*title))
+                .children(keys.iter().map(|(key, label)| {
+                    v_flex()
+                        .child(div().text_sm().child(*label))
+                        .child(div().text_xs().text_color(muted).child(*key))
+                }))
+        });
+        div()
+            .id("keys")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(cx.theme().background.opacity(0.7))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.show_keys = false;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_8()
+                    .w(px(800.))
+                    .p_8()
+                    .rounded(cx.theme().radius * 3.)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().popover)
+                    .shadow_lg()
+                    .children(groups),
+            )
+            .with_animation(
+                "keys",
+                Animation::new(ENTER).with_easing(ease_out_quint()),
+                |this, delta| this.opacity(delta),
+            )
+    }
+
+    fn folder_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let name = self
+            .folder()
+            .and_then(|f| f.file_name())
+            .map(|name| name.to_string_lossy().into_owned());
+        let path = self.folder().map(|f| f.display().to_string());
+        Button::new("folder")
+            .ghost()
+            .small()
+            .icon(IconName::Folder)
+            .label(name.unwrap_or_else(|| to_user::NO_FOLDER.into()))
+            .tooltip(path.unwrap_or_else(|| to_user::PICK_OR_DROP_FOLDER.into()))
+            .on_click(cx.listener(|this, _, _, cx| this.pick_folder(cx)))
+    }
+
+    fn limits_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let now = crate::model::now_millis() / 1000;
+        let here = Provider::ALL.into_iter().filter(|p| self.has_agent(*p));
+        let columns = here.map(|provider| {
+            let rows: Vec<_> = match self.limits.get(&provider) {
+                None => vec![div().text_color(muted).child(to_user::ASKING_LIMITS)],
+                Some(Err(error)) => vec![div().text_color(muted).child(error.clone())],
+                Some(Ok(limits)) => limits
+                    .iter()
+                    .map(|limit| {
+                        let left = limit.resets.map(|at| at.saturating_sub(now));
+                        // What was read before the limit started over is no longer true.
+                        let used = if left == Some(0) { 0 } else { limit.used };
+                        let color = match used >= NEARLY_FULL {
+                            true => cx.theme().danger,
+                            false => provider_color(provider),
+                        };
+                        let part = relative(used.min(100) as f32 / 100.);
+                        let left = left.filter(|left| *left > 0).map(to_user::starts_over);
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(div().min_w_0().truncate().child(limit.name.clone()))
+                                    .child(div().flex_shrink_0().child(to_user::used(used))),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h_1()
+                                    .rounded_full()
+                                    .bg(cx.theme().foreground.opacity(0.12))
+                                    .child(div().h_full().w(part).rounded_full().bg(color)),
+                            )
+                            .children(
+                                left.map(|left| div().text_xs().text_color(muted).child(left)),
+                            )
+                    })
+                    .collect(),
+            };
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_3()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(dot(provider_color(provider)))
+                        .child(provider.name()),
+                )
+                .children(rows)
+        });
+        h_flex()
+            .w_full()
+            .items_start()
+            .gap_6()
+            .p_4()
+            .text_sm()
+            .rounded(cx.theme().radius * 2.)
+            .border_1()
+            .border_color(cx.theme().border)
+            .children(columns)
+    }
+
+    /// What to call the chosen model; nothing while the program picks by itself.
+    fn model_name(&self, provider: Provider) -> Option<String> {
+        let id = self.settings.model(provider);
+        let known = self.models.get(&provider).and_then(|m| m.as_ref().ok());
+        let known = known.into_iter().flatten().find(|m| m.id == id);
+        let name = known.map_or(id.clone(), |m| m.name.clone());
+        (!id.is_empty()).then_some(name)
+    }
+
+    /// Opens above the agent's button while the pointer is on either.
+    fn model_list(
+        &self,
+        provider: Provider,
+        ix: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let chosen = self.settings.model(provider);
+        let note = match self.models.get(&provider) {
+            _ if !self.has_agent(provider) => Some(to_user::not_on_this_mac(provider.name())),
+            None => Some(to_user::ASKING_MODELS.into()),
+            Some(Err(error)) => Some(error.clone()),
+            Some(Ok(_)) => None,
+        };
+        let models = self.models.get(&provider).and_then(|m| m.as_ref().ok());
+        let rows = models.into_iter().flatten().map(|model| {
+            let id = model.id.clone();
+            let on = id == chosen;
+            h_flex()
+                .id(SharedString::from(format!(
+                    "model-{}-{id}",
+                    provider.name()
+                )))
+                .role(Role::Button)
+                .aria_label(model.name.clone())
+                .flex_shrink_0()
+                .h(px(30.))
+                .px_2()
+                .gap_2()
+                .rounded(cx.theme().radius)
+                .cursor_pointer()
+                .hover(|this| this.bg(cx.theme().foreground.opacity(0.08)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(model.name.clone()),
+                )
+                .when(on, |this| {
+                    let color = provider_color(provider);
+                    this.child(Icon::new(IconName::Check).small().text_color(color))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.choose_model(provider, id.clone(), cx)
+                }))
+        });
+        let rows: Vec<_> = rows.collect();
+        let list = v_flex()
+            .id("models")
+            .occlude()
+            .absolute()
+            .left_0()
+            .w(px(270.))
+            .p_1()
+            .text_sm()
+            .rounded(cx.theme().radius * 1.5)
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().popover)
+            .shadow_lg()
+            .on_hover(cx.listener(move |this, over: &bool, _, cx| this.point_at_models(*over, cx)))
+            .child(
+                h_flex()
+                    .px_2()
+                    .py_1()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(dot(provider_color(provider)))
+                    .child(div().flex_1().child(provider.name()))
+                    .child(format!("⌘{}", ix + 1)),
+            )
+            .children(note.map(|note| div().px_2().py_1().text_color(muted).child(note)))
+            .child(
+                v_flex()
+                    .id("model-rows")
+                    .max_h(px(330.))
+                    .overflow_y_scroll()
+                    .children(rows),
+            )
+            .with_animation(
+                SharedString::from(format!("models-{}", provider.name())),
+                Animation::new(ENTER).with_easing(ease_out_quint()),
+                |this, delta| this.opacity(delta).bottom(px(26. + delta * 6.)),
+            );
+        deferred(list)
+    }
+
+    fn composer_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let busy = self.selected_job().is_some_and(Job::is_running);
+        let empty = self.typed(cx).is_empty();
+        let attached: Vec<_> = self
+            .attached
+            .iter()
+            .map(|file| {
+                let gone = file.clone();
+                let remove = Button::new(SharedString::from(format!("detach-{}", file.display())))
+                    .xsmall()
+                    .icon(IconName::Close)
+                    .tooltip(to_user::DETACH)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.detach(&gone, cx)
+                    }));
+                div()
+                    .relative()
+                    .child(attachment("attached", file, cx))
+                    .child(div().absolute().top_1().right_1().child(remove))
+            })
+            .collect();
+        let mine = self
+            .watches
+            .iter()
+            .filter(|w| Some(&w.job) == self.selected.as_ref());
+        let watches: Vec<_> = mine
+            .map(|watch| {
+                let id = watch.id.clone();
+                let muted = cx.theme().muted_foreground;
+                h_flex()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(breathing_dot(
+                        SharedString::from(format!("watch-{id}")),
+                        provider_color(watch.agent),
+                    ))
+                    .child(div().min_w_0().truncate().child(watch.reason.clone()))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .child(format!("· {}", to_user::watch_pace(watch))),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("end-{id}")))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .tooltip(to_user::STOP_WATCHING)
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.stop_watching(&id, cx)),
+                            ),
+                    )
+            })
+            .collect();
+        let limits = self
+            .show_limits
+            .then(|| self.limits_view(cx).into_any_element());
+        let this = cx.entity().downgrade();
+        let targets = Provider::ALL.into_iter().enumerate().map(|(ix, provider)| {
+            let on = self.settings.targets.contains(&provider);
+            let name = self.model_name(provider);
+            let targets = &self.settings.targets;
+            let place = targets.iter().position(|p| *p == provider);
+            let part = place
+                .filter(|_| targets.len() > 1)
+                .map(|place| match place {
+                    0 => to_user::WRITES,
+                    _ => to_user::READS,
+                });
+            let button = Button::new(provider.name())
+                .small()
+                .map(|this| if on { this.outline() } else { this.ghost() })
+                .selected(on)
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .child(dot(provider_color(provider)).opacity(if on { 1. } else { 0.3 }))
+                        .child(provider.name())
+                        .children(name.map(|name| {
+                            let name = div().max_w(px(130.)).truncate().text_xs().child(name);
+                            name.text_color(cx.theme().muted_foreground)
+                        }))
+                        .children(part.map(|part| {
+                            let part = div().text_xs().child(part);
+                            part.text_color(cx.theme().muted_foreground)
+                        }))
+                        .children(self.nearly_full(provider).map(|used| {
+                            let used = div().text_xs().child(format!("%{used}"));
+                            used.text_color(cx.theme().danger)
+                        })),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_target(provider, cx)));
+            div()
+                .id(SharedString::from(format!("point-{}", provider.name())))
+                .relative()
+                .on_hover(
+                    cx.listener(move |this, over: &bool, _, cx| this.point_at(provider, *over, cx)),
+                )
+                .child(button)
+                .when(self.choosing == Some(provider), |this| {
+                    this.child(self.model_list(provider, ix, cx))
+                })
+        });
+        let targets: Vec<_> = targets.collect();
+        let action = if busy {
+            Button::new("stop")
+                .small()
+                .label(to_user::STOP)
+                .tooltip("Esc")
+                .on_click(cx.listener(|this, _, _, cx| this.stop(to_user::STOP, cx)))
+        } else {
+            Button::new("send")
+                .primary()
+                .small()
+                .label(to_user::SEND)
+                .tooltip("Enter")
+                .disabled(empty)
+                .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
+        };
+        v_flex()
+            .w_full()
+            .max_w(px(868.))
+            .mx_auto()
+            .flex_shrink_0()
+            .px_6()
+            .py_5()
+            .gap_2()
+            .children(
+                self.selected_job()
+                    .into_iter()
+                    .flat_map(|job| {
+                        let hint = match self.is_heard(&job.id) {
+                            true => to_user::SOON_READ,
+                            false => to_user::WAITS_ITS_TURN,
+                        };
+                        let waiting = job.queue.iter();
+                        waiting.map(move |text| (text.clone(), hint))
+                    })
+                    .enumerate()
+                    .map(|(ix, (text, hint))| {
+                        said(&format!("waiting-{ix}"), &text, Some(hint), cx)
+                    }),
+            )
+            .children(watches)
+            .children(limits)
+            .when_some(self.notice.clone(), |this, notice| {
+                this.child(
+                    h_flex()
+                        .gap_2()
+                        .text_sm()
+                        .child(div().flex_1().min_w_0().child(notice))
+                        .child(
+                            Button::new("dismiss")
+                                .ghost()
+                                .xsmall()
+                                .label(to_user::CLOSE)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.notice = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            .child(
+                v_flex()
+                    .w_full()
+                    .p_2()
+                    .gap_2()
+                    .rounded(cx.theme().radius * 2.)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .when(!attached.is_empty(), |this| {
+                        this.child(h_flex().flex_wrap().gap_2().children(attached))
+                    })
+                    .child(Textarea::new(&self.composer).appearance(false).on_paste(
+                        move |item, _, cx| {
+                            this.update(cx, |this, cx| this.paste(item, cx))
+                                .unwrap_or(false)
+                        },
+                    ))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .children(targets)
+                            .child(self.folder_button(cx))
+                            .child(
+                                Button::new("attach")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Plus)
+                                    .label(to_user::ATTACH)
+                                    .tooltip(to_user::ATTACH_KEY)
+                                    .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))),
+                            )
+                            .child(
+                                Button::new("limits")
+                                    .ghost()
+                                    .small()
+                                    .label(to_user::LIMITS)
+                                    .selected(self.show_limits)
+                                    .tooltip(to_user::LIMITS_KEY)
+                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_limits(cx))),
+                            )
+                            .child(div().flex_1())
+                            .when(!empty, |this| {
+                                this.child(
+                                    Button::new("park")
+                                        .ghost()
+                                        .small()
+                                        .label(to_user::PARK)
+                                        .tooltip("⌘K")
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.park(window, cx)
+                                            }),
+                                        ),
+                                )
+                            })
+                            .child(action),
+                    ),
+            )
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The arrows belong to the drawing while it fills the window.
+        let staged = self.stage_focus.is_focused(window);
+        let covered = self.settings_page.is_some() || self.question().is_some();
+        let writing = self.composer.focus_handle(cx).is_focused(window);
+        let resting = self.desk_focus.is_focused(window);
+        let listed = self.rail_focus.is_focused(window);
+        if !listed && self.naming.is_none() && !self.searching {
+            self.navigating = false;
+        }
+        if self.stage.is_some() {
+            if !staged {
+                self.stage_focus.focus(window, cx);
+            }
+        } else if covered {
+            if staged || writing {
+                self.desk_focus.focus(window, cx);
+            }
+        } else if staged || resting || (listed && !self.navigating) {
+            self.composer
+                .update(cx, |state, cx| state.focus(window, cx));
+        }
+        if !cx.has_active_drag() {
+            self.dragging = None;
+        }
+        let tray = self
+            .dragging
+            .clone()
+            .and_then(|drag| self.drop_tray(&drag, cx));
+        self.tidy_toasts();
+        let pill = self.pill(cx);
+        let main = match &self.settings_page {
+            Some((page, _)) => div()
+                .relative()
+                .size_full()
+                .child(page.clone())
+                .children(self.toast_view(cx))
+                .into_any_element(),
+            None => v_flex()
+                .size_full()
+                .relative()
+                .child(self.top_bar(cx))
+                .child(
+                    v_flex()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(self.desk(window, cx))
+                        .children(self.toast_view(cx)),
+                )
+                .child(match (tray, self.question().cloned()) {
+                    (Some(tray), _) => tray,
+                    (None, Some(question)) => self.question_card(&question, cx).into_any_element(),
+                    (None, None) => self.composer_bar(cx).into_any_element(),
+                })
+                .children(pill)
+                .into_any_element(),
+        };
+        div()
+            .track_focus(&self.desk_focus)
+            .relative()
+            .size_full()
+            .pl(px(RAIL))
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .on_mouse_move(cx.listener(|this, event, _, cx| this.mouse_over_rail(false, event, cx)))
+            .on_action(cx.listener(|this, _: &NewJob, window, cx| this.select(None, window, cx)))
+            .on_action(
+                cx.listener(|this, _: &NextWaiting, window, cx| this.next_waiting(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &PreviousJob, window, cx| this.step(-1, window, cx)))
+            .on_action(cx.listener(|this, _: &NextJob, window, cx| this.step(1, window, cx)))
+            .on_action(
+                cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &StopAnswers, _, cx| this.stop("⌘.", cx)))
+            .on_action(
+                cx.listener(|this, _: &ToggleClaude, _, cx| {
+                    this.toggle_target(Provider::Claude, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &ToggleChatgpt, _, cx| {
+                this.toggle_target(Provider::Chatgpt, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &ToggleGemini, _, cx| {
+                    this.toggle_target(Provider::Gemini, cx)
+                }),
+            )
+            .drag_over::<ExternalPaths>(|this, _, _, cx| this.bg(cx.theme().secondary))
+            .on_drop(
+                cx.listener(|this, paths: &ExternalPaths, _, cx| this.take_in(paths.paths(), cx)),
+            )
+            .on_action(cx.listener(|this, _: &ToggleLimits, _, cx| this.toggle_limits(cx)))
+            .on_action(cx.listener(|this, _: &ToTheEnd, _, cx| this.go_to_end(cx)))
+            .on_action(cx.listener(|this, _: &PickFiles, _, cx| this.pick_files(cx)))
+            .on_action(cx.listener(|this, _: &ToggleList, window, cx| this.toggle_list(window, cx)))
+            .on_action(cx.listener(|this, _: &ListUp, _, cx| this.move_cursor(-1, cx)))
+            .on_action(cx.listener(|this, _: &ListDown, window, cx| this.cursor_down(window, cx)))
+            .on_action(cx.listener(|this, _: &ListIn, _, cx| this.cursor_in(cx)))
+            .on_action(cx.listener(|this, _: &ListOut, _, cx| this.cursor_out(cx)))
+            .on_action(
+                cx.listener(|this, _: &ListOpen, window, cx| this.activate_cursor(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &ListNextArea, _, cx| this.step_area(1, cx)))
+            .on_action(cx.listener(|this, _: &ListPreviousArea, _, cx| this.step_area(-1, cx)))
+            .on_action(cx.listener(|this, _: &ListHold, _, cx| this.hold(cx)))
+            .on_action(cx.listener(|this, _: &ListPutDown, _, cx| this.put_down(cx)))
+            .on_action(cx.listener(|this, _: &ListRaise, _, cx| this.nudge(-1, cx)))
+            .on_action(cx.listener(|this, _: &ListLower, _, cx| this.nudge(1, cx)))
+            .on_action(cx.listener(|this, _: &ListAreaLeft, _, cx| this.nudge_area(-1, cx)))
+            .on_action(cx.listener(|this, _: &ListAreaRight, _, cx| this.nudge_area(1, cx)))
+            .on_action(
+                cx.listener(|this, _: &ListRename, window, cx| this.rename_cursor(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ListNew, window, cx| this.new_job_at_cursor(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &ListPin, _, cx| this.pin_cursor(cx)))
+            .on_action(cx.listener(|this, _: &ListSort, _, cx| this.next_sort(cx)))
+            .on_action(cx.listener(|this, _: &ListTrash, window, cx| this.trash_cursor(window, cx)))
+            .on_action(cx.listener(|this, _: &RenameArea, window, cx| {
+                let id = this.shelf.current().id.clone();
+                this.rename(Naming::Area(id), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &NewProject, window, cx| this.new_project(window, cx)))
+            .on_action(cx.listener(|this, _: &NewArea, window, cx| this.new_area(window, cx)))
+            .on_action(cx.listener(|this, _: &FindJob, window, cx| this.find_job(window, cx)))
+            .on_action(cx.listener(|this, _: &Escape, window, cx| this.escape(window, cx)))
+            .on_action(cx.listener(|this, _: &TrashJob, window, cx| {
+                if let Some(id) = this.selected.clone() {
+                    this.trash(&id, window, cx);
+                }
+            }))
+            .on_action(
+                cx.listener(|this, _: &RestoreJob, window, cx| this.restore_last(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &DenyAction, _, cx| this.answer_question(false, cx)))
+            .on_action(cx.listener(|this, _: &SaveAnswer, _, cx| this.save_focused(cx)))
+            .on_action(cx.listener(|this, _: &CopyAnswer, _, cx| this.copy_focused(cx)))
+            .on_action(cx.listener(|this, _: &RetryAnswer, _, cx| this.retry_failed(cx)))
+            .on_action(cx.listener(|this, _: &MergeAnswers, _, cx| this.merge_focused(cx)))
+            .on_action(cx.listener(|this, _: &CheckWithClaude, _, cx| {
+                this.check_focused(Provider::Claude, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CheckWithChatgpt, _, cx| {
+                this.check_focused(Provider::Chatgpt, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CheckWithGemini, _, cx| {
+                this.check_focused(Provider::Gemini, cx)
+            }))
+            .on_action(cx.listener(|this, _: &AskHelper, window, cx| this.ask_helper(window, cx)))
+            .on_action(cx.listener(|this, _: &LaterReminder, _, cx| this.put_off(false, cx)))
+            .on_action(cx.listener(|this, _: &DropReminder, _, cx| this.put_off(true, cx)))
+            .on_action(cx.listener(|this, _: &ToggleStage, _, cx| this.toggle_stage(cx)))
+            .on_action(
+                cx.listener(|this, _: &ArrowLeft, window, cx| this.arrow_picture(-1, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ArrowRight, window, cx| this.arrow_picture(1, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &PreviousPicture, _, cx| this.step_stage(-1, cx)))
+            .on_action(cx.listener(|this, _: &NextPicture, _, cx| this.step_stage(1, cx)))
+            .on_action(cx.listener(|this, _: &PickFolder, _, cx| this.pick_folder(cx)))
+            .on_action(cx.listener(|this, _: &ShowKeys, _, cx| {
+                this.show_keys = !this.show_keys;
+                cx.notify();
+            }))
+            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
+                this.modifiers_changed(event.modifiers, cx)
+            }))
+            .on_action(cx.listener(|this, _: &AllowAction, _, cx| this.answer_question(true, cx)))
+            .on_action(cx.listener(|this, _: &ParkThought, window, cx| this.park(window, cx)))
+            .on_action(cx.listener(|this, _: &PreviousTurn, _, cx| this.step_turn(-1, cx)))
+            .on_action(cx.listener(|this, _: &EarlierTurn, _, cx| this.arrow_turn(-1, cx)))
+            .on_action(cx.listener(|this, _: &LaterTurn, _, cx| this.arrow_turn(1, cx)))
+            .on_action(
+                cx.listener(|this, _: &EarlierJob, window, cx| this.arrow_job(-1, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &LaterJob, window, cx| this.arrow_job(1, window, cx)))
+            .on_action(cx.listener(|this, _: &NextTurn, _, cx| this.step_turn(1, cx)))
+            .on_action(cx.listener(|this, _: &OpenFirst, window, cx| this.pick(0, window, cx)))
+            .on_action(cx.listener(|this, _: &OpenSecond, window, cx| this.pick(1, window, cx)))
+            .on_action(cx.listener(|this, _: &OpenThird, window, cx| this.pick(2, window, cx)))
+            .child(div().size_full().child(main))
+            .child(self.rail(cx))
+            .children(self.stage_view(window, cx))
+            .when(self.show_keys, |this| this.child(self.key_sheet(cx)))
+    }
+}

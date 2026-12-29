@@ -1,0 +1,1189 @@
+extern crate gpui_kit as gpui;
+
+use gpui_kit::{
+    AppContext as _, ClipboardItem, Entity, Image, ImageFormat, Modifiers, MouseButton, Pixels,
+    Point, SystemNotificationResponse, TestAppContext, VisualTestContext, component::Root, point,
+    px,
+};
+use masa::island::Press;
+use masa::permits::{Permit, Permits};
+use masa::{
+    agents::Agents,
+    approval::{self, Question},
+    model::{AnswerStatus, Provider, Waiting},
+    store::Store,
+    ui::{self, Backend, Workspace},
+    watch::{self, Watch},
+};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path, time::Duration};
+
+struct World {
+    _dir: tempfile::TempDir,
+    _runtime: tokio::runtime::Runtime,
+    store: Store,
+}
+
+fn open<'a>(
+    cx: &'a mut TestAppContext,
+    script: &str,
+    installed: &[Provider],
+) -> (World, Entity<Workspace>, &'a mut VisualTestContext) {
+    cx.executor().allow_parking();
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let store = Store::open(dir.path().into()).unwrap();
+    let backend = Backend {
+        store: store.clone(),
+        agents: Agents {
+            programs: installed
+                .iter()
+                .map(|p| (*p, program(dir.path(), script)))
+                .collect(),
+            root: dir.path().into(),
+            door: "masa".into(),
+        },
+        runtime: runtime.handle().clone(),
+        installed_vault: None,
+    };
+    let mut workspace = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| Workspace::new(backend, window, cx));
+        workspace = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    (
+        World {
+            _dir: dir,
+            _runtime: runtime,
+            store,
+        },
+        workspace.unwrap(),
+        cx,
+    )
+}
+
+fn settle(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
+    for _ in 0..500 {
+        cx.run_until_parked();
+        if workspace.read_with(cx, |w, _| w.jobs().iter().all(|j| !j.is_running())) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("cevap bitmedi");
+}
+
+const ANSWERS: &str = r#"cat > /dev/null
+echo '{"type":"thread.started","thread_id":"t1"}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"merhaba"}}'
+echo '{"type":"turn.completed"}'"#;
+const ASKS: &str = r#"cat > /dev/null
+echo '{"type":"thread.started","thread_id":"t1"}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"Alayım mı?\\n```secenek\\nEvet al\\nHayır\\n```"}}'
+echo '{"type":"turn.completed"}'"#;
+const FAILS: &str = "exit 1";
+const HANGS: &str = "sleep 30";
+
+fn program(dir: &Path, script: &str) -> std::path::PathBuf {
+    let path = dir.join("codex");
+    fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[gpui_kit::test]
+fn a_missing_agent_keeps_what_the_user_typed(cx: &mut TestAppContext) {
+    let (_world, workspace, cx) = open(cx, ANSWERS, &[]);
+    cx.simulate_input("selam");
+    cx.simulate_keystrokes("enter");
+    workspace.read_with(cx, |w, cx| {
+        assert!(w.jobs().is_empty());
+        assert!(w.notice().unwrap().contains("Claude bu Mac'te bulunamadı"));
+        assert_eq!(w.composer().read(cx).value().trim(), "selam");
+    });
+}
+
+#[gpui_kit::test]
+fn typed_question_is_answered_and_stored(cx: &mut TestAppContext) {
+    let (world, workspace, cx) = open(cx, ANSWERS, &[Provider::Chatgpt]);
+    workspace.update(cx, |w, cx| {
+        w.toggle_target(Provider::Claude, cx);
+        w.toggle_target(Provider::Chatgpt, cx);
+    });
+    cx.simulate_input("selam");
+    cx.simulate_keystrokes("enter");
+    settle(&workspace, cx);
+    workspace.read_with(cx, |w, cx| {
+        let answer = &w.jobs()[0].turns[0].answers[0];
+        assert_eq!(
+            (answer.text.as_str(), answer.status),
+            ("merhaba", AnswerStatus::Done)
+        );
+        assert_eq!(w.composer().read(cx).value().as_ref(), "");
+    });
+    assert_eq!(
+        world.store.jobs().unwrap().0[0].turns[0].answers[0].text,
+        "merhaba"
+    );
+}
+
+#[gpui_kit::test]
+fn a_job_left_in_the_background_waits_for_the_user(cx: &mut TestAppContext) {
+    let (_world, workspace, cx) = open(cx, FAILS, &[Provider::Chatgpt]);
+    cx.update(|window, cx| {
+        workspace.update(cx, |w, cx| {
+            assert!(w.send("arka planda".into(), vec![Provider::Chatgpt], cx));
+            w.select(None, window, cx);
+        })
+    });
+    settle(&workspace, cx);
+    let id = workspace.read_with(cx, |w, _| {
+        assert_eq!(w.jobs()[0].waiting(), Some(Waiting::Failed));
+        w.jobs()[0].id.clone()
+    });
+    cx.update(|window, cx| {
+        window.activate_window();
+        workspace.update(cx, |w, cx| w.select(Some(id), window, cx))
+    });
+    cx.run_until_parked();
+    workspace.read_with(cx, |w, _| assert_eq!(w.jobs()[0].waiting(), None));
+}
+
+#[gpui_kit::test]
+fn stopping_keeps_the_job_and_ignores_late_text(cx: &mut TestAppContext) {
+    let (_world, workspace, cx) = open(cx, HANGS, &[Provider::Chatgpt]);
+    workspace.update(cx, |w, cx| {
+        assert!(w.send("dur".into(), vec![Provider::Chatgpt], cx));
+        w.stop("Durdur", cx);
+    });
+    cx.run_until_parked();
+    workspace.read_with(cx, |w, _| {
+        assert_eq!(w.jobs()[0].turns.len(), 1);
+        assert_eq!(
+            w.jobs()[0].turns[0].answers[0].status,
+            AnswerStatus::Stopped
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn a_parked_thought_leaves_the_current_job_alone(cx: &mut TestAppContext) {
+    let (world, workspace, cx) = open(cx, ANSWERS, &[Provider::Chatgpt]);
+    workspace.update(cx, |w, cx| {
+        assert!(w.send("asıl iş".into(), vec![Provider::Chatgpt], cx));
+    });
+    settle(&workspace, cx);
+    cx.simulate_input("sütü unutma");
+    cx.update(|window, cx| workspace.update(cx, |w, cx| w.park(window, cx)));
+    let parked = workspace.read_with(cx, |w, cx| {
+        assert_eq!(w.composer().read(cx).value().as_ref(), "");
+        let parked = w.jobs().iter().find(|j| j.is_parked()).unwrap();
+        assert_eq!(parked.draft, "sütü unutma");
+        assert_eq!(w.jobs().len(), 2);
+        parked.id.clone()
+    });
+    assert_eq!(world.store.jobs().unwrap().0.len(), 2);
+
+    cx.simulate_input("yarım");
+    cx.update(|window, cx| {
+        workspace.update(cx, |w, cx| w.select(Some(parked.clone()), window, cx))
+    });
+    workspace.read_with(cx, |w, cx| {
+        assert_eq!(w.composer().read(cx).value().as_ref(), "sütü unutma");
+        let main = w.jobs().iter().find(|j| !j.is_parked()).unwrap();
+        assert_eq!(main.draft, "yarım");
+    });
+}
+
+#[gpui_kit::test]
+fn merging_asks_one_model_about_both_answers(cx: &mut TestAppContext) {
+    let (_world, workspace, cx) = open(cx, ANSWERS, &[Provider::Chatgpt]);
+    workspace.update(cx, |w, cx| {
+        assert!(w.send("soru".into(), vec![Provider::Chatgpt], cx));
+    });
+    settle(&workspace, cx);
+    workspace.update(cx, |w, cx| {
+        w.merge(
+            &[Provider::Claude, Provider::Chatgpt],
+            Provider::Chatgpt,
+            cx,
+        )
+    });
+    settle(&workspace, cx);
+    workspace.read_with(cx, |w, _| {
+        let turn = &w.jobs()[0].turns[1];
+        assert_eq!(w.jobs()[0].sessions[&Provider::Chatgpt].turns, 2);
+        assert!(turn.prompt.starts_with("Claude ve ChatGPT cevaplarını"));
+        assert_eq!(turn.answers.len(), 1);
+        assert_eq!(turn.answers[0].status, AnswerStatus::Done);
+    });
+}
+
+#[gpui_kit::test]
+fn a_question_waits_for_the_user_and_stopping_means_no(cx: &mut TestAppContext) {
+    cx.update(ui::bind_keys);
+    let (world, workspace, cx) = open(cx, HANGS, &[Provider::Chatgpt]);
+    let id = workspace.update(cx, |w, cx| {
+        assert!(w.send("dağıt".into(), vec![Provider::Chatgpt], cx));
+        w.jobs()[0].id.clone()
+    });
+    let root = world.store.root().to_path_buf();
+    let question = |job: &str| Question {
+        job: job.into(),
+        agent: "ChatGPT".into(),
+        reason: "deneme".into(),
+        action: "git push".into(),
+        permit: Permit::Command("git push".into()),
+    };
+    for (job, allowed) in [(id.as_str(), true), ("maskot", false)] {
+        let (root, question) = (root.clone(), question(job));
+        let answer = world
+            ._runtime
+            .spawn(async move { approval::ask(&root, &question).await });
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if answer.is_finished() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(answer.is_finished(), "sormadan cevaplanmalı");
+        assert_eq!(world._runtime.block_on(answer).unwrap(), allowed);
+    }
+    workspace.update(cx, |w, _| w.settings.ask_first = true);
+    let ask = |action: &str, cx: &mut VisualTestContext| {
+        let question = Question {
+            job: id.clone(),
+            agent: "ChatGPT".into(),
+            reason: "deneme".into(),
+            action: action.into(),
+            permit: Permit::Command(action.into()),
+        };
+        let root = root.clone();
+        let answer = world
+            ._runtime
+            .spawn(async move { approval::ask(&root, &question).await });
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if workspace.read_with(cx, |w, _| w.question().is_some()) {
+                return answer;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("soru gelmedi");
+    };
+    let first = ask("git push", cx);
+    workspace.update(cx, |w, cx| {
+        assert_eq!(w.jobs()[0].waiting(), Some(Waiting::Asking));
+        cx.notify();
+    });
+    cx.simulate_keystrokes("cmd-enter");
+    workspace.read_with(cx, |w, _| assert_eq!(w.jobs()[0].waiting(), None));
+    assert!(world._runtime.block_on(first).unwrap());
+    cx.simulate_input("devam");
+    workspace.read_with(cx, |w, cx| {
+        assert_eq!(w.composer().read(cx).value(), "devam")
+    });
+
+    let refused = ask("git push -f", cx);
+    cx.simulate_keystrokes("cmd-shift-enter");
+    assert!(!world._runtime.block_on(refused).unwrap());
+
+    let second = ask("rm -r x", cx);
+    cx.simulate_keystrokes("escape");
+    assert!(!world._runtime.block_on(second).unwrap());
+    cx.simulate_keystrokes("escape");
+    workspace.read_with(cx, |w, _| assert!(w.jobs()[0].is_running()));
+
+    let third = ask("rm -r y", cx);
+    workspace.update(cx, |w, cx| w.stop("Durdur", cx));
+    assert!(!world._runtime.block_on(third).unwrap());
+    workspace.read_with(cx, |w, _| assert!(!w.jobs()[0].is_running()));
+}
+
+#[gpui_kit::test]
+fn a_trashed_job_can_be_taken_back(cx: &mut TestAppContext) {
+    let (world, workspace, cx) = open(cx, ANSWERS, &[Provider::Chatgpt]);
+    let id = workspace.update(cx, |w, cx| {
+        assert!(w.send("bitmiş iş".into(), vec![Provider::Chatgpt], cx));
+        w.jobs()[0].id.clone()
+    });
+    let trash = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| workspace.update(cx, |w, cx| w.trash(&id, window, cx)));
+        world.store.jobs().unwrap().0[0].days_left()
+    };
+    assert_eq!(trash(cx), None, "çalışan iş çöpe gitmemeli");
+    settle(&workspace, cx);
+    assert_eq!(trash(cx), Some(30));
+    workspace.update(cx, |w, cx| w.restore(&id, cx));
+    assert_eq!(world.store.jobs().unwrap().0[0].days_left(), None);
+}
+
+#[gpui_kit::test]
+fn going_on_with_a_job_takes_its_question_away(cx: &mut TestAppContext) {
+    let (world, workspace, cx) = open(cx, ANSWERS, &[Provider::Chatgpt]);
+    let id = workspace.update(cx, |w, cx| {
+        assert!(w.send("savaş soruları".into(), vec![Provider::Chatgpt], cx));
+        w.jobs()[0].id.clone()
+    });
+    settle(&workspace, cx);
+    let reminder = |text: &str, job: &str| {
+        let seen = masa::model::now_millis() + 1;
+        let choices = r#"[{"ad":"Devam","istek":"devam et"}]"#;
+        let json =
+            format!(r#"{{"soru":"{text}","secenekler":{choices},"is":"{job}","seen":{seen}}}"#);
+        serde_json::from_str(&json).unwrap()
+    };
+    workspace.update(cx, |w, _| {
+        w.follow_mut().add(reminder("Devam mı?", &id));
+        w.follow_mut().add(reminder("Fatura duruyor.", ""));
+        assert_eq!(w.follow_mut().current().unwrap().text, "Devam mı?");
+    });
+    std::thread::sleep(Duration::from_millis(5));
+    // Choosing takes away only the chosen question.
+    cx.update(|window, cx| workspace.update(cx, |w, cx| w.choose(0, window, cx)));
+    settle(&workspace, cx);
+    workspace.update(cx, |w, cx| {
+        assert_eq!(w.jobs()[0].turns.len(), 2);
+        assert_eq!(w.follow_mut().current().unwrap().text, "Fatura duruyor.");
+        w.follow_mut().take();
+        w.follow_mut().add(reminder("Devam mı?", &id));
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(w.send("devam".into(), vec![Provider::Chatgpt], cx));
+        assert!(w.follow_mut().current().is_none());
+    });
+    settle(&workspace, cx);
+    let saved = fs::read_to_string(world.store.root().join("takip.json")).unwrap();
+    assert!(saved.contains(r#""reminders": []"#), "{saved}");
+}
+
+#[gpui_kit::test]
+fn pictures_and_files_go_with_the_message(cx: &mut TestAppContext) {
+    cx.update(ui::bind_keys);
+    let script = format!("echo \"$@\" > \"$(dirname \"$0\")/istek\"\n{ANSWERS}");
+    let (world, workspace, cx) = open(cx, &script, &[Provider::Chatgpt]);
+    let root = world.store.root().to_path_buf();
+    let note = root.join("not.txt");
+    workspace.update(cx, |w, _| w.settings.targets = vec![Provider::Chatgpt]);
+    fs::write(&note, "not").unwrap();
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(8, 8)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let picture = Image::from_bytes(ImageFormat::Png, png.into_inner());
+    cx.write_to_clipboard(ClipboardItem::new_image(&picture));
+    cx.simulate_keystrokes("cmd-v");
+    workspace.update(cx, |w, cx| {
+        w.take_in(std::slice::from_ref(&note), cx);
+        w.take_in(&[root.join("yok.png")], cx);
+        assert!(w.notice().unwrap().contains("eklenemedi"));
+    });
+    // The draft keeps them while another job is open.
+    cx.simulate_input("buna bak");
+    cx.update(|window, cx| workspace.update(cx, |w, cx| w.select(None, window, cx)));
+    cx.simulate_keystrokes("enter");
+    settle(&workspace, cx);
+    let prompt = workspace.read_with(cx, |w, _| {
+        let job = &w.jobs()[0];
+        assert_eq!(job.title, "buna bak");
+        assert_eq!(job.turns[0].heading(), "buna bak");
+        job.turns[0].prompt.clone()
+    });
+    let (_, files) = masa::attach::split(&prompt);
+    assert_eq!(files.len(), 2, "{prompt}");
+    assert_eq!(files[1], note);
+    let asked = fs::read_to_string(root.join("istek")).unwrap();
+    assert!(
+        asked.contains(&format!("--image={}", files[0].display())),
+        "{asked}"
+    );
+    cx.simulate_keystrokes("enter");
+    workspace.read_with(cx, |w, _| assert_eq!(w.jobs()[0].turns.len(), 1));
+}
+
+#[gpui_kit::test]
+fn another_job_asks_from_the_corner(cx: &mut TestAppContext) {
+    let (world, workspace, cx) = open(cx, ASKS, &[Provider::Chatgpt]);
+    let first = workspace.update(cx, |w, cx| {
+        assert!(w.send("ekran al".into(), vec![Provider::Chatgpt], cx));
+        w.jobs()[0].id.clone()
+    });
+    workspace.update_in(cx, |w, window, cx| {
+        w.select(None, window, cx);
+        assert!(w.send("başka iş".into(), vec![Provider::Chatgpt], cx));
+    });
+    settle(&workspace, cx);
+    let here = workspace.read_with(cx, |w, _| {
+        assert_eq!(w.toast(), Some(first.as_str()));
+        w.selected().unwrap().to_string()
+    });
+    assert_ne!(here, first);
+
+    program(world.store.root(), ANSWERS);
+    let reply = workspace.read_with(cx, |w, _| w.reply_box().clone());
+    cx.update(|window, cx| reply.update(cx, |state, cx| state.focus(window, cx)));
+    cx.simulate_input("evet al");
+    cx.simulate_keystrokes("enter");
+    settle(&workspace, cx);
+    workspace.read_with(cx, |w, _| {
+        assert_eq!(w.selected(), Some(here.as_str()), "ekran yerinde kalır");
+        let job = w.jobs().iter().find(|j| j.id == first).unwrap();
+        assert_eq!(job.turns.len(), 1);
+        assert_eq!(job.turns[0].answers[0].steps[0].what, "evet al");
+        assert!(job.choices().is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn a_chosen_model_answers_and_is_kept(cx: &mut TestAppContext) {
+    let (world, workspace, cx) = open(cx, ANSWERS, &[Provider::Chatgpt]);
+    workspace.update(cx, |w, cx| {
+        w.choose_model(Provider::Chatgpt, "gpt-x".into(), cx);
+        assert!(w.send("selam".into(), vec![Provider::Chatgpt], cx));
+        assert_eq!(w.jobs()[0].turns[0].answers[0].model, "gpt-x");
+    });
+    settle(&workspace, cx);
+    let saved = world.store.settings().unwrap();
+    assert_eq!(saved.model(Provider::Chatgpt), "gpt-x");
+    assert!(saved.targets.contains(&Provider::Chatgpt));
+    workspace.update(cx, |w, cx| {
+        w.choose_model(Provider::Chatgpt, String::new(), cx)
+    });
+    assert!(world.store.settings().unwrap().models.is_empty());
+}
+
+#[gpui_kit::test]
+fn the_models_stay_open_on_the_way_to_them(cx: &mut TestAppContext) {
+    let (_world, workspace, cx) = open(cx, ANSWERS, &[Provider::Chatgpt]);
+    let rest = |cx: &mut VisualTestContext| {
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        workspace.read_with(cx, |w, _| w.choosing())
+    };
+    let chatgpt = Provider::Chatgpt;
+    workspace.update(cx, |w, cx| w.point_at(chatgpt, true, cx));
+    assert_eq!(rest(cx), Some(chatgpt));
+    workspace.update(cx, |w, cx| {
+        w.point_at_models(true, cx);
+        w.point_at(chatgpt, false, cx);
+    });
+    assert_eq!(rest(cx), Some(chatgpt));
+    workspace.update(cx, |w, cx| w.point_at_models(false, cx));
+    assert_eq!(rest(cx), None);
+}
+
+#[gpui_kit::test]
+fn only_the_first_of_several_may_write(cx: &mut TestAppContext) {
+    let both = [Provider::Chatgpt, Provider::Gemini];
+    let (_world, workspace, cx) = open(cx, ANSWERS, &both);
+    let reads = |w: &Workspace, turn: usize| -> Vec<bool> {
+        w.jobs()[0].turns[turn]
+            .answers
+            .iter()
+            .map(|a| a.reads)
+            .collect()
+    };
+    workspace.update(cx, |w, cx| assert!(w.send("bir".into(), both.to_vec(), cx)));
+    settle(&workspace, cx);
+    workspace.update(cx, |w, cx| {
+        assert!(w.send("iki".into(), vec![Provider::Gemini], cx))
+    });
+    settle(&workspace, cx);
+    workspace.read_with(cx, |w, _| {
+        assert_eq!(reads(w, 0), [false, true]);
+        assert_eq!(reads(w, 1), [false]);
+    });
+}
+
+#[gpui_kit::test]
+fn a_refused_thing_can_be_allowed_for_good(cx: &mut TestAppContext) {
+    let (world, workspace, cx) = open(cx, HANGS, &[Provider::Chatgpt]);
+    let id = workspace.update(cx, |w, cx| {
+        w.settings.ask_first = true;
+        assert!(w.send("dağıt".into(), vec![Provider::Chatgpt], cx));
+        w.jobs()[0].id.clone()
+    });
+    let push = Permit::Tool("git/push".into());
+    let ask = |no: bool, cx: &mut VisualTestContext| {
+        let question = Question {
+            job: id.clone(),
+            agent: "ChatGPT".into(),
+            reason: "deneme".into(),
+            action: "git/push {}".into(),
+            permit: push.clone(),
+        };
+        let root = world.store.root().to_path_buf();
+        let answer = world
+            ._runtime
+            .spawn(async move { approval::ask(&root, &question).await });
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if answer.is_finished() {
+                break;
+            }
+            if no && workspace.read_with(cx, |w, _| w.question().is_some()) {
+                workspace.update(cx, |w, cx| w.answer_question(false, cx));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(answer.is_finished());
+        world._runtime.block_on(answer).unwrap()
+    };
+    assert!(!ask(true, cx));
+    workspace.update(cx, |w, cx| {
+        assert_eq!(w.permits().refused[0].permit, push);
+        w.allow_for_good(&push, true, cx);
+        assert!(w.permits().refused.is_empty());
+    });
+    assert!(ask(false, cx));
+    assert!(Permits::load(world.store.root()).allows(&push));
+}
+
+#[gpui_kit::test]
+fn a_press_in_the_menu_bar_answers_only_what_it_showed(cx: &mut TestAppContext) {
+    let (_world, workspace, cx) = open(cx, ASKS, &[Provider::Chatgpt]);
+    workspace.update(cx, |w, cx| {
+        assert!(w.island().is_none());
+        assert!(w.send("dağıt".into(), vec![Provider::Chatgpt], cx));
+        assert_eq!(w.island().unwrap().working, 1);
+    });
+    cx.update(|window, cx| workspace.update(cx, |w, cx| w.select(None, window, cx)));
+    settle(&workspace, cx);
+    let shown = workspace.read_with(cx, |w, _| w.island().unwrap());
+    let question = shown.question.unwrap();
+    let mut press = Press {
+        kind: question.kind.into(),
+        job: question.job.clone(),
+        value: question.choices[0].clone(),
+        token: "eski".into(),
+    };
+    let running =
+        |cx: &mut VisualTestContext| workspace.read_with(cx, |w, _| w.jobs()[0].is_running());
+    let late = press.clone();
+    cx.update(|window, cx| workspace.update(cx, |w, cx| w.pressed(late, window, cx)));
+    assert!(!running(cx));
+    press.token = question.token;
+    cx.update(|window, cx| workspace.update(cx, |w, cx| w.pressed(press, window, cx)));
+    assert!(running(cx));
+}
+
+#[gpui_kit::test]
+fn going_on_tells_the_agent_what_it_missed(cx: &mut TestAppContext) {
+    const KEEPS: &str = r#"cat > "$(dirname "$0")/okunan"
+echo '{"type":"thread.started","thread_id":"t1"}'
+echo '{"type":"turn.completed"}'"#;
+    let (world, workspace, cx) = open(cx, ANSWERS, &[Provider::Chatgpt]);
+    let id = workspace.update(cx, |w, cx| {
+        assert!(w.send("ilk soru".into(), vec![Provider::Chatgpt], cx));
+        w.jobs()[0].id.clone()
+    });
+    settle(&workspace, cx);
+    program(world.store.root(), KEEPS);
+    let read = || fs::read_to_string(world.store.root().join("okunan")).unwrap();
+    workspace.update(cx, |w, cx| {
+        assert!(w.reply_in(&id, None, "evet".into(), cx))
+    });
+    settle(&workspace, cx);
+    assert!(!read().contains("ilk soru") && read().contains("evet"));
+
+    workspace.update(cx, |w, cx| {
+        w.forget_seen(&id);
+        assert!(w.reply_in(&id, None, "hayır".into(), cx));
+    });
+    settle(&workspace, cx);
+    assert!(read().contains("ilk soru") && read().contains("hayır"));
+
+    let mail = Watch {
+        id: "7".into(),
+        job: id.clone(),
+        agent: Provider::Chatgpt,
+        reason: "mail bekliyorum".into(),
+        folder: world.store.root().into(),
+        command: None,
+        every: None,
+        at: Some("09:00".into()),
+        repeat: false,
+        due: u64::MAX,
+        started: false,
+        found: None,
+    };
+    mail.add(world.store.root()).unwrap();
+    workspace.update(cx, |w, cx| {
+        w.watch(cx);
+        w.stop_watching("7", cx);
+        assert!(w.reply_in(&id, None, "sonra".into(), cx));
+    });
+    settle(&workspace, cx);
+    assert!(read().contains("kapattı") && read().contains("mail bekliyorum"));
+    workspace.read_with(cx, |w, _| assert!(w.jobs()[0].untold.is_empty()));
+}
+
+#[gpui_kit::test]
+fn the_helper_talks_and_offers_the_job(cx: &mut TestAppContext) {
+    const TALKS: &str = r#"cat > /dev/null
+echo '{"type":"thread.started","thread_id":"t1"}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"Mail bekliyor.\\n{\\"secenekler\\":[{\\"ad\\":\\"Aç\\",\\"is\\":\\"ORADA\\"}],\\"hatirlat\\":{\\"ne\\":\\"maile bak\\",\\"dakika\\":0}}"}}'
+echo '{"type":"turn.completed"}'"#;
+    let (world, workspace, cx) = open(cx, TALKS, &[Provider::Chatgpt]);
+    cx.update(|_, cx| ui::bind_keys(cx));
+    let id = workspace.update(cx, |w, cx| {
+        assert!(w.send("mailleri izle".into(), vec![Provider::Chatgpt], cx));
+        w.jobs()[0].id.clone()
+    });
+    settle(&workspace, cx);
+    let script = TALKS.replace("ORADA", &id);
+    program(world.store.root(), &script);
+    cx.simulate_keystrokes("cmd-g");
+    cx.simulate_input("ne vardı");
+    cx.simulate_keystrokes("enter");
+    for _ in 0..100 {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+        if workspace.read_with(cx, |w, _| w.offers()) > 0 {
+            break;
+        }
+    }
+    workspace.read_with(cx, |w, cx| {
+        assert_eq!(w.talked(), [(true, "ne vardı"), (false, "Mail bekliyor.")]);
+        assert_eq!(w.jobs().len(), 1, "maskotla konuşmak sohbet açmaz");
+        assert_eq!(w.reminder(), Some("maile bak"));
+        assert!(w.talk_box().read(cx).value().is_empty());
+    });
+    workspace.update_in(cx, |w, window, cx| w.take_offer(0, window, cx));
+    workspace.read_with(cx, |w, _| assert_eq!(w.selected(), Some(id.as_str())));
+}
+
+#[gpui_kit::test]
+fn an_order_to_the_helper_starts_at_once(cx: &mut TestAppContext) {
+    const TALKS: &str = r#"cat > /dev/null
+echo '{"type":"thread.started","thread_id":"t1"}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"Mail bekliyor.\\n{\\"secenekler\\":[{\\"ad\\":\\"Aç\\",\\"is\\":\\"ORADA\\",\\"istek\\":\\"commit at\\",\\"klasor\\":\\"/usr\\"}],\\"hemen\\":true,\\"hatirlat\\":{\\"ne\\":\\"maile bak\\",\\"dakika\\":0}}"}}'
+echo '{"type":"turn.completed"}'"#;
+    let (world, workspace, cx) = open(cx, TALKS, &[Provider::Chatgpt]);
+    cx.update(|_, cx| ui::bind_keys(cx));
+    let id = workspace.update(cx, |w, cx| {
+        assert!(w.send("mailleri izle".into(), vec![Provider::Chatgpt], cx));
+        w.jobs()[0].id.clone()
+    });
+    settle(&workspace, cx);
+    let script = TALKS.replace("ORADA", "");
+    program(world.store.root(), &script);
+    cx.simulate_keystrokes("cmd-g");
+    cx.simulate_input("ne vardı");
+    cx.simulate_keystrokes("enter");
+    for _ in 0..100 {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+        if workspace.read_with(cx, |w, _| w.jobs().len() == 2) {
+            break;
+        }
+    }
+    workspace.read_with(cx, |w, _| {
+        let new = w.jobs().iter().find(|j| j.id != id).unwrap();
+        assert_eq!(w.selected(), Some(new.id.as_str()));
+        assert_eq!(new.turns[0].prompt, "commit at");
+        assert_eq!(new.folder.as_deref(), Some(Path::new("/usr")));
+    });
+}
+
+#[gpui_kit::test]
+fn a_watch_wakes_the_agent_in_its_own_job(cx: &mut TestAppContext) {
+    let (world, workspace, cx) = open(cx, ANSWERS, &[Provider::Chatgpt]);
+    let root = world.store.root().to_path_buf();
+    let id = workspace.update(cx, |w, cx| {
+        assert!(w.send("mailleri izle".into(), vec![Provider::Chatgpt], cx));
+        w.jobs()[0].id.clone()
+    });
+    settle(&workspace, cx);
+    let mail = Watch {
+        id: "1".into(),
+        job: id,
+        agent: Provider::Chatgpt,
+        reason: "mail bekliyorum".into(),
+        folder: root.clone(),
+        command: Some("cat mail".into()),
+        every: Some(600),
+        at: None,
+        repeat: false,
+        due: 0,
+        started: false,
+        found: None,
+    };
+    mail.add(&root).unwrap();
+    let look = |cx: &mut VisualTestContext| {
+        for _ in 0..40 {
+            workspace.update(cx, |w, cx| w.watch(cx));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        settle(&workspace, cx);
+    };
+    look(cx);
+    workspace.read_with(cx, |w, _| {
+        assert!(w.jobs()[0].turns[0].answers[0].steps.is_empty())
+    });
+    assert!(watch::all(&root)[0].due > 0);
+
+    fs::write(root.join("mail"), "yeni mail").unwrap();
+    mail.update(&root).unwrap();
+    look(cx);
+    workspace.read_with(cx, |w, _| {
+        let turns = &w.jobs()[0].turns;
+        assert_eq!(turns.len(), 1);
+        let answer = &turns[0].answers[0];
+        assert_eq!(answer.steps[0].what, "Beklenen oldu: mail bekliyorum");
+        assert_eq!(answer.steps[0].output, "yeni mail");
+        assert_eq!(answer.text, "merhaba\n\nmerhaba");
+    });
+    assert!(watch::all(&root).is_empty());
+}
+
+#[gpui_kit::test]
+fn the_helpers_question_becomes_a_job(cx: &mut TestAppContext) {
+    let (_world, workspace, cx) = open(cx, ANSWERS, &[Provider::Chatgpt]);
+    let reminder =
+        r#"{"soru":"PR duruyor. Bakayım mı?","secenekler":[{"ad":"Bak","istek":"PR'a bak"}]}"#;
+    cx.update(|window, cx| {
+        workspace.update(cx, |w, cx| {
+            w.follow_mut().add(serde_json::from_str(reminder).unwrap());
+            w.choose(0, window, cx);
+            assert!(w.follow_mut().current().is_none());
+        })
+    });
+    settle(&workspace, cx);
+    workspace.read_with(cx, |w, _| {
+        let prompt = &w.jobs()[0].turns[0].prompt;
+        assert!(prompt.starts_with("PR'a bak"));
+        assert!(prompt.contains("PR duruyor"));
+    });
+}
+
+#[gpui_kit::test]
+fn what_is_said_meanwhile_goes_next_and_steps_are_kept(cx: &mut TestAppContext) {
+    let steps = r#"echo '{"type":"item.started","item":{"id":"i1","type":"command_execution","command":"ls"}}'
+echo '{"type":"item.completed","item":{"id":"i1","type":"command_execution","aggregated_output":"a.rs","exit_code":0}}'"#;
+    let script = format!("sleep 1\n{steps}\n{ANSWERS}");
+    let (world, workspace, cx) = open(cx, &script, &[Provider::Chatgpt]);
+    workspace.update(cx, |w, cx| {
+        assert!(w.send("ilk".into(), vec![Provider::Chatgpt], cx));
+        assert!(w.send("bir de bu".into(), vec![Provider::Chatgpt], cx));
+        assert!(w.send("bir de şu".into(), vec![Provider::Chatgpt], cx));
+        assert_eq!(w.jobs()[0].turns.len(), 1);
+        assert_eq!(w.jobs()[0].queue.len(), 2);
+    });
+    settle(&workspace, cx);
+    let job = workspace.read_with(cx, |w, _| w.jobs()[0].clone());
+    assert_eq!(job.turns.len(), 1, "araya girmek yeni bölüm açmaz");
+    assert!(job.queue.is_empty());
+    let answer = &job.turns[0].answers[0];
+    let steps: Vec<_> = answer.steps.iter().map(|s| s.what.as_str()).collect();
+    assert_eq!(steps, ["ls", "bir de bu", "bir de şu", "ls"]);
+    assert_eq!(answer.steps[0].output, "a.rs");
+    assert_eq!(answer.text, "merhaba\n\nmerhaba");
+    assert_eq!(answer.status, AnswerStatus::Done);
+    let (stored, _) = world.store.jobs().unwrap();
+    assert_eq!(stored[0].turns[0].answers[0].steps[0].output, "a.rs");
+}
+
+#[gpui_kit::test]
+fn a_stopped_agent_hears_that_the_user_did_it(cx: &mut TestAppContext) {
+    const HEARS: &str = r#"dir=$(dirname "$0"); cat >> "$dir/duydu"
+echo '{"type":"thread.started","thread_id":"t1"}'
+[ -e "$dir/ilk" ] || { touch "$dir/ilk"; exec sleep 30; }
+echo '{"type":"turn.completed"}'"#;
+    let (world, workspace, cx) = open(cx, HEARS, &[Provider::Chatgpt]);
+    let id = workspace.update(cx, |w, cx| {
+        assert!(w.send("ilk".into(), vec![Provider::Chatgpt], cx));
+        w.jobs()[0].id.clone()
+    });
+    let known = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        workspace.read_with(cx, |w, _| !w.jobs()[0].sessions.is_empty())
+    };
+    for _ in 0..500 {
+        if known(cx) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(known(cx));
+    workspace.update(cx, |w, cx| {
+        w.stop("Esc", cx);
+        assert!(w.reply_in(&id, None, "neden durdun".into(), cx));
+    });
+    settle(&workspace, cx);
+    workspace.read_with(cx, |w, _| {
+        assert_eq!(w.jobs()[0].turns[0].answers[0].status, AnswerStatus::Done);
+        assert!(w.jobs()[0].sessions.contains_key(&Provider::Chatgpt));
+    });
+    let heard = fs::read_to_string(world.store.root().join("duydu")).unwrap();
+    let after = heard.split_once(masa::texts::to_model::USER_STOPPED);
+    assert!(after.unwrap().1.contains("neden durdun"));
+}
+
+#[gpui_kit::test]
+fn stopping_sends_what_was_waiting(cx: &mut TestAppContext) {
+    let (_world, workspace, cx) = open(cx, HANGS, &[Provider::Chatgpt]);
+    workspace.update(cx, |w, cx| {
+        assert!(w.send("ilk".into(), vec![Provider::Chatgpt], cx));
+        assert!(w.send("dur, şunu yap".into(), vec![Provider::Chatgpt], cx));
+        w.stop("Esc", cx);
+        let job = &w.jobs()[0];
+        assert_eq!(job.turns.len(), 1);
+        assert_eq!(job.turns[0].answers[0].steps[0].what, "dur, şunu yap");
+        assert!(job.is_running());
+        w.stop("Esc", cx);
+    });
+}
+
+/// Two figures with words around them, sent in pieces.
+const EXPLAINS: &str = r#"cat > /dev/null
+echo '{"type":"thread.started","thread_id":"t1"}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"bak\\n```cizim\\n{\"tur\":\"akis\",\"parcalar\":[{\"id\":\"a\"},{\"id\":\"b\"}],\"oklar\":[[\"a\",\"b\"]],\"adimlar\":[{\"anlat\":\"bir\"},{\"anlat\":\"iki\"},{\"anlat\":\"son\"}]}\\n```\\nsonra"}}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"```cizim\\n{\"tur\":\"grafik\",\"degerler\":[[\"x\",3]]}\\n```"}}'
+echo '{"type":"turn.completed"}'"#;
+
+#[gpui_kit::test]
+fn a_figure_plays_once_and_then_follows_the_keys(cx: &mut TestAppContext) {
+    let (_world, workspace, cx) = open(cx, EXPLAINS, &[Provider::Chatgpt]);
+    cx.update(|_, cx| ui::bind_keys(cx));
+    workspace.update(cx, |w, cx| {
+        assert!(w.send("anlat".into(), vec![Provider::Chatgpt], cx));
+    });
+    settle(&workspace, cx);
+    let shown = |cx: &mut VisualTestContext| workspace.read_with(cx, |w, cx| w.shown_picture(cx));
+    let staged = |cx: &mut VisualTestContext| workspace.read_with(cx, |w, cx| w.staged_picture(cx));
+    assert_eq!(shown(cx), Some(0));
+    let mut seen = vec![0];
+    for _ in 0..40 {
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        seen.extend(shown(cx));
+    }
+    seen.dedup();
+    assert_eq!(seen, [0, 1, 2], "bir kez baştan sona oynamalı");
+    cx.simulate_keystrokes("cmd-d");
+    assert_eq!(staged(cx), Some(2));
+    cx.simulate_keystrokes("left");
+    assert_eq!(staged(cx), Some(1));
+    // Past its end comes the answer's next figure, which has a single step.
+    cx.simulate_keystrokes("right right");
+    assert_eq!(staged(cx), Some(0));
+    cx.simulate_keystrokes("left escape");
+    assert_eq!((shown(cx), staged(cx)), (Some(2), None));
+    cx.simulate_keystrokes("left");
+    assert_eq!(shown(cx), Some(1));
+    // With text in the box the arrows move the caret instead.
+    cx.simulate_input("evam");
+    cx.simulate_keystrokes("left left left left");
+    cx.simulate_input("d");
+    workspace.read_with(cx, |w, cx| {
+        assert_eq!(w.shown_picture(cx), Some(1));
+        assert_eq!(w.staged_picture(cx), None);
+        assert_eq!(w.composer().read(cx).value(), "devam");
+    });
+}
+
+#[gpui_kit::test]
+fn clicking_a_notification_opens_its_job(cx: &mut TestAppContext) {
+    let (_world, workspace, cx) = open(cx, ANSWERS, &[Provider::Chatgpt]);
+    let id = cx.update(|window, cx| {
+        workspace.update(cx, |w, cx| {
+            w.listen_for_clicks(window, cx);
+            assert!(w.send("bir iş".into(), vec![Provider::Chatgpt], cx));
+            let id = w.jobs()[0].id.clone();
+            w.select(None, window, cx);
+            id
+        })
+    });
+    settle(&workspace, cx);
+    let click = |tag: &str, cx: &mut VisualTestContext| {
+        cx.simulate_system_notification_response(SystemNotificationResponse {
+            tag: tag.to_string().into(),
+            action_id: None,
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |w, _| w.selected().map(String::from))
+    };
+    assert_eq!(click(&id, cx), Some(id.clone()));
+    assert_eq!(click("maskot", cx), None);
+}
+
+#[gpui_kit::test]
+fn escape_closes_the_search_first_and_then_stops(cx: &mut TestAppContext) {
+    cx.update(ui::bind_keys);
+    let (_world, workspace, cx) = open(cx, HANGS, &[Provider::Chatgpt]);
+    workspace.update(cx, |w, cx| {
+        assert!(w.send("dur".into(), vec![Provider::Chatgpt], cx));
+    });
+    cx.run_until_parked();
+    let status = |cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |w, _| w.jobs()[0].turns[0].answers[0].status)
+    };
+    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes("escape");
+    assert_eq!(
+        status(cx),
+        AnswerStatus::Running,
+        "basılı kalan tuş durdurmamalı"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(650));
+    cx.simulate_input("yarım kalan yazı");
+    cx.simulate_keystrokes("escape");
+    assert_eq!(status(cx), AnswerStatus::Stopped);
+    workspace.read_with(cx, |w, cx| {
+        assert_eq!(w.composer().read(cx).value(), "yarım kalan yazı");
+    });
+}
+
+#[gpui_kit::test]
+fn only_a_double_press_of_command_shows_the_shortcuts(cx: &mut TestAppContext) {
+    cx.update(ui::bind_keys);
+    let (_world, workspace, cx) = open(cx, ANSWERS, &[Provider::Chatgpt]);
+    let press = |cx: &mut VisualTestContext| {
+        cx.simulate_modifiers_change(Modifiers::command());
+        cx.simulate_modifiers_change(Modifiers::none());
+    };
+    let shown = |cx: &mut VisualTestContext| workspace.read_with(cx, |w, _| w.shows_keys());
+
+    cx.simulate_modifiers_change(Modifiers::command());
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    assert!(!shown(cx), "basılı tutmak açmamalı");
+    cx.simulate_keystrokes("cmd-b");
+    cx.simulate_modifiers_change(Modifiers::none());
+    press(cx);
+    assert!(!shown(cx), "araya tuş girince sayılmamalı");
+    press(cx);
+    assert!(shown(cx));
+    std::thread::sleep(Duration::from_millis(450));
+    press(cx);
+    assert!(shown(cx), "tek basış kapatmamalı");
+    press(cx);
+    assert!(!shown(cx));
+}
+
+#[gpui_kit::test]
+fn keys_step_through_the_jobs_unless_typing(cx: &mut TestAppContext) {
+    let (_world, workspace, cx) = open(cx, ANSWERS, &[Provider::Chatgpt]);
+    cx.update(|_, cx| ui::bind_keys(cx));
+    for prompt in ["ilk", "ikinci"] {
+        cx.update(|window, cx| {
+            workspace.update(cx, |w, cx| {
+                w.select(None, window, cx);
+                assert!(w.send(prompt.into(), vec![Provider::Chatgpt], cx));
+            })
+        });
+        settle(&workspace, cx);
+    }
+    let selected =
+        |cx: &mut VisualTestContext| workspace.read_with(cx, |w, _| w.selected().map(String::from));
+    let newest = selected(cx);
+    for (back, forward) in [("cmd-ğ", "cmd-ü"), ("cmd-shift-left", "cmd-shift-right")] {
+        cx.simulate_keystrokes(back);
+        let older = selected(cx);
+        assert!(older.is_some() && older != newest);
+        cx.simulate_keystrokes(forward);
+        assert_eq!(selected(cx), newest);
+    }
+    cx.simulate_input("silinecek");
+    cx.simulate_keystrokes("cmd-shift-left");
+    cx.simulate_input("yeni");
+    assert_eq!(selected(cx), newest);
+    workspace.read_with(cx, |w, cx| {
+        assert_eq!(w.composer().read(cx).value(), "yeni")
+    });
+}
+
+#[gpui_kit::test]
+fn command_arrows_step_through_the_questions_unless_typing(cx: &mut TestAppContext) {
+    let (_world, workspace, cx) = open(cx, ANSWERS, &[Provider::Chatgpt]);
+    // After the kit's own keys, as in the app, so that these win.
+    cx.update(|_, cx| ui::bind_keys(cx));
+    for prompt in ["ilk", "ikinci"] {
+        workspace.update(cx, |w, cx| {
+            assert!(w.send(prompt.into(), vec![Provider::Chatgpt], cx));
+        });
+        settle(&workspace, cx);
+    }
+    let turn = |cx: &mut VisualTestContext| workspace.read_with(cx, |w, _| w.viewed_turn());
+    assert_eq!(turn(cx), Some(1));
+    cx.simulate_keystrokes("cmd-left");
+    assert_eq!(turn(cx), Some(0));
+    cx.simulate_keystrokes("cmd-right");
+    assert_eq!(turn(cx), Some(1));
+    cx.simulate_input("bc");
+    cx.simulate_keystrokes("cmd-left");
+    cx.simulate_input("a");
+    assert_eq!(turn(cx), Some(1));
+    workspace.read_with(cx, |w, cx| assert_eq!(w.composer().read(cx).value(), "abc"));
+}
+
+/// Two parked jobs in two folders: `web` is the first project, `api` the second.
+fn two_projects(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
+    for folder in ["/yok/is/api", "/yok/is/web"] {
+        workspace.update(cx, |w, cx| w.set_folder(folder.into(), cx));
+        cx.simulate_input("fikir");
+        workspace.update_in(cx, |w, window, cx| w.park(window, cx));
+    }
+}
+
+fn place(workspace: &Entity<Workspace>, job: usize, cx: &mut VisualTestContext) -> [String; 2] {
+    workspace.read_with(cx, |w, _| {
+        let (a, p) = w.shelf().places().of(&w.jobs()[job]).unwrap();
+        let area = &w.shelf().areas[a];
+        [area.name.clone(), area.projects[p].name.clone()]
+    })
+}
+
+#[gpui_kit::test]
+fn the_list_is_walked_and_sorted_with_the_keyboard(cx: &mut TestAppContext) {
+    let (world, workspace, cx) = open(cx, ANSWERS, &[]);
+    cx.update(|_, cx| ui::bind_keys(cx));
+    two_projects(&workspace, cx);
+    assert_eq!(place(&workspace, 0, cx), ["İş", "web"]);
+    cx.simulate_keystrokes("cmd-l right down cmd-x tab");
+    cx.simulate_keystrokes("cmd-shift-n");
+    cx.simulate_input("Benim işim");
+    cx.simulate_keystrokes("enter cmd-v");
+    assert_eq!(place(&workspace, 0, cx), ["Kişisel", "Benim işim"]);
+    assert_eq!(place(&workspace, 1, cx), ["İş", "api"]);
+    let saved = world.store.shelf().unwrap();
+    workspace.read_with(cx, |w, _| assert_eq!(*w.shelf(), saved));
+    cx.simulate_keystrokes("enter");
+    workspace.read_with(cx, |w, _| {
+        assert_eq!(w.selected(), Some(w.jobs()[0].id.as_str()));
+    });
+    workspace.update_in(cx, |w, window, cx| w.select(None, window, cx));
+    cx.simulate_keystrokes("cmd-l escape");
+    cx.simulate_input("yazı");
+    workspace.read_with(cx, |w, cx| {
+        assert_eq!(w.composer().read(cx).value().trim(), "yazı");
+    });
+}
+
+#[gpui_kit::test]
+fn an_unnamed_project_disappears_and_a_full_one_stays(cx: &mut TestAppContext) {
+    let (_world, workspace, cx) = open(cx, ANSWERS, &[]);
+    cx.update(|_, cx| ui::bind_keys(cx));
+    two_projects(&workspace, cx);
+    let count = |cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |w, _| w.shelf().current().projects.len())
+    };
+    cx.simulate_keystrokes("cmd-shift-n");
+    assert_eq!(count(cx), 3);
+    cx.simulate_keystrokes("escape");
+    assert_eq!(count(cx), 2);
+    cx.simulate_keystrokes("cmd-shift-backspace");
+    assert_eq!(count(cx), 2);
+    workspace.read_with(cx, |w, _| assert!(w.notice().is_some()));
+}
+
+#[gpui_kit::test]
+fn the_mouse_drags_jobs_projects_and_onto_areas(cx: &mut TestAppContext) {
+    let (_world, workspace, cx) = open(cx, ANSWERS, &[]);
+    cx.update(|_, cx| ui::bind_keys(cx));
+    two_projects(&workspace, cx);
+    let row = |n: usize| point(px(100.), px(136. + 32. * n as f32));
+    let drag = |cx: &mut VisualTestContext, from: Point<Pixels>, to: Point<Pixels>| {
+        cx.simulate_mouse_move(from, None, Modifiers::none());
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        for step in 1..=4 {
+            let at = from + (to - from) * (step as f32 / 4.);
+            cx.simulate_mouse_move(at, MouseButton::Left, Modifiers::none());
+            cx.executor().advance_clock(Duration::from_millis(250));
+            cx.run_until_parked();
+        }
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    };
+    // Only the mouse keeps the rail open here.
+    for _ in 0..3 {
+        cx.simulate_mouse_move(row(0) - point(px(80.), px(0.)), None, Modifiers::none());
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
+    }
+    cx.simulate_click(row(0), Modifiers::none());
+    drag(cx, row(1), row(2));
+    assert_eq!(place(&workspace, 0, cx), ["İş", "api"]);
+    drag(cx, row(1), row(0));
+    let names = workspace.read_with(cx, |w, _| {
+        let projects = &w.shelf().current().projects;
+        projects.iter().map(|p| p.name.clone()).collect::<Vec<_>>()
+    });
+    assert_eq!(names, ["api", "web"]);
+    drag(cx, row(0), point(px(80.), px(98.)));
+    assert_eq!(place(&workspace, 0, cx), ["Kişisel", "api"]);
+}
+
+#[gpui_kit::test]
+fn a_new_job_starts_inside_the_chosen_project(cx: &mut TestAppContext) {
+    let (world, workspace, cx) = open(cx, ANSWERS, &[Provider::Chatgpt]);
+    cx.update(|_, cx| ui::bind_keys(cx));
+    let folder = world._dir.path().join("deneyler");
+    fs::create_dir(&folder).unwrap();
+    workspace.update(cx, |w, cx| {
+        w.toggle_target(Provider::Claude, cx);
+        w.toggle_target(Provider::Chatgpt, cx);
+        w.set_folder(folder.clone(), cx);
+    });
+    cx.simulate_input("ilk");
+    cx.simulate_keystrokes("cmd-k");
+    workspace.update(cx, |w, cx| w.set_folder("/yok/is/web".into(), cx));
+    cx.simulate_input("ikinci");
+    cx.simulate_keystrokes("cmd-k cmd-l down cmd-n");
+    cx.simulate_input("selam");
+    cx.simulate_keystrokes("enter");
+    settle(&workspace, cx);
+    assert_eq!(place(&workspace, 0, cx)[1], "deneyler");
+    workspace.read_with(cx, |w, _| assert_eq!(w.jobs()[0].folder, Some(folder)));
+
+    cx.simulate_keystrokes("cmd-shift-n");
+    cx.simulate_input("Klasörü yok");
+    cx.simulate_keystrokes("enter cmd-n");
+    cx.simulate_input("selam");
+    cx.simulate_keystrokes("enter");
+    settle(&workspace, cx);
+    assert_eq!(place(&workspace, 0, cx)[1], "Klasörü yok");
+}
+
+#[gpui_kit::test]
+fn pinning_and_sorting_decide_what_comes_first(cx: &mut TestAppContext) {
+    let (world, workspace, cx) = open(cx, ANSWERS, &[]);
+    cx.update(|_, cx| ui::bind_keys(cx));
+    for (folder, thought) in [("api", "elma"), ("web", "armut"), ("web", "ceviz")] {
+        let folder = Path::new("/yok/is").join(folder);
+        workspace.update(cx, |w, cx| w.set_folder(folder, cx));
+        cx.simulate_input(thought);
+        cx.simulate_keystrokes("cmd-k");
+    }
+    let first = |keys: &str, cx: &mut VisualTestContext| {
+        cx.simulate_keystrokes(keys);
+        cx.simulate_keystrokes("enter");
+        let title = workspace.read_with(cx, |w, _| {
+            let id = w.selected().unwrap().to_string();
+            w.jobs().iter().find(|j| j.id == id).unwrap().title.clone()
+        });
+        workspace.update_in(cx, |w, window, cx| w.select(None, window, cx));
+        title
+    };
+    // web is open and holds ceviz, armut; api is open and holds elma.
+    cx.simulate_keystrokes("cmd-l right down down down right escape");
+    assert_eq!(first("cmd-l down", cx), "ceviz");
+    // By hand: armut goes above ceviz and stays there.
+    cx.simulate_keystrokes("cmd-l down down alt-up escape");
+    assert_eq!(first("cmd-l down", cx), "armut");
+    // By name api comes before web.
+    cx.simulate_keystrokes("cmd-l cmd-shift-s cmd-shift-s escape");
+    assert_eq!(first("cmd-l down", cx), "elma");
+    // A pinned project goes above the others, a pinned job above everything.
+    cx.simulate_keystrokes("cmd-l down down cmd-p escape");
+    assert_eq!(first("cmd-l down", cx), "armut");
+    cx.simulate_keystrokes("cmd-l down down cmd-p escape");
+    assert_eq!(first("cmd-l", cx), "ceviz");
+    let saved = world.store.shelf().unwrap();
+    workspace.read_with(cx, |w, _| assert_eq!(*w.shelf(), saved));
+    cx.simulate_keystrokes("cmd-l cmd-p escape");
+    assert_eq!(first("cmd-l down", cx), "armut");
+}

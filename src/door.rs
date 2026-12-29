@@ -1,0 +1,699 @@
+//! `masa kapi`: the one MCP server every agent starts with. Six small tools stand in for
+//! hundreds, and everything that leaves the project folder passes the user first.
+use crate::permits::Permit;
+use crate::texts::{to_model, to_user};
+use crate::{
+    agents::search_path,
+    alarm::{self, Alarm},
+    approval::{self, Question},
+    catalog::{self, Catalog, Server},
+    icons, login,
+    mcp::Connection,
+    model::Provider,
+    store::Store,
+    watch::{self, Watch},
+};
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::Command,
+};
+
+const OUTPUT: usize = 8000;
+const LEARN: Duration = Duration::from_secs(40);
+const COMMAND: Duration = Duration::from_secs(20 * 60);
+/// These only read, so they run without asking.
+const READING: [&str; 11] = [
+    "git fetch",
+    "git ls-remote",
+    "gh pr view",
+    "gh pr list",
+    "gh pr diff",
+    "gh pr checks",
+    "gh issue view",
+    "gh issue list",
+    "gh run view",
+    "gh run list",
+    "gh repo view",
+];
+/// Cluster objects that hold no secrets.
+const CLUSTER: [&str; 34] = [
+    "pod",
+    "pods",
+    "po",
+    "deploy",
+    "deployment",
+    "deployments",
+    "events",
+    "event",
+    "ev",
+    "svc",
+    "service",
+    "services",
+    "node",
+    "nodes",
+    "no",
+    "ingress",
+    "ingresses",
+    "ing",
+    "pvc",
+    "pv",
+    "endpoints",
+    "ep",
+    "hpa",
+    "job",
+    "jobs",
+    "cronjob",
+    "cronjobs",
+    "sts",
+    "statefulset",
+    "statefulsets",
+    "ds",
+    "daemonsets",
+    "rs",
+    "applications",
+];
+
+pub struct Door {
+    root: PathBuf,
+    folder: PathBuf,
+    job: String,
+    agent: String,
+    /// Another agent does the work; this one may only look.
+    pub reads: bool,
+    open: HashMap<String, Connection>,
+}
+
+impl Door {
+    pub fn new(root: PathBuf, folder: PathBuf, job: String, agent: String) -> Self {
+        Self {
+            root,
+            folder,
+            job,
+            agent,
+            reads: false,
+            open: HashMap::new(),
+        }
+    }
+
+    pub fn from_env() -> Result<Self> {
+        let var = |name: &str| std::env::var(name).unwrap_or_default();
+        let mut door = Self::new(
+            crate::store::Store::default_root()?,
+            var("MASA_FOLDER").into(),
+            var("MASA_JOB"),
+            var("MASA_AGENT"),
+        );
+        door.reads = var("MASA_READS") == "1";
+        Ok(door)
+    }
+
+    pub async fn serve(mut self) -> Result<()> {
+        let mut lines = BufReader::new(tokio::io::stdin()).lines();
+        let mut out = tokio::io::stdout();
+        while let Some(line) = lines.next_line().await? {
+            let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if message["id"].is_null() || message["method"].is_null() {
+                continue;
+            }
+            let result = self.reply(&message).await;
+            let reply = json!({ "jsonrpc": "2.0", "id": message["id"], "result": result });
+            out.write_all(format!("{reply}\n").as_bytes()).await?;
+            out.flush().await?;
+        }
+        Ok(())
+    }
+
+    async fn reply(&mut self, message: &Value) -> Value {
+        let params = &message["params"];
+        match message["method"].as_str() {
+            Some("initialize") => json!({
+                "protocolVersion": params["protocolVersion"],
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "masa", "version": env!("CARGO_PKG_VERSION") },
+            }),
+            Some("tools/list") => tools(self.agent == Provider::Claude.name()),
+            Some("tools/call") => {
+                let name = params["name"].as_str().unwrap_or_default();
+                if name == "izin" {
+                    let answer = self.allow(&params["arguments"]).await.to_string();
+                    return json!({ "content": [{ "type": "text", "text": answer }] });
+                }
+                let result = self.call(name, &params["arguments"]).await;
+                let failed = result.is_err();
+                let text = result.unwrap_or_else(|error| format!("{error:#}"));
+                json!({ "content": [{ "type": "text", "text": text }], "isError": failed })
+            }
+            _ => json!({}),
+        }
+    }
+
+    /// Claude's own tools ask here when they reach outside the folder.
+    async fn allow(&self, asked: &Value) -> Value {
+        let input = &asked["input"];
+        let field = |name: &str| input[name].as_str().map(String::from);
+        let tool = asked["tool_name"].as_str().unwrap_or_default();
+        let (reason, action) = match tool {
+            "Read" => (to_user::WANTS_TO_READ, field("file_path")),
+            "Edit" | "Write" => (to_user::WANTS_TO_WRITE, field("file_path")),
+            _ => (to_user::WANTS_MORE, field("command")),
+        };
+        let reason = field("description").unwrap_or_else(|| reason.into());
+        let action = action.unwrap_or_else(|| format!("{tool} {input}"));
+        let permit = match tool {
+            "Read" => Permit::Read(action.clone()),
+            "Edit" | "Write" => Permit::Write(action.clone()),
+            _ => Permit::Command(action.clone()),
+        };
+        let answer = match tool {
+            "Read" => self.ask(reason, action, permit).await,
+            _ => self.permit(reason, action, permit).await,
+        };
+        match answer {
+            Ok(()) => json!({ "behavior": "allow", "updatedInput": input }),
+            Err(error) => json!({ "behavior": "deny", "message": error.to_string() }),
+        }
+    }
+
+    pub async fn call(&mut self, tool: &str, input: &Value) -> Result<String> {
+        let text = |name: &str| input[name].as_str().unwrap_or_default().trim().to_string();
+        match tool {
+            "bul" => Ok(Catalog::load(&self.root).search(&text("ne"))),
+            "ac" => self.open(&text("isim")).await,
+            "cagir" => {
+                let input = match &input["girdi"] {
+                    Value::Null => json!({}),
+                    Value::String(raw) => {
+                        serde_json::from_str(raw).context(to_model::INPUT_NOT_JSON)?
+                    }
+                    other => other.clone(),
+                };
+                let text = self
+                    .use_tool(&text("sunucu"), &text("arac"), input, text("neden"))
+                    .await?;
+                self.fit(text)
+            }
+            "calistir" => {
+                let text = self.run(&text("komut"), text("neden")).await?;
+                self.fit(text)
+            }
+            "izle" => self.watch(input).await,
+            _ => bail!(to_model::no_such_tool(tool)),
+        }
+    }
+
+    async fn watch(&self, input: &Value) -> Result<String> {
+        let text = |name: &str| {
+            let text = input[name].as_str().map(str::trim).unwrap_or_default();
+            Some(text.to_string()).filter(|text| !text.is_empty())
+        };
+        if let Some(id) = text("bitir") {
+            let mine = watch::all(&self.root).into_iter();
+            let mine = mine.filter(|w| w.job == self.job).any(|w| w.id == id);
+            if !mine {
+                bail!(to_model::NO_WATCHES);
+            }
+            watch::end(&self.root, &id);
+            return Ok(to_model::WATCH_ENDED.into());
+        }
+        let agent = Provider::ALL.into_iter().find(|p| p.name() == self.agent);
+        let agent = agent.filter(|_| !self.job.is_empty() && self.job != "takip");
+        let mut watch = Watch {
+            id: crate::model::now_millis().to_string(),
+            job: self.job.clone(),
+            agent: agent.context(to_model::WATCH_NOT_HERE)?,
+            reason: text("neden").unwrap_or_default(),
+            folder: self.folder.clone(),
+            command: text("komut"),
+            every: input["aralik"].as_u64(),
+            at: text("saat"),
+            repeat: input["tekrar"] == true,
+            due: 0,
+            started: false,
+            found: None,
+        };
+        watch.plan()?;
+        if let Some(command) = watch.command.clone().filter(|c| !only_reads(c)) {
+            self.permit(
+                watch.reason.clone(),
+                command.clone(),
+                Permit::Command(command),
+            )
+            .await?;
+        }
+        let mut first = None;
+        if watch.command.is_some() && watch.every.is_some() {
+            let (code, output) = watch.look().await;
+            match code {
+                0 if !watch.repeat => return Ok(to_model::watch_already(&output)),
+                124 | 126 | 127 => bail!(to_model::watch_not_working(code, &output)),
+                _ => first = Some((code, output)),
+            }
+        }
+        watch.add(&self.root)?;
+        let first = first
+            .as_ref()
+            .map(|(code, output)| (*code, output.as_str()));
+        Ok(to_model::watch_set(&watch.id, first))
+    }
+
+    async fn open(&mut self, name: &str) -> Result<String> {
+        let mut catalog = Catalog::load(&self.root);
+        if name == "alarmlar" {
+            let alarms = alarm::known(&self.root);
+            let lines: Vec<_> = alarms.iter().map(Alarm::line).collect();
+            return Ok(match lines.is_empty() {
+                true => to_model::NO_ALARMS.into(),
+                false => lines.join("\n"),
+            });
+        }
+        if name == "izlemeler" {
+            let mine = watch::all(&self.root).into_iter();
+            let lines: Vec<_> = mine
+                .filter(|w| w.job == self.job)
+                .map(|w| to_model::watch_line(&w.id, &w.reason, &w.command.unwrap_or_default()))
+                .collect();
+            return Ok(match lines.is_empty() {
+                true => to_model::NO_WATCHES.into(),
+                false => lines.join("\n"),
+            });
+        }
+        if let Some(word) = name.strip_prefix("isler/") {
+            return self.find_jobs(word);
+        }
+        if let Some(id) = name.strip_prefix("is/") {
+            return self.read_job(id);
+        }
+        if name == "cizim" {
+            return Ok(to_model::DRAWING_GUIDE.into());
+        }
+        if let Some(word) = name.strip_prefix("simge") {
+            return Ok(icons::search(word.trim_start_matches(['/', ' ', ':'])));
+        }
+        if name == "kurallar" {
+            return catalog.rules().context(to_model::NO_RULES);
+        }
+        if let Some(text) = catalog.open_skill(name) {
+            return Ok(text);
+        }
+        let (server, tool) = match name.split_once('/') {
+            Some((server, tool)) => (server, Some(tool)),
+            None => (name, None),
+        };
+        let tools = self.connection(&catalog, server).await?.tools().await?;
+        catalog.save_tools(server, tools.clone())?;
+        match tool {
+            Some(tool) => {
+                let tool = tools.iter().find(|t| t.name == tool);
+                let tool = tool.with_context(|| to_model::not_found(name))?;
+                Ok(to_model::tool_details(
+                    &tool.name,
+                    &tool.description,
+                    &tool.input,
+                ))
+            }
+            None => {
+                let names: Vec<_> = tools.iter().map(|t| t.name.as_str()).collect();
+                Ok(to_model::tools_of(server, &names.join(", ")))
+            }
+        }
+    }
+
+    fn find_jobs(&self, word: &str) -> Result<String> {
+        let (jobs, _) = Store::open(self.root.clone())?.jobs()?;
+        let word = catalog::fold(word.trim());
+        let mut found: Vec<_> = jobs
+            .iter()
+            .filter(|j| j.trashed_at.is_none() && catalog::fold(&j.title).contains(&word))
+            .collect();
+        found.sort_by_key(|j| std::cmp::Reverse(j.updated_at));
+        let now = crate::model::now_millis();
+        let lines = found.into_iter().take(30).map(|j| {
+            let ago = to_user::ago(now.saturating_sub(j.updated_at));
+            format!("{} | {} | {ago}", j.id, j.title)
+        });
+        let lines = lines.collect::<Vec<_>>().join("\n");
+        Ok(match lines.is_empty() {
+            true => to_model::NO_SUCH_JOB.into(),
+            false => lines,
+        })
+    }
+
+    /// The end of a job: its last few questions with what was answered.
+    fn read_job(&self, id: &str) -> Result<String> {
+        let store = Store::open(self.root.clone())?;
+        let (jobs, _) = store.jobs()?;
+        let job = jobs.into_iter().find(|j| j.id == id);
+        let mut job = job.context(to_model::NO_SUCH_JOB)?;
+        if job.archived {
+            job = store.archived_job(id)?;
+        }
+        let mut parts = vec![job.title.clone()];
+        if job.is_parked() {
+            parts.push(to_model::put_aside(&job.draft));
+        }
+        for turn in job.turns.iter().skip(job.turns.len().saturating_sub(4)) {
+            parts.push(to_model::question(&turn.prompt));
+            let answers = turn.answers.iter().filter(|a| !a.text.is_empty());
+            parts.extend(answers.map(|a| to_model::answer(a.provider, &a.words())));
+        }
+        self.fit(parts.join("\n\n"))
+    }
+
+    async fn connection(&mut self, catalog: &Catalog, name: &str) -> Result<&mut Connection> {
+        if !self.open.contains_key(name) {
+            let server = catalog
+                .servers
+                .get(name)
+                .with_context(|| to_model::nothing_named(name))?;
+            let connection = connect(&self.root, name, server).await?;
+            self.open.insert(name.into(), connection);
+        }
+        self.open.get_mut(name).context(to_model::NOT_CONNECTED)
+    }
+
+    async fn use_tool(
+        &mut self,
+        server: &str,
+        tool: &str,
+        input: Value,
+        reason: String,
+    ) -> Result<String> {
+        let mut catalog = Catalog::load(&self.root);
+        if !catalog.tools.contains_key(server) {
+            let tools = self.connection(&catalog, server).await?.tools().await?;
+            catalog.save_tools(server, tools)?;
+        }
+        let known = catalog.tools[server].iter().find(|t| t.name == tool);
+        let known = known.with_context(|| to_model::not_in_server(server, tool))?;
+        if !known.read_only {
+            self.permit(
+                reason,
+                format!("{server}/{tool} {input}"),
+                Permit::Tool(format!("{server}/{tool}")),
+            )
+            .await?;
+        }
+        let result = self
+            .connection(&catalog, server)
+            .await?
+            .call(tool, input)
+            .await;
+        if result.is_err() {
+            self.open.remove(server);
+        }
+        result
+    }
+
+    async fn run(&self, command: &str, reason: String) -> Result<String> {
+        if command.is_empty() {
+            bail!(to_model::NO_COMMAND);
+        }
+        if !only_reads(command) {
+            self.permit(reason, command.into(), Permit::Command(command.into()))
+                .await?;
+        }
+        let output = Command::new("/bin/zsh")
+            .args(["-c", command])
+            .current_dir(&self.folder)
+            .env("PATH", search_path())
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output();
+        let output = tokio::time::timeout(COMMAND, output)
+            .await
+            .context(to_model::COMMAND_TOO_LONG)??;
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+        if !output.status.success() {
+            text.push_str(&to_model::exit_code(output.status.code().unwrap_or(-1)));
+        }
+        Ok(text)
+    }
+
+    /// For whatever may change something.
+    async fn permit(&self, reason: String, action: String, permit: Permit) -> Result<()> {
+        if self.reads {
+            bail!(to_model::ONLY_READS);
+        }
+        self.ask(reason, action, permit).await
+    }
+
+    async fn ask(&self, reason: String, action: String, permit: Permit) -> Result<()> {
+        let question = Question {
+            job: self.job.clone(),
+            agent: self.agent.clone(),
+            reason,
+            action,
+            permit,
+        };
+        if !approval::ask(&self.root, &question).await {
+            bail!(to_model::REFUSED);
+        }
+        Ok(())
+    }
+
+    /// Long output goes to a file; the agent sees both ends of it.
+    fn fit(&self, text: String) -> Result<String> {
+        let length = text.chars().count();
+        if length <= OUTPUT {
+            return Ok(text);
+        }
+        let folder = self.root.join("ciktilar");
+        std::fs::create_dir_all(&folder)?;
+        let file = folder.join(format!("{}.txt", crate::model::now_millis()));
+        std::fs::write(&file, &text)?;
+        let head: String = text.chars().take(OUTPUT / 2).collect();
+        let tail: String = text.chars().skip(length - OUTPUT / 2).collect();
+        Ok(to_model::cut(
+            &head,
+            length - OUTPUT,
+            &file.display(),
+            &tail,
+        ))
+    }
+}
+
+async fn connect(root: &Path, name: &str, server: &Server) -> Result<Connection> {
+    let mut server = server.clone();
+    if server.url.is_some()
+        && let Some(token) = login::token(root, name).await?
+    {
+        let headers = &mut server.headers;
+        headers.insert("authorization".into(), format!("Bearer {token}"));
+    }
+    Connection::open(&server).await
+}
+
+/// Asks every server for its tools once, so the agents can search them without starting any.
+pub async fn learn_tools(root: &Path) -> Result<()> {
+    let mut catalog = Catalog::load(root);
+    let mut asked = tokio::task::JoinSet::new();
+    for (name, server) in catalog.servers.clone() {
+        let root = root.to_path_buf();
+        asked.spawn(async move {
+            let tools = async { connect(&root, &name, &server).await?.tools().await };
+            let tools = tokio::time::timeout(LEARN, tools).await;
+            (name, tools.context(to_user::SERVER_TOO_SLOW).flatten())
+        });
+    }
+    while let Some(answer) = asked.join_next().await {
+        match answer? {
+            (name, Ok(tools)) => {
+                println!("{}", to_user::tools_learned(&name, tools.len()));
+                catalog.save_tools(&name, tools)?;
+            }
+            (name, Err(error)) => println!("{name}: {error:#}"),
+        }
+    }
+    Ok(())
+}
+
+fn only_reads(command: &str) -> bool {
+    let plain = !command.contains([
+        ';', '|', '&', '<', '>', '$', '`', '\n', '(', '"', '\'', '\\',
+    ]);
+    // An option can turn a reading git command into one that runs a program.
+    let git_option = command.starts_with("git ") && command.contains(" -");
+    if !plain || git_option || command.contains("ext::") {
+        return false;
+    }
+    reads_cluster(command)
+        || READING.iter().any(|allowed| {
+            command
+                .strip_prefix(allowed)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+        })
+}
+
+/// A kubectl command that only looks. Unknown options fail, because some of them write, reach
+/// other servers or start programs.
+fn reads_cluster(command: &str) -> bool {
+    let mut words = command.split_whitespace();
+    if words.next() != Some("kubectl") {
+        return false;
+    }
+    let mut plain = Vec::new();
+    while let Some(word) = words.next() {
+        let (name, value) = match word.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (word, None),
+        };
+        match name {
+            "--context" | "-n" | "--namespace" | "-l" | "--selector" | "-o" | "--output"
+            | "--tail" | "--since" | "-c" | "--container" | "--sort-by" | "--request-timeout"
+            | "--field-selector" | "--limit-bytes" => {
+                if value.is_none() && words.next().is_none() {
+                    return false;
+                }
+            }
+            "--kubeconfig" => {
+                let file = value.or_else(|| words.next()).unwrap_or_default();
+                let known = dirs::home_dir().map(|h| h.join(".kube").display().to_string());
+                let name = known
+                    .and_then(|folder| {
+                        Some(file.strip_prefix(&folder)?.strip_prefix('/')?.to_string())
+                    })
+                    .or_else(|| Some(file.strip_prefix("~/.kube/")?.to_string()));
+                if name.is_none_or(|name| name.is_empty() || name.contains('/')) {
+                    return false;
+                }
+            }
+            "-A" | "--all-namespaces" | "--previous" | "-p" | "--timestamps" | "--show-labels"
+            | "--no-headers" | "--all-containers" | "--prefix" | "--containers" => {}
+            _ if word.starts_with('-') => return false,
+            _ => plain.push(word),
+        }
+    }
+    let harmless = |kinds: &str| {
+        let mut kinds = kinds.split(',');
+        kinds.all(|kind| CLUSTER.contains(&kind.split('/').next().unwrap_or_default()))
+    };
+    match plain.as_slice() {
+        ["logs", _, ..] => true,
+        ["top", "pod" | "pods" | "node" | "nodes", ..] => true,
+        ["get" | "describe", kinds, names @ ..] => {
+            harmless(kinds) && !names.iter().any(|name| name.contains('/'))
+        }
+        _ => false,
+    }
+}
+
+/// `izin` is for the claude program itself, the model does not call it.
+fn tools(asks: bool) -> Value {
+    let text = |description: &str| json!({ "type": "string", "description": description });
+    let tool = |name: &str, description: &str, fields: Value, required: &[&str]| {
+        json!({
+            "name": name,
+            "description": description,
+            "inputSchema": { "type": "object", "properties": fields, "required": required },
+        })
+    };
+    let mut tools = vec![
+        tool(
+            "bul",
+            to_model::FIND,
+            json!({ "ne": text(to_model::FIND_WHAT) }),
+            &["ne"],
+        ),
+        tool(
+            "ac",
+            to_model::OPEN,
+            json!({ "isim": text(to_model::OPEN_NAME) }),
+            &["isim"],
+        ),
+        tool(
+            "cagir",
+            to_model::CALL,
+            json!({
+                "sunucu": text(to_model::CALL_SERVER),
+                "arac": text(to_model::CALL_TOOL),
+                "girdi": { "type": "object" },
+                "neden": text(to_model::REASON),
+            }),
+            &["sunucu", "arac", "neden"],
+        ),
+        tool(
+            "calistir",
+            to_model::RUN,
+            json!({ "komut": text(to_model::RUN_COMMAND), "neden": text(to_model::REASON) }),
+            &["komut", "neden"],
+        ),
+        tool(
+            "izle",
+            to_model::WATCH,
+            json!({
+                "neden": text(to_model::REASON),
+                "komut": text(to_model::WATCH_COMMAND),
+                "aralik": { "type": "integer", "description": to_model::WATCH_EVERY },
+                "saat": text(to_model::WATCH_AT),
+                "tekrar": { "type": "boolean", "description": to_model::WATCH_REPEAT },
+                "bitir": text(to_model::WATCH_END),
+            }),
+            &["neden"],
+        ),
+    ];
+    if asks {
+        let fields = json!({ "tool_name": { "type": "string" }, "input": { "type": "object" } });
+        tools.push(tool(
+            "izin",
+            to_model::PERMISSION,
+            fields,
+            &["tool_name", "input"],
+        ));
+    }
+    json!({ "tools": tools })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_plain_reading_commands_skip_the_question() {
+        assert!(only_reads("kubectl logs web-0 -n prod"));
+        assert!(only_reads("git fetch"));
+        for command in [
+            "kubectl --kubeconfig ~/.kube/ornek.yaml --context ornek -n prod get pods -o wide",
+            "kubectl --context=ornek get events -A --sort-by=.lastTimestamp",
+            "kubectl -n prod logs deploy/web --tail=100 --previous",
+            "kubectl top pod -n prod",
+            "kubectl get applications -n argocd",
+        ] {
+            assert!(only_reads(command), "{command}");
+        }
+        for command in [
+            "kubectl get secret x",
+            "kubectl delete pod x",
+            "kubectl --context ornek get pods,secrets",
+            "kubectl get pods pod/a secret/b",
+            "kubectl get --raw /api/v1/secrets",
+            "kubectl get pods --raw=/api/v1/secrets",
+            "kubectl --kubeconfig /tmp/kotu.yaml get pods",
+            "kubectl --kubeconfig ~/.kube/../x get pods",
+            "kubectl exec web-0 -- ls",
+            "kubectl logs web-0 --server=http://x",
+            "git push",
+            "git fetch && git push",
+            "git fetch --upload-pack=/tmp/x origin",
+            "gh pr view 1 | sh",
+            "gh pr viewer",
+            "kubectl logs $(rm x)",
+        ] {
+            assert!(!only_reads(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn the_door_stays_small() {
+        assert!(tools(false).to_string().len() < 3300);
+    }
+}

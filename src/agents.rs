@@ -1,0 +1,847 @@
+use crate::attach::{self, Picture};
+use crate::model::{Provider, Tool};
+use crate::permits::Permits;
+use crate::texts::to_user;
+use anyhow::{Context, Result, anyhow, bail};
+use async_channel::{Receiver, Sender};
+use base64::{Engine as _, prelude::BASE64_STANDARD};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::Command,
+};
+
+const CODEX: &str = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex";
+/// Network tools Gemini's shell may not start; its own sandbox cannot cut the network.
+const NETWORK_TOOLS: [&str; 6] = [
+    "/usr/bin/curl",
+    "/usr/bin/ssh",
+    "/usr/bin/scp",
+    "/usr/bin/sftp",
+    "/usr/bin/nc",
+    "/usr/bin/osascript",
+];
+/// The door may wait this long for the user to answer.
+const DOOR_TIMEOUT_SECS: u64 = 24 * 60 * 60;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    Text(String),
+    /// The agent starts on something.
+    Step {
+        id: String,
+        tool: Tool,
+        what: String,
+        detail: String,
+    },
+    /// What came out of a step.
+    Output {
+        id: String,
+        text: String,
+        failed: bool,
+    },
+    /// A step went on in the background; the agent no longer waits for it.
+    Behind(String),
+    /// The agent has read what the user said while it worked.
+    Said(String),
+    Session(String),
+    Done,
+    Failed(String),
+}
+
+/// How long Claude has to speak about what finished as its answer ended.
+const LAST_WORD: Duration = Duration::from_secs(8);
+
+#[derive(Clone, Debug)]
+pub struct Request {
+    pub job: String,
+    pub provider: Provider,
+    /// Empty means the agent's own default.
+    pub model: String,
+    pub session: Option<String>,
+    pub system: String,
+    pub prompt: String,
+    /// What the user added to the part the agent has not seen.
+    pub files: Vec<PathBuf>,
+    pub folder: PathBuf,
+    /// Another agent changes the folder now, this one may only look.
+    pub reads: bool,
+}
+
+/// The agent programs found on this Mac and where Masa keeps its own files.
+#[derive(Clone, Debug, Default)]
+pub struct Agents {
+    pub programs: BTreeMap<Provider, PathBuf>,
+    pub root: PathBuf,
+    /// This program; agents start it again as their door.
+    pub door: PathBuf,
+}
+
+impl Agents {
+    pub fn find(root: PathBuf) -> Self {
+        let test_dir = std::env::var_os("MASA_TEST_AGENTS").filter(|_| cfg!(debug_assertions));
+        let programs = Provider::ALL
+            .into_iter()
+            .filter_map(|p| {
+                let path = match &test_dir {
+                    Some(dir) => Some(Path::new(dir).join(p.program())).filter(|p| p.is_file()),
+                    None => locate(p),
+                };
+                Some((p, path?))
+            })
+            .collect();
+        Self {
+            programs,
+            root,
+            door: std::env::current_exe().unwrap_or_else(|_| "masa".into()),
+        }
+    }
+
+    pub fn has(&self, provider: Provider) -> bool {
+        self.programs.contains_key(&provider)
+    }
+
+    fn door_env(&self, request: &Request) -> Value {
+        json!({
+            "MASA_HOME": self.root,
+            "MASA_JOB": request.job,
+            "MASA_AGENT": request.provider.name(),
+            "MASA_FOLDER": request.folder,
+            "MASA_READS": if request.reads { "1" } else { "" },
+        })
+    }
+
+    fn command(&self, request: &Request, pictures: &[Picture]) -> Result<Command> {
+        let program = self
+            .programs
+            .get(&request.provider)
+            .with_context(|| to_user::not_on_this_mac(request.provider.name()))?;
+        let mut command = match request.provider {
+            Provider::Claude => self.claude(program, request),
+            Provider::Chatgpt => self.codex(program, request, pictures),
+            Provider::Gemini => self.agy(program, request)?,
+        };
+        command
+            .current_dir(&request.folder)
+            .env("PATH", search_path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true);
+        Ok(command)
+    }
+
+    fn claude(&self, program: &Path, request: &Request) -> Command {
+        let door = json!({ "mcpServers": { "masa": {
+            "type": "stdio",
+            "command": self.door,
+            "args": ["kapi"],
+            "env": self.door_env(request),
+        }}});
+        let open = ["skills", "ciktilar", "ekler"].map(|name| self.root.join(name).join("**"));
+        let readable = open.iter().chain(&request.files);
+        let readable: Vec<_> = readable
+            .map(|p| format!("Read(/{})", p.display()))
+            .collect();
+        let permits = Permits::load(&self.root);
+        let locked: Vec<_> = request
+            .reads
+            .then_some(&request.folder)
+            .into_iter()
+            .collect();
+        let tools = match request.reads {
+            true => "Bash,Read,WebSearch,WebFetch",
+            false => "Bash,Read,Edit,Write,WebSearch,WebFetch",
+        };
+        let settings = json!({
+            "permissions": {
+                "allow": readable,
+                "deny": ["Bash(rm:*)", "Bash(git clean:*)"],
+            },
+            "sandbox": {
+                "enabled": true,
+                "autoAllowBashIfSandboxed": true,
+                "allowUnsandboxedCommands": false,
+                "filesystem": { "denyWrite": locked },
+                // Without this Claude asks on a line nobody answers and the command hangs.
+                "network": { "allowedDomains": permits.sites(), "strictAllowlist": true },
+            },
+        });
+        let mut command = Command::new(program);
+        command
+            .args(["-p", "--output-format", "stream-json", "--verbose"])
+            .args(["--input-format", "stream-json", "--replay-user-messages"])
+            .args(["--include-partial-messages", "--strict-mcp-config"])
+            .args(["--disable-slash-commands", "--setting-sources", "project"])
+            .args(["--tools", tools])
+            .args(["--allowedTools", "mcp__masa,WebSearch,WebFetch"])
+            .args(["--permission-mode", "acceptEdits"])
+            .args(["--permission-prompt-tool", "mcp__masa__izin"])
+            .arg("--add-dir")
+            .arg(self.root.join("takip"))
+            .args(["--mcp-config", &door.to_string()])
+            .args(["--settings", &settings.to_string()])
+            .args(["--system-prompt", &request.system])
+            // Masa closes Claude with its answer, so nothing may be left running behind it.
+            .env("MCP_TOOL_TIMEOUT", (DOOR_TIMEOUT_SECS * 1000).to_string());
+        if !request.model.is_empty() {
+            command.args(["--model", &request.model]);
+        }
+        if let Some(session) = &request.session {
+            command.args(["--resume", session]);
+        }
+        command
+    }
+
+    fn codex(&self, program: &Path, request: &Request, pictures: &[Picture]) -> Command {
+        let mut command = Command::new(program);
+        command.arg("exec");
+        match &request.session {
+            Some(_) => command.arg("resume"),
+            None => command.arg("--no-subagents"),
+        };
+        command
+            .args(["--json", "--skip-git-repo-check"])
+            .args(["--disable", "apps", "--disable", "plugins"])
+            .args(["--web-search", "live"]);
+        let sandbox = match request.reads {
+            true => "read-only",
+            false => "workspace-write",
+        };
+        let env = self.door_env(request);
+        let env = env.as_object().into_iter().flatten();
+        let env: Vec<_> = env.map(|(k, v)| format!("{k} = {v}")).collect();
+        for setting in [
+            format!("sandbox_mode={}", json!(sandbox)),
+            "approval_policy=\"never\"".into(),
+            "project_doc_max_bytes=0".into(),
+            format!("developer_instructions={}", json!(request.system)),
+            format!("mcp_servers.masa.command={}", json!(self.door)),
+            "mcp_servers.masa.args=[\"kapi\"]".into(),
+            "mcp_servers.masa.default_tools_approval_mode=\"approve\"".into(),
+            format!("mcp_servers.masa.tool_timeout_sec={DOOR_TIMEOUT_SECS}"),
+            format!("mcp_servers.masa.env={{ {} }}", env.join(", ")),
+        ] {
+            command.args(["-c", &setting]);
+        }
+        if !request.model.is_empty() {
+            command.args(["-m", &request.model]);
+        }
+        if let Some(session) = &request.session {
+            command.arg(session);
+        }
+        for picture in pictures {
+            command.arg(format!("--image={}", picture.file.display()));
+        }
+        command.arg("-");
+        command
+    }
+
+    /// Gemini runs in its own small home, so none of the user's other servers load.
+    fn agy(&self, program: &Path, request: &Request) -> Result<Command> {
+        let home = self.root.join("gemini").join(&request.job);
+        let own = home.join(".gemini/antigravity-cli");
+        let config = home.join(".gemini/config");
+        fs::create_dir_all(&own)?;
+        fs::create_dir_all(&config)?;
+        let real = dirs::home_dir()
+            .context(to_user::HOME_NOT_FOUND)?
+            .join(".gemini/antigravity-cli/antigravity-oauth-token");
+        let link = own.join("antigravity-oauth-token");
+        if fs::symlink_metadata(&link).is_err() {
+            std::os::unix::fs::symlink(real, &link)?;
+        }
+        let settings = json!({
+            "toolPermission": "always-proceed",
+            "artifactReviewPolicy": "always-proceed",
+            "showTips": false,
+        });
+        fs::write(own.join("settings.json"), settings.to_string())?;
+        let door = json!({ "mcpServers": { "masa": {
+            "command": self.door,
+            "args": ["kapi"],
+            "env": self.door_env(request),
+        }}});
+        fs::write(config.join("mcp_config.json"), door.to_string())?;
+
+        let quoted = |path: &Path| json!(path.canonicalize().unwrap_or(path.into())).to_string();
+        let mut profile = String::from("(version 1)(allow default)(deny file-write*)");
+        profile.push_str(
+            "(allow file-write* (subpath \"/dev\") (subpath \"/private/tmp\") \
+             (subpath \"/private/var/folders\"))",
+        );
+        // The last rule that fits wins, and Gemini's home may lie inside the folder.
+        let rule = if request.reads { "deny" } else { "allow" };
+        profile.push_str(&format!(
+            "({rule} file-write* (subpath {}))(allow file-write* (subpath {}) (literal {}))",
+            quoted(&request.folder),
+            quoted(&home),
+            quoted(&link),
+        ));
+        for tool in NETWORK_TOOLS {
+            profile.push_str(&format!("(deny process-exec (literal {tool:?}))"));
+        }
+        let prompt = match request.session {
+            Some(_) => request.prompt.clone(),
+            None => format!("{}\n\n{}", request.system, request.prompt),
+        };
+        let mut command = Command::new("/usr/bin/sandbox-exec");
+        command
+            .args(["-p", &profile])
+            .arg(program)
+            .args(["--no-server", "--disable-slash-commands"])
+            .args(["--output-format", "stream-json"])
+            .env("HOME", &home);
+        if !request.model.is_empty() {
+            command.args(["--model", &request.model]);
+        }
+        if let Some(session) = &request.session {
+            command.args(["--conversation", session]);
+        }
+        command.args(["-p", &prompt]);
+        Ok(command)
+    }
+}
+
+/// Stops the agent and everything it started.
+pub struct Group(pub i32);
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        // SAFETY: signals only the process group created for this agent.
+        unsafe { libc::kill(-self.0, libc::SIGTERM) };
+    }
+}
+
+/// `asides` is what the user says meanwhile; only Claude can hear it.
+pub async fn run(
+    agents: Agents,
+    request: Request,
+    asides: Receiver<String>,
+    events: Sender<Event>,
+) {
+    if let Err(error) = stream(&agents, &request, &asides, &events).await {
+        events.send(Event::Failed(format!("{error:#}"))).await.ok();
+    }
+}
+
+/// Claude reads the user only between two steps, so what runs now goes to the background.
+fn make_way() -> String {
+    let request = json!({ "subtype": "background_tasks" });
+    let line = json!({ "type": "control_request", "request_id": "arkaya", "request": request });
+    format!("{line}\n")
+}
+
+/// One line Claude reads as the user's message.
+fn message(text: &str, pictures: &[Picture]) -> String {
+    let mut content = vec![json!({ "type": "text", "text": text })];
+    for picture in pictures {
+        if let Ok(bytes) = fs::read(&picture.file) {
+            let data = BASE64_STANDARD.encode(bytes);
+            let source = json!({ "type": "base64", "media_type": picture.kind, "data": data });
+            content.push(json!({ "type": "image", "source": source }));
+        }
+    }
+    let message = json!({ "type": "user", "message": { "role": "user", "content": content } });
+    format!("{message}\n")
+}
+
+async fn stream(
+    agents: &Agents,
+    request: &Request,
+    asides: &Receiver<String>,
+    events: &Sender<Event>,
+) -> Result<()> {
+    fs::create_dir_all(&request.folder)
+        .with_context(|| to_user::folder_not_opened(&request.folder))?;
+    let pictures = attach::pictures(&agents.root, &request.files).await;
+    let mut child = agents
+        .command(request, &pictures)?
+        .spawn()
+        .with_context(|| to_user::agent_not_started(request.provider))?;
+    let _group = child.id().map(|id| Group(id as i32));
+    let mut stdin = child.stdin.take().context(to_user::NO_INPUT)?;
+    let mut hears = match request.provider {
+        Provider::Claude => {
+            stdin
+                .write_all(message(&request.prompt, &pictures).as_bytes())
+                .await?;
+            stdin.flush().await?;
+            Some(stdin)
+        }
+        // The others start once their input is closed.
+        Provider::Chatgpt => {
+            stdin.write_all(request.prompt.as_bytes()).await?;
+            drop(stdin);
+            None
+        }
+        Provider::Gemini => {
+            drop(stdin);
+            None
+        }
+    };
+    let mut stderr = child.stderr.take().context(to_user::NO_ERROR_OUTPUT)?;
+    let complaint = tokio::spawn(async move {
+        let mut text = Vec::new();
+        stderr.read_to_end(&mut text).await.ok();
+        String::from_utf8_lossy(&text).trim().to_string()
+    });
+    let mut lines = BufReader::new(child.stdout.take().context(to_user::NO_OUTPUT)?).lines();
+    let mut reader = Reader::new(request.provider);
+    let mut unread: Vec<String> = Vec::new();
+    loop {
+        let line = tokio::select! {
+            line = lines.next_line() => line?,
+            // Claude had nothing to add to what finished behind it.
+            _ = tokio::time::sleep(LAST_WORD), if reader.owes && unread.is_empty() => {
+                events.send(Event::Done).await.ok();
+                return Ok(());
+            }
+            Ok(aside) = asides.recv(), if hears.is_some() => {
+                if let Some(stdin) = &mut hears {
+                    let pictures = attach::pictures(&agents.root, &attach::split(&aside).1).await;
+                    stdin.write_all(make_way().as_bytes()).await?;
+                    stdin.write_all(message(&aside, &pictures).as_bytes()).await?;
+                    stdin.flush().await?;
+                    unread.push(aside.trim().into());
+                }
+                continue;
+            }
+        };
+        let Some(line) = line else {
+            break;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        for event in reader.read(&value) {
+            if let Event::Said(text) = &event {
+                // Claude also passes its own notes this way; those are not the user's words.
+                let Some(ix) = unread.iter().position(|said| said == text.trim()) else {
+                    continue;
+                };
+                unread.remove(ix);
+            }
+            // Said too late for this answer: Claude goes on with it by itself.
+            if event == Event::Done && !unread.is_empty() {
+                continue;
+            }
+            let last = matches!(event, Event::Done | Event::Failed(_));
+            events
+                .send(event)
+                .await
+                .map_err(|_| anyhow!(to_user::WINDOW_CLOSED))?;
+            if last {
+                return Ok(());
+            }
+        }
+    }
+    let complaint = complaint.await.unwrap_or_default();
+    let tail: Vec<char> = complaint.chars().rev().take(400).collect();
+    let tail: String = tail.into_iter().rev().collect();
+    bail!(to_user::agent_closed_early(request.provider, &tail))
+}
+
+/// Turns one agent's output lines into events.
+pub struct Reader {
+    provider: Provider,
+    wrote: bool,
+    step: Option<i64>,
+    /// The question itself comes back before anything the user adds.
+    asked: bool,
+    /// Commands in the background, by task, with the step each came from.
+    tasks: HashMap<String, String>,
+    behind: HashSet<String>,
+    /// Something finished behind Claude and it has not spoken since.
+    news: bool,
+    /// The answer has ended, but Claude may still speak about the news.
+    owes: bool,
+}
+
+impl Reader {
+    pub fn new(provider: Provider) -> Self {
+        Self {
+            provider,
+            wrote: false,
+            step: None,
+            asked: false,
+            tasks: HashMap::new(),
+            behind: HashSet::new(),
+            news: false,
+            owes: false,
+        }
+    }
+
+    pub fn read(&mut self, line: &Value) -> Vec<Event> {
+        match self.provider {
+            Provider::Claude => self.claude(line),
+            Provider::Chatgpt => self.codex(line),
+            Provider::Gemini => self.agy(line),
+        }
+    }
+
+    fn text(&mut self, text: &str, new_part: bool) -> Vec<Event> {
+        if text.is_empty() {
+            return vec![];
+        }
+        let gap = if new_part && self.wrote { "\n\n" } else { "" };
+        self.wrote = true;
+        vec![Event::Text(format!("{gap}{text}"))]
+    }
+
+    /// Commands Claude no longer waits for. The answer lasts until the last of them ends.
+    fn task(&mut self, line: &Value) -> Vec<Event> {
+        let task = line["task_id"].as_str().unwrap_or_default().to_string();
+        let mut moved = false;
+        match line["subtype"].as_str() {
+            Some("task_started") => {
+                let step = line["tool_use_id"].as_str().unwrap_or_default();
+                self.tasks.insert(task.clone(), step.into());
+                moved = line["is_backgrounded"] == true;
+            }
+            Some("task_updated") => moved = line["patch"]["is_backgrounded"] == true,
+            Some("task_notification") => {
+                let step = self.tasks.remove(&task).unwrap_or_default();
+                if !self.behind.remove(&step) {
+                    return vec![];
+                }
+                self.news = true;
+                let file = line["output_file"].as_str().unwrap_or_default();
+                let text = fs::read(file).unwrap_or_default();
+                return vec![Event::Output {
+                    id: step,
+                    text: clip(&String::from_utf8_lossy(&text)),
+                    failed: line["status"] != "completed",
+                }];
+            }
+            _ => {}
+        }
+        match self.tasks.get(&task).filter(|_| moved) {
+            Some(step) if self.behind.insert(step.clone()) => vec![Event::Behind(step.clone())],
+            _ => vec![],
+        }
+    }
+
+    fn claude(&mut self, line: &Value) -> Vec<Event> {
+        if matches!(line["type"].as_str(), Some("assistant" | "stream_event")) {
+            (self.news, self.owes) = (false, false);
+        }
+        match line["type"].as_str() {
+            Some("system") if line["subtype"] == "init" => session(&line["session_id"]),
+            Some("system") => self.task(line),
+            Some("stream_event") if line["parent_tool_use_id"].is_null() => {
+                let event = &line["event"];
+                if event["type"] == "content_block_start"
+                    && event["content_block"]["type"] == "text"
+                {
+                    self.step = None;
+                }
+                let text = event["delta"]["text"].as_str().unwrap_or_default();
+                let first = !text.is_empty() && self.step.replace(0).is_none();
+                self.text(text, first)
+            }
+            Some("assistant") if line["parent_tool_use_id"].is_null() => line["message"]["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|part| part["type"] == "tool_use")
+                .map(|part| {
+                    let id = part["id"].as_str().unwrap_or_default();
+                    step(
+                        id,
+                        part["name"].as_str().unwrap_or_default(),
+                        &part["input"],
+                    )
+                })
+                .collect(),
+            Some("user") if !line["parent_tool_use_id"].is_null() => vec![],
+            Some("user") if line["isReplay"] == true => {
+                let text = plain(&line["message"]["content"]);
+                match std::mem::replace(&mut self.asked, true) {
+                    true => vec![Event::Said(text)],
+                    false => vec![],
+                }
+            }
+            Some("user") => line["message"]["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|part| part["type"] == "tool_result")
+                .filter(|part| {
+                    let id = part["tool_use_id"].as_str().unwrap_or_default();
+                    !self.behind.contains(id)
+                })
+                .map(|part| Event::Output {
+                    id: part["tool_use_id"].as_str().unwrap_or_default().into(),
+                    text: clip(&plain(&part["content"])),
+                    failed: part["is_error"] == true,
+                })
+                .collect(),
+            Some("result") if line["is_error"] == true || line["subtype"] != "success" => {
+                let text = line["result"].as_str().or(line["subtype"].as_str());
+                vec![Event::Failed(text.unwrap_or(to_user::UNKNOWN_ERROR).into())]
+            }
+            // The end of something older; the question has not been read yet.
+            Some("result") if !self.asked => vec![],
+            Some("result") if !self.behind.is_empty() => vec![],
+            Some("result") if self.news => {
+                self.owes = true;
+                vec![]
+            }
+            Some("result") => vec![Event::Done],
+            _ => vec![],
+        }
+    }
+
+    fn codex(&mut self, line: &Value) -> Vec<Event> {
+        let item = &line["item"];
+        let id = item["id"].as_str().unwrap_or_default();
+        match (line["type"].as_str(), item["type"].as_str()) {
+            (Some("thread.started"), _) => session(&line["thread_id"]),
+            (Some("item.completed"), Some("agent_message")) => {
+                self.text(item["text"].as_str().unwrap_or_default(), true)
+            }
+            (Some("item.started"), Some("command_execution")) => {
+                let command = item["command"].as_str().unwrap_or_default();
+                vec![step(
+                    id,
+                    "Bash",
+                    &json!({ "command": bare_command(command) }),
+                )]
+            }
+            (Some("item.started"), Some("mcp_tool_call")) => {
+                let tool = item["tool"].as_str().unwrap_or_default();
+                vec![step(id, tool, &item["arguments"])]
+            }
+            (Some("item.completed"), Some("command_execution")) => vec![Event::Output {
+                id: id.into(),
+                text: clip(item["aggregated_output"].as_str().unwrap_or_default()),
+                failed: item["exit_code"].as_i64().is_some_and(|code| code != 0),
+            }],
+            (Some("item.completed"), Some("mcp_tool_call")) => vec![Event::Output {
+                id: id.into(),
+                text: clip(&plain(&item["result"]["content"])),
+                failed: item["status"] == "failed",
+            }],
+            (Some("turn.completed"), _) => vec![Event::Done],
+            (Some("turn.failed"), _) => {
+                let text = line["error"]["message"].as_str();
+                vec![Event::Failed(text.unwrap_or(to_user::UNKNOWN_ERROR).into())]
+            }
+            _ => vec![],
+        }
+    }
+
+    fn agy(&mut self, line: &Value) -> Vec<Event> {
+        let step = &line["step_update"];
+        match line["event"].as_str() {
+            Some("init") => session(&line["conversation_id"]),
+            Some("step_update") if step["step_type"] == "agent_response" => {
+                let index = step["step_index"].as_i64();
+                let text = step["text_delta"].as_str().unwrap_or_default();
+                let new_part = !text.is_empty() && self.step != index;
+                if new_part {
+                    self.step = index;
+                }
+                self.text(text, new_part)
+            }
+            Some("step_update") => {
+                let id = step["step_index"].to_string();
+                match step["state"].as_str() {
+                    Some("ACTIVE") if self.step != step["step_index"].as_i64() => {
+                        self.step = step["step_index"].as_i64();
+                        vec![gemini_step(&id, step)]
+                    }
+                    Some("DONE") if step["step_type"] != "user_input" => vec![Event::Output {
+                        id,
+                        text: clip(step["tool_info"]["output"].as_str().unwrap_or_default()),
+                        failed: false,
+                    }],
+                    _ => vec![],
+                }
+            }
+            Some("result") if line["result"]["status"] == "SUCCESS" => vec![Event::Done],
+            Some("result") => {
+                let text = line["result"]["error"].as_str();
+                vec![Event::Failed(text.unwrap_or(to_user::GEMINI_FAILED).into())]
+            }
+            _ => vec![],
+        }
+    }
+}
+
+/// Gemini has its own names for the same tools.
+fn gemini_step(id: &str, done: &Value) -> Event {
+    let info = &done["tool_info"];
+    let input = &info["parameters"];
+    let path = json!({ "file_path": input["Path"] });
+    match info["name"].as_str() {
+        Some("read_file") => step(id, "Read", &path),
+        Some("write_file") => step(id, "Write", &path),
+        Some("edit_file") => step(id, "Edit", &path),
+        Some("run_command") => step(id, "Bash", &json!({ "command": input["CommandLine"] })),
+        Some("call_mcp_tool") => {
+            let tool = input["ToolName"].as_str().unwrap_or("call_mcp_tool");
+            step(id, tool, &input["Arguments"])
+        }
+        Some(name) => step(id, name, input),
+        None => step(id, done["step_type"].as_str().unwrap_or_default(), done),
+    }
+}
+
+fn session(id: &Value) -> Vec<Event> {
+    id.as_str()
+        .map(|id| Event::Session(id.into()))
+        .into_iter()
+        .collect()
+}
+
+/// Longest input or output kept for each step.
+const KEPT: usize = 4000;
+
+fn clip(text: &str) -> String {
+    let text = text.trim_end();
+    if text.len() <= KEPT {
+        return text.into();
+    }
+    let head = &text[..text.floor_char_boundary(KEPT / 2)];
+    let tail = &text[text.ceil_char_boundary(text.len() - KEPT / 2)..];
+    format!("{head}\n[…]\n{tail}")
+}
+
+/// The words in a message, written plainly or in parts.
+fn plain(content: &Value) -> String {
+    if let Some(text) = content.as_str() {
+        return text.into();
+    }
+    let parts = content.as_array().into_iter().flatten();
+    let parts: Vec<_> = parts.filter_map(|part| part["text"].as_str()).collect();
+    parts.join("\n")
+}
+
+/// Codex wraps what it runs in a shell of its own.
+fn bare_command(command: &str) -> String {
+    let inner = ["/bin/zsh -lc ", "/bin/bash -lc ", "bash -lc "]
+        .iter()
+        .find_map(|shell| command.strip_prefix(shell));
+    let inner = inner.unwrap_or(command);
+    let bare = ['\'', '"']
+        .iter()
+        .find_map(|quote| inner.strip_prefix(*quote)?.strip_suffix(*quote));
+    bare.unwrap_or(inner).into()
+}
+
+/// The command without the `cd` and the variables in front of it.
+fn main_part(command: &str) -> &str {
+    let mut rest = command.trim();
+    while let Some((head, tail)) = rest.split_once(['\n', ';', '&']) {
+        let word = head.split_whitespace().next().unwrap_or_default();
+        let sets = word.split_once('=').is_some_and(|(name, _)| {
+            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        });
+        let tail = tail.trim_start_matches(['&', ';', ' ', '\n']);
+        if !(word == "cd" || sets && !head.contains("$(")) || tail.is_empty() {
+            break;
+        }
+        rest = tail;
+    }
+    rest
+}
+
+fn step(id: &str, tool: &str, input: &Value) -> Event {
+    let text = |name: &str| input[name].as_str().unwrap_or_default().trim();
+    let file = |name: &str| {
+        let file = Path::new(text(name)).file_name();
+        file.map(|file| file.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let named = tool.rsplit("__").next().unwrap_or(tool);
+    let first = |names: [&str; 2]| {
+        let found = names.into_iter().map(text).find(|text| !text.is_empty());
+        short(found.unwrap_or_default())
+    };
+    let (kind, what, detail) = match named {
+        "Read" => (Tool::Read, file("file_path"), text("file_path").into()),
+        "Edit" if text("new_string").is_empty() && text("old_string").is_empty() => {
+            (Tool::Write, file("file_path"), text("file_path").into())
+        }
+        "Edit" => {
+            let change = format!(
+                "{}\n\n- {}\n+ {}",
+                text("file_path"),
+                text("old_string").replace('\n', "\n- "),
+                text("new_string").replace('\n', "\n+ ")
+            );
+            (Tool::Write, file("file_path"), change)
+        }
+        "Write" => {
+            let written = format!("{}\n\n{}", text("file_path"), text("content"));
+            (Tool::Write, file("file_path"), written)
+        }
+        "WebSearch" => (Tool::Web, short(text("query")), text("query").into()),
+        "WebFetch" => (Tool::Page, short(text("url")), text("url").into()),
+        "Bash" => {
+            let what = match text("description") {
+                "" => short(main_part(text("command"))),
+                what => short(what),
+            };
+            (Tool::Run, what, text("command").into())
+        }
+        "calistir" => (Tool::Run, first(["neden", "komut"]), text("komut").into()),
+        "izle" => (Tool::Other, first(["neden", "komut"]), text("komut").into()),
+        "bul" => (Tool::Find, short(text("ne")), text("ne").into()),
+        "ac" => (Tool::Open, short(text("isim")), text("isim").into()),
+        "cagir" => {
+            let call = format!("{}/{}\n{:#}", text("sunucu"), text("arac"), input["girdi"]);
+            (Tool::Other, first(["neden", "arac"]), call)
+        }
+        _ => (Tool::Use, named.replace('_', " "), format!("{input:#}")),
+    };
+    let what = if what.is_empty() { named.into() } else { what };
+    Event::Step {
+        id: id.into(),
+        tool: kind,
+        what,
+        detail: clip(&detail),
+    }
+}
+
+fn short(text: &str) -> String {
+    let line = text.lines().next().unwrap_or_default();
+    match line.char_indices().nth(90) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line.into(),
+    }
+}
+
+/// Finder starts apps with a short PATH.
+pub fn search_path() -> String {
+    let home = dirs::home_dir().unwrap_or_default();
+    let mut dirs: Vec<String> = [".local/bin", ".cargo/bin", "go/bin", ".bun/bin"]
+        .iter()
+        .map(|dir| home.join(dir).display().to_string())
+        .collect();
+    dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(String::from));
+    dirs.push(std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin:/usr/sbin:/sbin".into()));
+    dirs.join(":")
+}
+
+fn locate(provider: Provider) -> Option<PathBuf> {
+    let path = search_path();
+    let mut places: Vec<PathBuf> = path
+        .split(':')
+        .map(|dir| Path::new(dir).join(provider.program()))
+        .collect();
+    if provider == Provider::Chatgpt {
+        places.insert(0, CODEX.into());
+    }
+    places.into_iter().find(|path| path.is_file())
+}
