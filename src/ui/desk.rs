@@ -287,7 +287,7 @@ impl Workspace {
 
     fn look_into(&mut self, alarm: &Alarm, window: &mut Window, cx: &mut Context<Self>) {
         self.select(None, window, cx);
-        let prompt = to_model::find_alarm_cause(&alarm.line());
+        let prompt = to_model::find_alarm_cause(&alarm.line(), &self.follow.guide);
         self.start_with_one(prompt, to_user::cause_of(&alarm.name), None, cx);
     }
 

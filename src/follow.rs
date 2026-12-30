@@ -2,7 +2,7 @@
 use crate::texts::{to_model, to_user};
 use crate::{
     agents::{self, Agents, Event, Request},
-    alarm::Alarm,
+    alarm::{self, Alarm},
     model::{Job, Provider, Waiting, now_millis},
     store::{Store, write_json},
     watch::Watch,
@@ -84,6 +84,9 @@ pub struct Follow {
     checked_today: u32,
     /// Alarms already told, and when each was last heard.
     heard: BTreeMap<String, u64>,
+    /// How to look into alarms on this user's servers.
+    #[serde(skip)]
+    pub guide: String,
 }
 
 impl Reminder {
@@ -110,7 +113,9 @@ impl Reminder {
 impl Follow {
     pub fn load(root: &Path) -> Self {
         let data = fs::read(root.join("takip.json")).unwrap_or_default();
-        serde_json::from_slice(&data).unwrap_or_default()
+        let mut follow: Self = serde_json::from_slice(&data).unwrap_or_default();
+        follow.guide = alarm::guide(root);
+        follow
     }
 
     pub fn save(&self, root: &Path) -> Result<()> {
@@ -170,7 +175,7 @@ impl Follow {
             text: text.clone(),
             choices: vec![Choice {
                 label: to_user::LOOK_INTO_IT.into(),
-                prompt: to_model::find_alarm_cause(&lines(&alarms)),
+                prompt: to_model::find_alarm_cause(&lines(&alarms), &self.guide),
                 folder: None,
             }],
             job: None,
@@ -195,7 +200,7 @@ impl Follow {
         let reminder = reminders.find(|r| !r.alarms.is_empty() && !r.checked)?;
         reminder.checked = true;
         self.checked_today += 1;
-        Some(to_model::alarm_task(&lines(&reminder.alarms)))
+        Some(to_model::alarm_task(&lines(&reminder.alarms), &self.guide))
     }
 
     /// Puts the helper's findings where the bare alarm was, if it still rings.

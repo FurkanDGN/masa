@@ -45,22 +45,29 @@ Cevabının son satırı yalnız şu JSON olsun:
 {\"soru\":\"en fazla iki kısa cümle\",\"secenekler\":[{\"ad\":\"en fazla dört kelime\",\"istek\":\"seçilince ajana verilecek tam iş; taslağın yolu varsa yaz\",\"klasor\":\"işin klasörü\"}],\"is\":\"ilgili işin kimliği ya da boş\"}
 İki ya da üç seçenek ver; ilki senin önerin olsun. 'Sonra' ve 'Boş ver' seçeneklerini ekleme, onlar zaten var.";
 
-const ALARM_TASK: &str = "Sunucularda aşağıdaki alarmlar çalıyor. Nedenini şimdi kendin araştır: masa'nın ac aracıyla 'hata-teshis' \
-skill'ini aç, yalnız okuyan komutları calistir ile çalıştır. \
-İzinsiz geçen biçim: tek komut, boru ve tırnak yok, `kubectl --kubeconfig ~/.kube/ornek.yaml --context ornek` ile get, describe, logs, top. Hiçbir şeyi değiştirme. İzin isteyen komut reddedilir; onu seçenek olarak öner. \
+const ALARM_TASK: &str = "Sunucularda aşağıdaki alarmlar çalıyor. Nedenini şimdi kendin araştır: masa'nın bul aracıyla \
+bu işe uygun skill ara, varsa ac ile aç, yalnız okuyan komutları calistir ile çalıştır. \
+İzinsiz geçen biçim: tek komut, boru ve tırnak yok, `kubectl` ile get, describe, logs, top. Hiçbir şeyi değiştirme. İzin isteyen komut reddedilir; onu seçenek olarak öner. \
 Bulduğunu kanıtla ayır: gördüğünü ve tahminini karıştırma. Notlarını çalışma klasörüne yaz.
 Cevabının son satırı yalnız şu JSON olsun:
 {\"soru\":\"en fazla iki kısa cümle: ne bozuk, kullanıcıya etkisi ne, neden\",\"secenekler\":[{\"ad\":\"en fazla dört kelime\",\"istek\":\"seçilince ajana verilecek tam iş; not dosyanın yolunu yaz\"}]}
 İki ya da üç seçenek ver; ilki senin önerin olsun.";
 
-pub fn alarm_task(alarms: &str) -> String {
-    format!("{ALARM_TASK}\n\nAlarmlar:\n{alarms}")
+fn user_guide(guide: &str) -> String {
+    match guide.trim() {
+        "" => String::new(),
+        guide => format!("\n\nKullanıcının sunucuları için talimatı: {guide}"),
+    }
 }
 
-pub fn find_alarm_cause(alarms: &str) -> String {
-    format!(
-        "Şu alarmların nedenini bul. Önce yalnız oku ('hata-teshis' skill'i), çözümü öner:\n{alarms}"
-    )
+pub fn alarm_task(alarms: &str, guide: &str) -> String {
+    let guide = user_guide(guide);
+    format!("{ALARM_TASK}{guide}\n\nAlarmlar:\n{alarms}")
+}
+
+pub fn find_alarm_cause(alarms: &str, guide: &str) -> String {
+    let guide = user_guide(guide);
+    format!("Şu alarmların nedenini bul. Önce yalnız oku, çözümü öner:\n{alarms}{guide}")
 }
 
 pub fn check_answer(author: Provider) -> String {

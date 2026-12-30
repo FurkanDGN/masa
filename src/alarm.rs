@@ -9,10 +9,13 @@ use tokio::process::Command;
 const LIMIT: Duration = Duration::from_secs(20);
 const SHORT: usize = 160;
 
-/// `alarm.json`: the command that prints Alertmanager's list of alerts.
+/// `alarm.json`: the command that prints Alertmanager's list of alerts, and what agents should
+/// know before looking into one.
 #[derive(Deserialize)]
 struct Source {
     komut: Vec<String>,
+    #[serde(default)]
+    talimat: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -66,6 +69,12 @@ pub async fn ringing(root: &Path) -> Result<Option<Vec<Alarm>>> {
     Ok(Some(alarms))
 }
 
+/// The user's own words on how to look into alarms, empty when there are none.
+pub fn guide(root: &Path) -> String {
+    let data = fs::read(root.join("alarm.json")).unwrap_or_default();
+    serde_json::from_slice::<Source>(&data).map_or_else(|_| String::new(), |source| source.talimat)
+}
+
 /// What was ringing at the last look.
 pub fn known(root: &Path) -> Vec<Alarm> {
     let data = fs::read(root.join("alarmlar.json")).unwrap_or_default();
@@ -115,8 +124,10 @@ mod tests {
             {"fingerprint":"2","labels":{"alertname":"Yavas","severity":"warning"},"annotations":{"summary":"yavaş"},"startsAt":"2026-01-01T00:00:00Z","receivers":[{"name":"slack"}]},
             {"fingerprint":"3","labels":{"alertname":"Kapali","namespace":"prod","severity":"critical"},"annotations":{"description":"açılmıyor"},"startsAt":"2026-01-02T00:00:00Z","receivers":[{"name":"slack"}]}
         ]"#;
-        let source = serde_json::json!({ "komut": ["/bin/echo", list] });
+        let source =
+            serde_json::json!({ "komut": ["/bin/echo", list], "talimat": "önce loga bak" });
         fs::write(dir.path().join("alarm.json"), source.to_string()).unwrap();
+        assert_eq!(guide(dir.path()), "önce loga bak");
         let alarms = ringing(dir.path()).await.unwrap().unwrap();
         let names: Vec<_> = alarms.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, ["Kapali", "Yavas"]);
