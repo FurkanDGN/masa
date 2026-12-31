@@ -28,6 +28,19 @@ pub struct Settings {
     pub folder: Option<PathBuf>,
     /// Whether agents wait for a yes before they reach outside their folder.
     pub ask_first: bool,
+    /// Whether Claude stops waiting for a command after a while, and after how many seconds.
+    pub to_background: bool,
+    pub background_after: u32,
+    /// Whether work cut short by a limit goes on by itself once the limit starts over.
+    pub go_on_at_reset: bool,
+    /// How long the pointer rests at a side before its list opens, in milliseconds.
+    pub side_after: u64,
+    /// Whether commands that read a whole disk are stopped; so many folders deep they may go.
+    pub stop_disk_scans: bool,
+    pub scan_depth: u32,
+    /// The same for queries that read a whole table, and how many rows they may ask for.
+    pub stop_table_scans: bool,
+    pub scan_rows: u64,
 }
 
 impl Default for Settings {
@@ -39,14 +52,33 @@ impl Default for Settings {
             targets: vec![Provider::Claude],
             folder: None,
             ask_first: false,
+            to_background: true,
+            background_after: 15,
+            go_on_at_reset: true,
+            side_after: 100,
+            stop_disk_scans: true,
+            scan_depth: 3,
+            stop_table_scans: true,
+            scan_rows: 1000,
         }
     }
 }
 
 impl Settings {
+    /// As they are saved right now, for the programs that agents start.
+    pub fn at(root: &Path) -> Self {
+        let text = fs::read(root.join("settings.json")).ok();
+        let saved = text.and_then(|text| serde_json::from_slice(&text).ok());
+        saved.unwrap_or_default()
+    }
+
     /// Empty means the agent's own default.
     pub fn model(&self, provider: Provider) -> String {
         self.models.get(&provider).cloned().unwrap_or_default()
+    }
+
+    pub fn patience(&self) -> Option<u32> {
+        self.to_background.then_some(self.background_after.max(1))
     }
 }
 
@@ -80,6 +112,8 @@ impl Store {
 
     /// Clears away the long outputs nobody has needed for a while.
     pub fn tidy(&self) {
+        // No agent outlives Masa, so nobody waits for these any more.
+        fs::remove_dir_all(crate::behind::folder(&self.root)).ok();
         let outputs = fs::read_dir(self.root.join("ciktilar"));
         for output in outputs.into_iter().flatten().flatten() {
             let written = output.metadata().and_then(|data| data.modified());
@@ -108,7 +142,9 @@ impl Store {
     }
 
     pub fn save_settings(&self, settings: &Settings) -> Result<()> {
-        write_json(&self.root.join("settings.json"), settings)
+        let path = self.root.join("settings.json");
+        keep_broken::<Settings>(&path)?;
+        write_json(&path, settings)
     }
 
     pub fn shelf(&self) -> Result<Shelf> {
@@ -120,7 +156,18 @@ impl Store {
     }
 
     pub fn save_shelf(&self, shelf: &Shelf) -> Result<()> {
-        write_json(&self.root.join("duzen.json"), shelf)
+        let path = self.root.join("duzen.json");
+        keep_broken::<Shelf>(&path)?;
+        write_json(&path, shelf)
+    }
+
+    /// Jobs by when the user looked at them, the latest first.
+    pub fn looked(&self) -> Vec<String> {
+        read_json(&self.root.join("bakilanlar.json")).unwrap_or_default()
+    }
+
+    pub fn save_looked(&self, looked: &[String]) -> Result<()> {
+        write_json(&self.root.join("bakilanlar.json"), &looked)
     }
 
     /// Returns readable jobs, newest first, and the files that could not be read.
@@ -212,6 +259,15 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     serde_json::from_slice(&bytes).with_context(|| to_user::broken(path))
 }
 
+/// Moves a file that cannot be read out of the way, so that writing never destroys it.
+fn keep_broken<T: DeserializeOwned>(path: &Path) -> Result<()> {
+    if !path.exists() || read_json::<T>(path).is_ok() {
+        return Ok(());
+    }
+    let aside = path.with_extension(format!("bozuk-{}.json", crate::model::now_millis()));
+    fs::rename(path, &aside).with_context(|| to_user::not_written(&aside))
+}
+
 pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let temp = path.with_extension("tmp");
     fs::write(&temp, serde_json::to_vec_pretty(value)?)
@@ -245,6 +301,31 @@ mod tests {
     }
 
     #[test]
+    fn a_broken_file_is_kept_when_a_new_one_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().into()).unwrap();
+        let kept = |start: &str| {
+            let files = fs::read_dir(dir.path()).unwrap();
+            let names = files.map(|f| f.unwrap().file_name().into_string().unwrap());
+            let mut names = names.filter(|name| name.starts_with(start));
+            names
+                .next()
+                .map(|name| fs::read_to_string(dir.path().join(name)).unwrap())
+        };
+        store.save_shelf(&Shelf::default()).unwrap();
+        store.save_shelf(&Shelf::default()).unwrap();
+        assert_eq!(kept("duzen.bozuk-"), None);
+        fs::write(dir.path().join("duzen.json"), "{\"areas\": [").unwrap();
+        assert!(store.shelf().is_err());
+        store.save_shelf(&Shelf::default()).unwrap();
+        assert!(store.shelf().is_ok());
+        assert_eq!(kept("duzen.bozuk-").unwrap(), "{\"areas\": [");
+        fs::write(dir.path().join("settings.json"), "{").unwrap();
+        store.save_settings(&Settings::default()).unwrap();
+        assert_eq!(kept("settings.bozuk-").unwrap(), "{");
+    }
+
+    #[test]
     fn one_masa_at_a_time() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().into()).unwrap();
@@ -252,7 +333,12 @@ mod tests {
         assert!(first.is_some());
         assert!(store.claim().unwrap().is_none());
         drop(first);
-        assert!(store.claim().unwrap().is_some());
+        // A process another test is starting holds a copy of the lock for a moment.
+        let free = (0..50).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            store.claim().unwrap().is_some()
+        });
+        assert!(free);
     }
 
     #[test]

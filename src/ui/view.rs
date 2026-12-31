@@ -1,14 +1,19 @@
+use super::scroll::{inner_scroll, page_scrolls};
 use super::*;
 use crate::attach;
 use crate::model::Tool;
+use crate::shown::{self, Side};
 use crate::texts::to_user;
+use crate::trace::{self, End, Ink, Ran};
 use crate::{catalog::fold, shelf::Sort};
 use gpui_kit::{
+    base::SelectableText,
     component::{
         ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         h_flex,
         input::{Input, Textarea},
+        menu::{ContextMenuExt as _, PopupMenuItem},
         text::TextView,
         tooltip::Tooltip,
         v_flex,
@@ -21,10 +26,15 @@ const ENTER: Duration = Duration::from_millis(180);
 const RAIL: f32 = 48.;
 const RAIL_OPEN: f32 = 268.;
 const ROW: f32 = 32.;
+/// Where the jobs start, a little further in than the name of their project.
+const INDENT: f32 = 28.;
+const OUTDENT: f32 = 16.;
+const FADE: f32 = 56.;
 /// Closer than this to the end counts as being there.
-const AT_END: f32 = 12.;
+pub(super) const AT_END: f32 = 12.;
 const SETTLE: Duration = Duration::from_millis(700);
 const BREATH: Duration = Duration::from_millis(1800);
+const BREATH_STEP: Duration = Duration::from_millis(100);
 
 /// Waiting jobs, then the rest, then parked thoughts; or what is in the trash.
 pub(super) fn rail_order<'a>(jobs: &'a [Job], query: &str, trash: bool) -> Vec<&'a Job> {
@@ -150,6 +160,145 @@ fn attachments(id: &str, files: &[PathBuf], cx: &App) -> Option<Div> {
 }
 
 /// The user's own words, on the user's side.
+/// Plain words that can be selected together with the answers around them.
+pub(super) fn words(id: String, text: impl Into<SharedString>) -> SelectableText {
+    SelectableText::new(SharedString::from(id), text).in_paint_order()
+}
+
+/// A command the way a person would write it down.
+fn command_view(id: String, command: &str, cx: &App) -> SelectableText {
+    let command = trace::tidy(command);
+    let theme = cx.theme();
+    let inks = trace::inks(&command).into_iter().map(|(range, ink)| {
+        let color = match ink {
+            Ink::Name => theme.cyan,
+            Ink::Word => theme.magenta,
+            Ink::Text => theme.yellow,
+            Ink::Remark => theme.muted_foreground,
+        };
+        (range, HighlightStyle::color(color))
+    });
+    let inks: Vec<_> = inks.collect();
+    words(id, command).highlights(inks)
+}
+
+/// What a step gave: tables stay in one piece and move sideways, the rest wraps.
+fn output_view(id: String, output: &str) -> Div {
+    let parts = shown::parts(output).into_iter().enumerate();
+    let parts = parts.map(|(ix, (table, text))| {
+        let id = format!("{id}-{ix}");
+        let text = words(id.clone(), text);
+        match table {
+            false => text.into_any_element(),
+            true => h_flex()
+                .id(SharedString::from(format!("table-{id}")))
+                .w_full()
+                .overflow_x_scroll()
+                .restrict_scroll_to_axis()
+                .whitespace_nowrap()
+                .child(div().flex_shrink_0().child(text))
+                .into_any_element(),
+        }
+    });
+    v_flex().w_full().children(parts)
+}
+
+/// The file and what became of its lines.
+fn written_view(id: &str, detail: &str, cx: &App) -> Div {
+    let theme = cx.theme();
+    let name = |file: &str| {
+        let file = words(format!("file-{id}"), to_user::path(file));
+        div().text_color(theme.muted_foreground).child(file)
+    };
+    let Some((file, blocks)) = shown::change(detail) else {
+        let (file, text) = detail.split_once("\n\n").unwrap_or((detail, ""));
+        let text = (!text.is_empty()).then(|| words(format!("text-{id}"), text.to_string()));
+        return v_flex().gap_2().child(name(file)).children(text);
+    };
+    let blocks = blocks.into_iter().enumerate().map(|(ix, (side, text))| {
+        let color = match side {
+            Side::Same => transparent_black(),
+            Side::Gone => theme.danger,
+            Side::New => provider_color(Provider::Chatgpt),
+        };
+        div()
+            .flex_shrink_0()
+            .w_full()
+            .px_2()
+            .py_0p5()
+            .border_l_2()
+            .border_color(color)
+            .bg(color.opacity(color.a * 0.14))
+            .when(side != Side::New, |this| {
+                this.text_color(theme.muted_foreground)
+            })
+            .child(words(format!("lines-{id}-{ix}"), text))
+    });
+    let blocks = v_flex().w_full().children(blocks);
+    v_flex().gap_2().child(name(file)).child(blocks)
+}
+
+/// Every command of a chain with how it went, and what it gave below it.
+fn chain_view(id: &str, chain: Vec<Ran>, rest: String, cx: &App) -> Div {
+    let muted = cx.theme().muted_foreground;
+    let steps =
+        chain.into_iter().enumerate().map(|(ix, ran)| {
+            let (icon, color) = match ran.end {
+                End::Done if !ran.hidden => (IconName::Check, provider_color(Provider::Chatgpt)),
+                End::Done => (IconName::TriangleAlert, cx.theme().warning),
+                End::Failed(_) => (IconName::CircleX, cx.theme().danger),
+                End::Skipped | End::Last | End::Unknown => (IconName::Minus, muted),
+            };
+            let ran_at_all = !matches!(ran.end, End::Skipped);
+            let color_of_text = if ran_at_all {
+                cx.theme().foreground
+            } else {
+                muted
+            };
+            let note = to_user::chain_step(ran.end, ran.seconds, ran.hidden);
+            let failed = matches!(ran.end, End::Failed(_));
+            let danger = cx.theme().danger;
+            let line =
+                h_flex()
+                    .items_start()
+                    .gap_2()
+                    .child(Icon::new(icon).xsmall().text_color(color).mt_0p5())
+                    .child(div().flex_1().min_w_0().text_color(color_of_text).child(
+                        match ran_at_all {
+                            true => command_view(format!("chain-{id}-{ix}"), &ran.text, cx),
+                            false => words(format!("chain-{id}-{ix}"), trace::tidy(&ran.text)),
+                        },
+                    ))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(if failed { danger } else { muted })
+                            .child(note),
+                    );
+            let told = ran.output.is_empty() || shown::says_itself(&ran.text, &ran.output);
+            let output = (!told).then(|| {
+                let output = output_view(format!("gave-{id}-{ix}"), &ran.output);
+                div().pl_5().child(output)
+            });
+            v_flex()
+                .flex_shrink_0()
+                .gap_1()
+                .px_2()
+                .py_1()
+                .rounded(cx.theme().radius)
+                // The one that went wrong is what the eye should find first.
+                .when(failed, |this| {
+                    this.bg(danger.opacity(0.12))
+                        .text_color(cx.theme().foreground)
+                })
+                .child(line)
+                .children(output)
+        });
+    let rest = to_user::step_output(&rest);
+    let rest = (!rest.is_empty()).then(|| output_view(format!("rest-{id}"), &rest).px_2());
+    v_flex().gap_1().children(steps).children(rest)
+}
+
 fn said(id: &str, text: &str, hint: Option<&'static str>, cx: &App) -> AnyElement {
     let (text, files) = attach::split(text);
     let bubble = v_flex()
@@ -159,7 +308,9 @@ fn said(id: &str, text: &str, hint: Option<&'static str>, cx: &App) -> AnyElemen
         .rounded(cx.theme().radius * 1.5)
         .bg(cx.theme().foreground.opacity(0.1))
         .gap_2()
-        .when(!text.is_empty(), |this| this.child(text.to_string()))
+        .when(!text.is_empty(), |this| {
+            this.child(words(format!("words-{id}"), text.to_string()))
+        })
         .children(attachments(id, &files, cx))
         .children(hint.map(|hint| {
             let hint = div().text_xs().child(hint);
@@ -204,14 +355,43 @@ pub(super) fn dot(color: Hsla) -> Div {
     div().size_2().flex_shrink_0().rounded_full().bg(color)
 }
 
+/// A dot that breathes. Its steps are told by the clock, so that all of them on the screen need
+/// one new picture together, and only a few in a second.
+#[derive(IntoElement)]
+struct Breathing {
+    id: ElementId,
+    color: Hsla,
+}
+
 pub(super) fn breathing_dot(id: impl Into<ElementId>, color: Hsla) -> impl IntoElement {
-    dot(color).with_animation(
-        id,
-        Animation::new(BREATH)
-            .repeat()
-            .with_easing(bounce(ease_in_out)),
-        |this, delta| this.opacity(1. - delta * 0.65),
-    )
+    let id = id.into();
+    Breathing { id, color }
+}
+
+impl RenderOnce for Breathing {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        if cx.reduce_motion() {
+            return dot(self.color);
+        }
+        let now = Duration::from_millis(now_millis());
+        let since = |every: Duration| (now.as_millis() % every.as_millis()) as f32;
+        let along = since(BREATH) / BREATH.as_millis() as f32;
+        let next = window.use_keyed_state((self.id, "next"), cx, |_, _| None::<Task<()>>);
+        if next.read(cx).is_none() {
+            let left = BREATH_STEP - Duration::from_millis(since(BREATH_STEP) as u64);
+            next.update(cx, |next, cx| {
+                *next = Some(cx.spawn(async move |next, cx| {
+                    cx.background_executor().timer(left).await;
+                    next.update(cx, |next, cx| {
+                        *next = None;
+                        cx.notify();
+                    })
+                    .ok();
+                }));
+            });
+        }
+        dot(self.color).opacity(1. - bounce(ease_in_out)(along) * 0.65)
+    }
 }
 
 fn drop_tile(name: &'static str, color: Hsla, action: &'static str) -> Stateful<Div> {
@@ -294,6 +474,22 @@ fn pin_icon() -> Icon {
     Icon::empty().data(include_bytes!("../../assets/pin.svg"))
 }
 
+/// Rows melt into the ground where a list goes on out of sight.
+pub(super) fn fades(scroll: &ScrollHandle, ground: Hsla) -> [Option<Div>; 2] {
+    let above = -scroll.offset().y;
+    let below = scroll.max_offset().y - above;
+    let fade = |angle: f32| {
+        let (full, none) = (ground, ground.opacity(0.));
+        let from = linear_color_stop(full, 0.);
+        let fade = linear_gradient(angle, from, linear_color_stop(none, 1.));
+        div().absolute().left_0().w_full().h(px(FADE)).bg(fade)
+    };
+    [
+        (above > px(1.)).then(|| fade(180.).top_0()),
+        (below > px(1.)).then(|| fade(0.).bottom_0()),
+    ]
+}
+
 fn pin_mark(color: Hsla) -> Div {
     div().pr_4().child(pin_icon().xsmall().text_color(color))
 }
@@ -308,6 +504,12 @@ impl Workspace {
         let danger = cx.theme().danger;
         v_flex()
             .id("rail")
+            // Opening between press and release would swallow the click.
+            .capture_any_mouse_down(cx.listener(move |this, _, _, _| {
+                this.rail_waits = None;
+                // Opened from the keyboard, it now belongs to the mouse.
+                this.rail_open |= open;
+            }))
             .py_2()
             .absolute()
             .top_0()
@@ -381,6 +583,7 @@ impl Workspace {
             .child(
                 div()
                     .id("list")
+                    .relative()
                     .track_focus(&self.rail_focus)
                     .when(!naming, |this| this.key_context("RailList"))
                     .w(px(RAIL_OPEN))
@@ -400,6 +603,11 @@ impl Workspace {
                         )
                         .track_scroll(&self.rail_scroll)
                         .size_full(),
+                    )
+                    .children(
+                        fades(&self.rail_scroll.0.borrow().base_handle, cx.theme().sidebar)
+                            .into_iter()
+                            .flatten(),
                     )
                     .on_drag_move(cx.listener(|this, event: &DragMoveEvent<RowDrag>, _, cx| {
                         this.scroll_while_dragging(event, cx)
@@ -499,10 +707,54 @@ impl Workspace {
     /// under a click or a drag.
     fn mouse_over_rail(&mut self, over: bool, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         let free = event.pressed_button.is_none() && !cx.has_active_drag();
-        if free && self.rail_open != over {
-            self.rail_open = over;
-            cx.notify();
+        if !free {
+            return;
         }
+        if !over || self.rail_open {
+            self.rail_waits = None;
+            if self.rail_open != over {
+                self.rail_open = over;
+                cx.notify();
+            }
+            return;
+        }
+        // Counts from the moment the pointer came in, however it moves in there.
+        if self.rail_waits.is_none() {
+            let rest = Duration::from_millis(self.settings.side_after);
+            self.rail_waits = Some(cx.spawn(async move |this, cx| {
+                if !rest.is_zero() {
+                    cx.background_executor().timer(rest).await;
+                }
+                this.update(cx, |this, cx| {
+                    this.rail_waits = None;
+                    this.rail_open = true;
+                    cx.notify();
+                })
+                .ok();
+            }));
+        }
+    }
+
+    /// Nothing opens for a pointer that is gone, and what it held open closes.
+    pub(super) fn mouse_left(&mut self, cx: &mut Context<Self>) {
+        if cx.has_active_drag() {
+            return;
+        }
+        self.rail_waits = None;
+        self.rail_open = false;
+        self.recents.pointer_left();
+        self.peeking = self.peeking.map(|_| false);
+        (self.choosing, self.pointing) = (None, None);
+        (self.over_agent, self.over_models) = (None, false);
+        cx.notify();
+    }
+
+    pub fn settings_are_open(&self) -> bool {
+        self.settings_page.is_some()
+    }
+
+    pub fn rail_is_open(&self) -> bool {
+        self.rail_open
     }
 
     fn rail_button(
@@ -639,7 +891,7 @@ impl Workspace {
                 .aria_label(label)
                 .w(px(RAIL_OPEN))
                 .h(px(ROW))
-                .pl(px(RAIL))
+                .pl(px(INDENT))
                 .text_sm()
                 .cursor_pointer()
                 .text_color(cx.theme().muted_foreground)
@@ -647,8 +899,50 @@ impl Workspace {
                 .child(label)
         };
         let item = match &row {
+            Row::Pins => Some(
+                h_flex()
+                    .size_full()
+                    .pl(px(OUTDENT))
+                    .gap_1p5()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(pin_icon().xsmall())
+                    .child(to_user::PINNED)
+                    .into_any_element(),
+            ),
+            Row::Line => Some(
+                h_flex()
+                    .size_full()
+                    .px(px(OUTDENT))
+                    .child(div().w_full().h_px().bg(cx.theme().border))
+                    .into_any_element(),
+            ),
             Row::Job(id) => self.job(id).map(|job| self.rail_row(job, open, cx)),
             Row::Project(id) => Some(self.project_row(id, cx)),
+            Row::Rest(id, left_out) => {
+                let (id, all) = (id.clone(), *left_out > 0);
+                let label = to_user::rest_of_jobs(*left_out);
+                Some(
+                    h_flex()
+                        .id(SharedString::from(format!("rest-{id}")))
+                        .role(Role::Button)
+                        .aria_label(label.clone())
+                        .size_full()
+                        .pl(px(INDENT))
+                        .text_xs()
+                        .cursor_pointer()
+                        .text_color(cx.theme().muted_foreground)
+                        .hover(|this| {
+                            this.bg(cx.theme().sidebar_accent)
+                                .text_color(cx.theme().foreground)
+                        })
+                        .child(label)
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.show_rest(id.clone(), all, cx)),
+                        )
+                        .into_any_element(),
+                )
+            }
             Row::NewProject => Some(
                 plain(to_user::NEW_PROJECT)
                     .on_click(cx.listener(|this, _, window, cx| this.new_project(window, cx)))
@@ -753,14 +1047,8 @@ impl Workspace {
             .group("project")
             .w(px(RAIL_OPEN))
             .h(px(ROW))
-            .text_sm()
-            .child(
-                h_flex()
-                    .w(px(RAIL))
-                    .flex_shrink_0()
-                    .justify_center()
-                    .child(Icon::new(arrow).small().text_color(muted)),
-            );
+            .pl(px(OUTDENT))
+            .text_sm();
         if self.naming == Some(Naming::Project(id.into())) {
             let name = div().flex_1().pr_3().child(Input::new(&self.name).small());
             return row.child(name).into_any_element();
@@ -770,6 +1058,7 @@ impl Workspace {
             name: project.name.clone().into(),
         };
         let (target, clicked) = (id.to_string(), id.to_string());
+        let (masa, menu_id) = (cx.entity(), id.to_string());
         let pinned = project.pinned;
         row.role(Role::Button)
             .aria_label(project.name.clone())
@@ -780,7 +1069,9 @@ impl Workspace {
                     .flex_1()
                     .min_w_0()
                     .truncate()
+                    .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(muted)
                     .child(project.name.clone()),
             )
             .when(waiting, |this| this.child(dot(cx.theme().warning)))
@@ -790,24 +1081,42 @@ impl Workspace {
             .child(
                 div()
                     .pl_2()
-                    .pr(px(if pinned { 6. } else { 16. }))
+                    .pr_1()
                     .text_xs()
                     .text_color(muted)
                     .child(jobs.len().to_string()),
             )
-            .when(pinned, |this| this.child(pin_mark(muted)))
+            .when(pinned, |this| this.child(pin_mark(muted).pr_1()))
+            .child(
+                div()
+                    .pr_3()
+                    .child(Icon::new(arrow).xsmall().text_color(muted)),
+            )
             .child(self.row_buttons("project", Row::Project(id.into()), pinned, cx))
             .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
             .drag_over::<RowDrag>(move |this, _, _, _| this.bg(accent.opacity(0.35)))
             .on_drop(cx.listener(move |this, drag: &RowDrag, _, cx| {
                 this.drop_on(drag.row.clone(), Some(Row::Project(target.clone())), cx)
             }))
-            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                match event.click_count() {
-                    2 => this.rename(Naming::Project(clicked.clone()), window, cx),
-                    _ => this.toggle_project(&clicked, cx),
-                }
-            }))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_project(&clicked, cx)))
+            .context_menu(move |menu, _, _| {
+                let (masa, id) = (masa.clone(), menu_id.clone());
+                let (named, name) = (masa.clone(), Naming::Project(id.clone()));
+                menu.item(
+                    PopupMenuItem::new(to_user::RENAME).on_click(move |_, window, cx| {
+                        let (masa, name) = (named.clone(), name.clone());
+                        // The closing menu gives the keyboard back to what had it before.
+                        window.defer(cx, move |window, cx| {
+                            masa.update(cx, |this, cx| this.rename(name, window, cx))
+                        });
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new(to_user::REMOVE_PROJECT).on_click(move |_, _, cx| {
+                        masa.update(cx, |this, cx| this.remove_project(&id, cx))
+                    }),
+                )
+            })
             .into_any_element()
     }
 
@@ -857,7 +1166,8 @@ impl Workspace {
             _ if days_left.is_some() => None,
             Some(Waiting::Asking) => Some(to_user::ASKING),
             Some(Waiting::Failed) => Some(to_user::FAILED),
-            Some(Waiting::Finished) => Some(to_user::FINISHED),
+            // Its dot says it all.
+            Some(Waiting::Finished) => None,
             None if running.is_some() => Some(to_user::WRITING),
             None if parked => Some(to_user::PARKED),
             None => None,
@@ -874,30 +1184,33 @@ impl Workspace {
             .flex_shrink_0()
             .text_sm()
             .cursor_pointer()
-            .when(selected && open, |this| this.bg(cx.theme().sidebar_accent))
+            .pl(px(INDENT))
+            .when(selected && open, |this| {
+                this.bg(cx.theme().sidebar_accent)
+                    .font_weight(FontWeight::SEMIBOLD)
+            })
             .hover(|this| this.bg(cx.theme().sidebar_accent))
-            .child(
-                h_flex()
-                    .w(px(RAIL))
-                    .flex_shrink_0()
-                    .justify_center()
-                    .when_some(mark, |this, color| this.child(dot(color)))
-                    .when_some(running.filter(|_| mark.is_none()), |this, provider| {
-                        this.child(breathing_dot("running", provider_color(provider)))
-                    }),
-            )
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .pr_3()
                     .truncate()
-                    .when(parked, |this| this.text_color(muted))
+                    .when(!selected || !open, |this| this.text_color(muted))
                     .child(job.title.clone()),
             )
-            .when(open && pinned, |this| this.child(pin_mark(muted)))
+            .when(open && pinned && self.is_filtered(cx), |this| {
+                this.child(pin_mark(muted))
+            })
             .when_some(state, |this, state| {
-                this.child(div().px_3().text_xs().text_color(muted).child(state))
+                this.child(div().pr_2().text_xs().text_color(muted).child(state))
+            })
+            .when_some(mark, |this, color| {
+                this.child(div().pr_4().child(dot(color)))
+            })
+            .when_some(running.filter(|_| mark.is_none()), |this, provider| {
+                let dot = breathing_dot("running", provider_color(provider));
+                this.child(div().pr_4().child(dot))
             })
             .when_some(days_left, |this, days| {
                 this.child(div().text_xs().text_color(muted).child(to_user::days(days)))
@@ -929,6 +1242,22 @@ impl Workspace {
             .on_click(
                 cx.listener(move |this, _, window, cx| this.select(Some(id.clone()), window, cx)),
             );
+        let masa = cx.entity();
+        let menu_id = job.id.clone();
+        let trashed = days_left.is_some();
+        let row = row.context_menu(move |menu, _, _| {
+            let (masa, id) = (masa.clone(), menu_id.clone());
+            let name = match trashed {
+                true => to_user::RESTORE,
+                false => to_user::PUT_IN_TRASH,
+            };
+            menu.item(PopupMenuItem::new(name).on_click(move |_, window, cx| {
+                masa.update(cx, |this, cx| match trashed {
+                    true => this.restore(&id, cx),
+                    false => this.trash(&id, window, cx),
+                })
+            }))
+        });
         row.with_animation(
             SharedString::from(format!("row-{}-{}", job.id, waiting.is_some())),
             Animation::new(ENTER).with_easing(ease_out_quint()),
@@ -986,7 +1315,8 @@ impl Workspace {
     }
 
     pub(super) fn helper(&self, id: &'static str, size: f32) -> impl IntoElement {
-        let image = self.moods.get(&self.mood()).cloned();
+        let image = self.moods.get(&self.mood()).or(self.still.as_ref());
+        let image = image.cloned();
         div()
             .size(px(size))
             .flex_shrink_0()
@@ -1067,19 +1397,23 @@ impl Workspace {
                             this.text_xl()
                         }
                     })
-                    .when(long || hidden || self.whole_prompt, |this| {
-                        this.cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.whole_prompt = !this.whole_prompt;
-                                cx.notify();
-                            }))
-                    })
                     .map(|this| match self.whole_prompt {
                         true => this.max_h(px(260.)).overflow_y_scroll(),
                         false => this.line_clamp(2).text_ellipsis(),
                     })
-                    .child(shown.to_string()),
+                    .child(words("question-words".into(), shown.to_string())),
             )
+            .when(long || hidden || self.whole_prompt, |this| {
+                let label = match self.whole_prompt {
+                    true => to_user::SHOW_LESS,
+                    false => to_user::SHOW_WHOLE,
+                };
+                let more = Button::new("whole-question").ghost().xsmall().label(label);
+                this.child(h_flex().child(more.on_click(cx.listener(|this, _, _, cx| {
+                    this.whole_prompt = !this.whole_prompt;
+                    cx.notify();
+                }))))
+            })
             .children(attachments("question", &files, cx))
             .when(!sources.is_empty(), |this| {
                 this.child(
@@ -1194,29 +1528,46 @@ impl Workspace {
                     this.toggle_steps(one.clone(), cx)
                 }));
             let whole = open.then(|| {
+                let written = tool == Tool::Write && !step.failed;
                 let output = match (step.output.is_empty(), step.running) {
-                    (false, _) => step.output.clone(),
+                    _ if written && to_user::only_says_written(&step.output) => String::new(),
+                    (false, _) => to_user::step_output(&step.output),
                     (true, false) => to_user::NO_STEP_OUTPUT.into(),
                     (true, true) => String::new(),
                 };
-                v_flex()
-                    .id(SharedString::from(format!("whole-{id}-{ix}")))
-                    .ml_6()
-                    .my_1()
-                    .p_3()
+                let (chain, rest) = trace::steps(&step.detail, &step.output);
+                let detail = format!("detail-{id}-{ix}");
+                let detail = match step.is_command() {
+                    true => command_view(detail, &step.detail, cx).into_any_element(),
+                    false if tool == Tool::Write => {
+                        written_view(&detail, &step.detail, cx).into_any_element()
+                    }
+                    false => words(detail, step.detail.clone()).into_any_element(),
+                };
+                let whole = v_flex()
                     .gap_2()
+                    .child(div().text_color(cx.theme().foreground).child(detail))
+                    .when(!output.is_empty(), |this| {
+                        let output = output_view(format!("output-{id}-{ix}"), &output);
+                        this.child(
+                            output.when(step.failed, |this| this.text_color(cx.theme().danger)),
+                        )
+                    });
+                let whole = match chain.is_empty() {
+                    true => whole,
+                    false => chain_view(&format!("{id}-{ix}"), chain, rest, cx),
+                };
+                let ground = cx.theme().background;
+                let radius = cx.theme().radius;
+                let whole = whole
+                    .p_3()
                     .max_h(px(320.))
-                    .overflow_y_scroll()
-                    .rounded(cx.theme().radius)
-                    .bg(cx.theme().background.opacity(0.6))
+                    .rounded(radius)
+                    .bg(ground)
                     .font_family(cx.theme().mono_font_family.clone())
-                    .text_xs()
-                    .child(
-                        div()
-                            .text_color(cx.theme().foreground)
-                            .child(step.detail.clone()),
-                    )
-                    .when(!output.is_empty(), |this| this.child(output))
+                    .text_xs();
+                let whole = inner_scroll(SharedString::from(format!("whole-{id}-{ix}")), whole);
+                div().ml_6().my_1().child(whole.on(ground, radius))
             });
             v_flex().w_full().child(line).children(whole)
         });
@@ -1417,6 +1768,7 @@ impl Workspace {
                 .flex_shrink_0()
                 .max_w_full()
                 .overflow_x_scroll()
+                .restrict_scroll_to_axis()
                 .gap_2()
                 .child(back)
                 .child(on)
@@ -1755,18 +2107,28 @@ impl Workspace {
                 None => this,
             });
         let (scroll, below) = self.follow_down(&key, answer);
-        let wheeled = key.clone();
+        let (wheeled, held) = (key.clone(), key.clone());
         let body = v_flex()
             .id("body")
             .flex_initial()
             .min_h_0()
             .overflow_y_scroll()
+            .restrict_scroll_to_axis()
             .track_scroll(&scroll)
-            .on_scroll(cx.listener(move |this, _, _, cx| {
+            .on_scroll(cx.listener(move |this, event, window, cx| {
+                page_scrolls(event, window);
                 if let Some(place) = this.places.get_mut(&wheeled) {
                     place.moved = true;
                 }
                 cx.notify();
+            }))
+            // Text must hold still under a pointer that is selecting it.
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, _| {
+                if event.dragging()
+                    && let Some(place) = this.places.get_mut(&held)
+                {
+                    place.loose = true;
+                }
             }))
             .px_4()
             .pb_3()
@@ -1779,6 +2141,7 @@ impl Workspace {
             .when_some(
                 answer.error.clone().filter(|_| !state.narrow),
                 |this, error| {
+                    let error = words(format!("error-{id}"), error);
                     this.child(div().text_sm().text_color(cx.theme().danger).child(error))
                 },
             );
@@ -2042,7 +2405,8 @@ impl Workspace {
                             .child(to_user::asks_permission(&question.agent)),
                     )
                     .when(!question.reason.is_empty(), |this| {
-                        this.child(div().text_sm().child(question.reason.clone()))
+                        let reason = words("asked-reason".into(), question.reason.clone());
+                        this.child(div().text_sm().child(reason))
                     })
                     .child(
                         div()
@@ -2054,7 +2418,7 @@ impl Workspace {
                             .bg(cx.theme().muted)
                             .font_family(cx.theme().mono_font_family.clone())
                             .text_xs()
-                            .child(question.action.clone()),
+                            .child(words("asked-action".into(), question.action.clone())),
                     )
                     .child(
                         h_flex()
@@ -2094,6 +2458,7 @@ impl Workspace {
         let groups = to_user::SHORTCUTS.iter().map(|(title, keys)| {
             v_flex()
                 .flex_1()
+                .min_w_0()
                 .gap_3()
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(*title))
                 .children(keys.iter().map(|(key, label)| {
@@ -2116,10 +2481,14 @@ impl Workspace {
             }))
             .child(
                 div()
+                    .id("all-keys")
                     .flex()
                     .items_start()
                     .gap_8()
-                    .w(px(800.))
+                    .w(px(1000.))
+                    .max_w(relative(0.94))
+                    .max_h(relative(0.94))
+                    .overflow_y_scroll()
                     .p_8()
                     .rounded(cx.theme().radius * 3.)
                     .border_1()
@@ -2145,7 +2514,12 @@ impl Workspace {
             .ghost()
             .small()
             .icon(IconName::Folder)
-            .label(name.unwrap_or_else(|| to_user::NO_FOLDER.into()))
+            .child(
+                div()
+                    .max_w(px(220.))
+                    .truncate()
+                    .child(name.unwrap_or_else(|| to_user::NO_FOLDER.into())),
+            )
             .tooltip(path.unwrap_or_else(|| to_user::PICK_OR_DROP_FOLDER.into()))
             .on_click(cx.listener(|this, _, _, cx| this.pick_folder(cx)))
     }
@@ -2502,43 +2876,58 @@ impl Workspace {
                     ))
                     .child(
                         h_flex()
+                            .items_end()
                             .gap_1()
-                            .children(targets)
-                            .child(self.folder_button(cx))
                             .child(
-                                Button::new("attach")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::Plus)
-                                    .label(to_user::ATTACH)
-                                    .tooltip(to_user::ATTACH_KEY)
-                                    .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))),
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .children(targets)
+                                    .child(self.folder_button(cx))
+                                    .child(
+                                        Button::new("attach")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::Plus)
+                                            .label(to_user::ATTACH)
+                                            .tooltip(to_user::ATTACH_KEY)
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| this.pick_files(cx)),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new("limits")
+                                            .ghost()
+                                            .small()
+                                            .label(to_user::LIMITS)
+                                            .selected(self.show_limits)
+                                            .tooltip(to_user::LIMITS_KEY)
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.toggle_limits(cx)
+                                                }),
+                                            ),
+                                    ),
                             )
+                            // Keeps its place while hidden, so typing never moves the row.
                             .child(
-                                Button::new("limits")
-                                    .ghost()
-                                    .small()
-                                    .label(to_user::LIMITS)
-                                    .selected(self.show_limits)
-                                    .tooltip(to_user::LIMITS_KEY)
-                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_limits(cx))),
-                            )
-                            .child(div().flex_1())
-                            .when(!empty, |this| {
-                                this.child(
-                                    Button::new("park")
-                                        .ghost()
-                                        .small()
-                                        .label(to_user::PARK)
-                                        .tooltip("⌘K")
-                                        .on_click(
-                                            cx.listener(|this, _, window, cx| {
+                                div()
+                                    .flex_shrink_0()
+                                    .when(empty, |this| this.invisible())
+                                    .child(
+                                        Button::new("park")
+                                            .ghost()
+                                            .small()
+                                            .label(to_user::PARK)
+                                            .tooltip("⌘K")
+                                            .on_click(cx.listener(|this, _, window, cx| {
                                                 this.park(window, cx)
-                                            }),
-                                        ),
-                                )
-                            })
-                            .child(action),
+                                            })),
+                                    ),
+                            )
+                            .child(div().flex_shrink_0().child(action)),
                     ),
             )
     }
@@ -2602,6 +2991,7 @@ impl Render for Workspace {
                     (None, None) => self.composer_bar(cx).into_any_element(),
                 })
                 .children(pill)
+                .child(self.recents_view(cx))
                 .into_any_element(),
         };
         div()
@@ -2612,6 +3002,33 @@ impl Render for Workspace {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .on_mouse_move(cx.listener(|this, event, _, cx| this.mouse_over_rail(false, event, cx)))
+            .child(canvas(|_, _, _| {}, {
+                let this = cx.entity().downgrade();
+                move |_, _, window, _| {
+                    let near = this.clone();
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Capture {
+                            // A pointer on its way over a window behind means nothing by it.
+                            // Files dragged in from another app come as moves too.
+                            // The window that a script drives stays behind.
+                            if !cfg!(feature = "driver")
+                                && !window.is_window_active()
+                                && !cx.has_active_drag()
+                            {
+                                cx.stop_propagation();
+                                return;
+                            }
+                            near.update(cx, |this, cx| this.mouse_near_edge(event, window, cx))
+                                .ok();
+                        }
+                    });
+                    window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+                        if phase == DispatchPhase::Bubble {
+                            this.update(cx, |this, cx| this.mouse_left(cx)).ok();
+                        }
+                    });
+                }
+            }))
             .on_action(cx.listener(|this, _: &NewJob, window, cx| this.select(None, window, cx)))
             .on_action(
                 cx.listener(|this, _: &NextWaiting, window, cx| this.next_waiting(window, cx)),

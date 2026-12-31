@@ -116,6 +116,20 @@ impl Step {
             running: false,
         }
     }
+
+    /// Whether `detail` is for a shell. A watch and a call to a server share `Tool::Other`, but
+    /// the call has its name in the first line and its input below.
+    pub fn is_command(&self) -> bool {
+        match self.tool {
+            Some(Tool::Run) => true,
+            Some(Tool::Other) => !self.detail.split_once('\n').is_some_and(|(name, input)| {
+                name.contains('/')
+                    && !name.contains(' ')
+                    && (input == "null" || input.starts_with('{'))
+            }),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -258,6 +272,9 @@ pub struct Session {
 pub struct Job {
     pub id: String,
     pub title: String,
+    /// The title says what the job is about, not only how it began.
+    #[serde(default)]
+    pub named: bool,
     pub updated_at: u64,
     #[serde(default)]
     pub unread: bool,
@@ -341,6 +358,7 @@ impl Job {
         Self {
             id: format!("{now:x}-{:x}", std::process::id()),
             title: title_from(prompt),
+            named: false,
             updated_at: now,
             unread: false,
             draft: String::new(),

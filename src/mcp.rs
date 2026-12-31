@@ -51,16 +51,17 @@ impl Connection {
     pub async fn open(server: &Server) -> Result<Self> {
         let link = match (&server.command, &server.url) {
             (Some(command), _) => {
-                let mut child = Command::new(command)
-                    .args(&server.args)
-                    .envs(&server.env)
-                    .env("PATH", search_path())
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .kill_on_drop(true)
-                    .spawn()
-                    .with_context(|| to_model::cannot_start(command))?;
+                let mut child = crate::start(
+                    Command::new(command)
+                        .args(&server.args)
+                        .envs(&server.env)
+                        .env("PATH", search_path())
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null())
+                        .kill_on_drop(true),
+                )
+                .with_context(|| to_model::cannot_start(command))?;
                 Link::Process {
                     stdin: child.stdin.take().context(to_model::NO_INPUT)?,
                     lines: BufReader::new(child.stdout.take().context(to_model::NO_OUTPUT)?)
@@ -92,6 +93,15 @@ impl Connection {
             .send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
             .await?;
         Ok(connection)
+    }
+
+    pub fn is_remote(&self) -> bool {
+        matches!(self.link, Link::Http { .. })
+    }
+
+    /// Tokens end while the connection stays open.
+    pub fn sign(&mut self, token: &str) {
+        self.server.sign(token);
     }
 
     /// Whether it can be used again. A server that answered with an error still can.

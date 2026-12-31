@@ -254,7 +254,7 @@ impl Workspace {
                             .id("toast-words")
                             .max_h(px(180.))
                             .overflow_y_scroll()
-                            .child(TextView::new(&toast.words).on_link_click({
+                            .child(TextView::new(&toast.words).selectable(true).on_link_click({
                                 let (this, id) = (cx.entity().downgrade(), Some(toast.job.clone()));
                                 move |link, _, _, cx| {
                                     this.update(cx, |this, cx| {

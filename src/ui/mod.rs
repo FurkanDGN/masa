@@ -1,6 +1,8 @@
 mod aside;
 mod desk;
 mod list;
+mod recents;
+mod scroll;
 mod settings;
 mod show;
 mod view;
@@ -30,6 +32,7 @@ use crate::{
 };
 use gpui_kit::{
     component::{
+        Theme,
         input::{InputEvent, InputState, TextareaState},
         text::TextViewState,
     },
@@ -145,6 +148,12 @@ const DOUBLE_TAP: Duration = Duration::from_millis(400);
 
 /// The list has the keyboard.
 const LIST: Option<&str> = Some("RailList");
+
+/// The library's own selection color is lost on the dark cards.
+pub fn follow_system(window: &mut Window, cx: &mut App) {
+    Theme::sync_system_appearance(Some(window), cx);
+    Theme::update(cx, |theme| theme.selection = hsla(0.6, 0.9, 0.6, 0.45));
+}
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -341,6 +350,8 @@ pub struct Workspace {
     running: HashMap<AnswerKey, Running>,
     /// Groups of steps, and single steps, the user opened; by the step they start with.
     open_steps: HashSet<(AnswerKey, usize, bool)>,
+    /// Jobs whose title is being thought of.
+    being_named: HashSet<String>,
     /// How far down the user is in each answer on the screen.
     places: HashMap<AnswerKey, Place>,
     /// Other jobs that wait for the user, oldest first.
@@ -348,6 +359,7 @@ pub struct Workspace {
     reply_box: Entity<InputState>,
     /// The pointer is on the pill; `None` until it first was.
     peeking: Option<bool>,
+    recents: recents::Recents,
     talk: desk::Talk,
     talk_box: Entity<InputState>,
     open_groups: HashSet<desk::Group>,
@@ -359,6 +371,10 @@ pub struct Workspace {
     open_card: Option<usize>,
     previous_card: Option<usize>,
     rail_open: bool,
+    /// Projects whose every job shows in the list.
+    whole: HashSet<String>,
+    /// Opens the rail if the pointer is still on it by then.
+    rail_waits: Option<Task<()>>,
     shelf: Shelf,
     /// The keyboard is in the list, which keeps the rail open.
     navigating: bool,
@@ -505,6 +521,9 @@ impl Workspace {
             }),
             cx.observe_window_activation(window, |this, window, cx| {
                 this.window_active = window.is_window_active();
+                if !this.window_active {
+                    this.mouse_left(cx);
+                }
                 this.mark_seen(cx);
             }),
         ];
@@ -514,6 +533,7 @@ impl Workspace {
         let permits = Permits::load(backend.store.root());
         let new_folder = settings.folder.clone().filter(|f| f.is_dir());
         Self {
+            recents: recents::Recents::load(&backend.store),
             backend,
             settings,
             jobs,
@@ -537,6 +557,7 @@ impl Workspace {
             floor: Default::default(),
             running: HashMap::new(),
             open_steps: HashSet::new(),
+            being_named: HashSet::new(),
             places: HashMap::new(),
             toasts: Vec::new(),
             reply_box,
@@ -551,6 +572,8 @@ impl Workspace {
             open_card: None,
             previous_card: None,
             rail_open: false,
+            whole: HashSet::new(),
+            rail_waits: None,
             shelf,
             navigating: false,
             cursor: None,
@@ -1199,8 +1222,16 @@ impl Workspace {
             true => self.keep_watch(&watch, cx),
             false => watch::end(self.backend.store.root(), &watch.id),
         }
-        let prompt = to_model::watch_found(&watch.reason, &output, goes_on);
-        let label = to_user::watch_woke(&watch.reason);
+        let (prompt, label) = match watch.limit {
+            true => (
+                to_model::LIMIT_STARTED_OVER.to_string(),
+                to_user::LIMIT_STARTED_OVER.to_string(),
+            ),
+            false => (
+                to_model::watch_found(&watch.reason, &output, goes_on),
+                to_user::watch_woke(&watch.reason),
+            ),
+        };
         let step = Step {
             tool: Some(Tool::Other),
             detail: watch.command.unwrap_or_default(),
@@ -1213,6 +1244,51 @@ impl Workspace {
         }
     }
 
+    /// The agent goes on by itself once its limit starts over.
+    fn rest_until(&mut self, job: &str, agent: Provider, resets: u64, cx: &mut Context<Self>) {
+        let watch = Watch::for_limit(job, agent, to_user::GOES_ON_AT_RESET, resets);
+        self.watches.retain(|kept| kept.id != watch.id);
+        match watch.add(self.backend.store.root()) {
+            Ok(()) => self.watches.push(watch),
+            Err(error) => self.show_notice(format!("{error:#}"), cx),
+        }
+        cx.notify();
+    }
+
+    /// The agent did not say when its limit starts over, so its program is asked.
+    fn rest_when_known(&mut self, key: &AnswerKey, agent: Provider, cx: &mut Context<Self>) {
+        let (agents, key) = (self.backend.agents.clone(), key.clone());
+        let work = self.backend.runtime.spawn(async move {
+            let limits = limits::read(&agents, agent).await.ok()?;
+            limits::starts_over(&limits)
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Some(resets)) = work.await else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                let last = this.job(&key.0).is_some_and(|j| j.turns.len() == key.1 + 1);
+                let failed = this.answer_mut(&key).map(|a| a.status) == Some(AnswerStatus::Failed);
+                if last && failed && this.settings.go_on_at_reset {
+                    this.rest_until(&key.0, agent, resets, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn end_rests(&mut self, over: impl Fn(&Watch) -> bool) {
+        let root = self.backend.store.root();
+        self.watches.retain(|watch| {
+            let ends = watch.limit && over(watch);
+            if ends {
+                watch::end(root, &watch.id);
+            }
+            !ends
+        });
+    }
+
     fn keep_watch(&mut self, watch: &Watch, cx: &mut Context<Self>) {
         if let Err(error) = watch.update(self.backend.store.root()) {
             self.show_notice(format!("{error:#}"), cx);
@@ -1223,7 +1299,9 @@ impl Workspace {
         watch::end(self.backend.store.root(), id);
         let ended = self.watches.iter().position(|watch| watch.id == id);
         if let Some(watch) = ended.map(|ix| self.watches.remove(ix)) {
-            if let Some(job) = self.job_mut(&watch.job) {
+            if !watch.limit
+                && let Some(job) = self.job_mut(&watch.job)
+            {
                 let line = to_model::watch_closed_by_user(&watch.reason);
                 job.untold.push(line);
             }
@@ -1370,6 +1448,9 @@ impl Workspace {
         }
         if let Some(id) = id.as_deref().filter(|_| !self.show_trash) {
             self.show_place(id, cx);
+        }
+        if let Some(id) = &id {
+            self.has_looked(id);
         }
         self.selected = id;
         self.settings_page = None;
@@ -1704,22 +1785,24 @@ impl Workspace {
             }
         })
         .detach();
-        for mood in Mood::ALL {
-            let drawing = self
-                .backend
-                .runtime
-                .spawn_blocking(move || mascot::animate(mood));
-            cx.spawn(async move |this, cx| {
-                if let Ok(image) = drawing.await {
-                    this.update(cx, |this, cx| {
-                        this.moods.insert(mood, image);
-                        cx.notify();
-                    })
-                    .ok();
+        let runtime = self.backend.runtime.clone();
+        // One after another: together they would take the whole computer for a moment.
+        cx.spawn(async move |this, cx| {
+            for mood in Mood::ALL {
+                let drawing = runtime.spawn_blocking(move || mascot::animate(mood));
+                let Ok(image) = drawing.await else {
+                    continue;
+                };
+                let kept = this.update(cx, |this, cx| {
+                    this.moods.insert(mood, image);
+                    cx.notify();
+                });
+                if kept.is_err() {
+                    return;
                 }
-            })
-            .detach();
-        }
+            }
+        })
+        .detach();
         self.check_alarms(cx);
         self.read_limits(0, cx);
         self.read_models(cx);
@@ -1943,7 +2026,7 @@ impl Workspace {
             return;
         }
         match for_good {
-            true => drop(self.follow.take()),
+            true => self.follow.settle(to_model::NOT_WANTED),
             false => self.follow.snooze(),
         }
         self.save_follow(cx);
@@ -2111,6 +2194,7 @@ impl Workspace {
                 ..Answer::running(*p, self.settings.model(*p))
             })
             .collect();
+        let labelled = label.is_some();
         let title = label.clone().unwrap_or_else(|| prompt.clone());
         let turn = Turn {
             prompt: prompt.clone(),
@@ -2128,6 +2212,7 @@ impl Workspace {
                 self.place_new(&id, cx);
                 self.new_in = None;
                 self.show_place(&id, cx);
+                self.has_looked(&id);
                 self.selected = Some(id.clone());
                 id
             }
@@ -2139,6 +2224,8 @@ impl Workspace {
         if job.is_parked() {
             job.title = title_from(&title);
         }
+        // Whoever wrote a label has already said what it is about.
+        job.named |= labelled && job.turns.is_empty();
         job.turns.push(turn);
         job.unread = false;
         job.updated_at = now_millis();
@@ -2148,6 +2235,7 @@ impl Workspace {
         if self.selected.as_ref() == Some(&id) {
             self.show_latest();
         }
+        self.name_job(&id, cx);
         cx.notify();
 
         let Some(vault) = self.settings.vault.clone() else {
@@ -2199,6 +2287,16 @@ impl Workspace {
             return;
         };
         let (provider, model) = (answer.provider, answer.model.clone());
+        // Whoever goes on, or was left out of a newer question, no longer waits for its limit.
+        let beside: Vec<_> = self
+            .job(&key.0)
+            .and_then(|job| job.turns.get(key.1))
+            .map(|turn| turn.answers.iter().map(|a| a.provider).collect())
+            .unwrap_or_default();
+        self.end_rests(|w| w.job == key.0 && (w.agent == provider || !beside.contains(&w.agent)));
+        let Some(answer) = self.answer_mut(&key) else {
+            return;
+        };
         let said = answer.steps.iter().filter(|step| step.tool.is_none());
         let said: Vec<_> = said.map(|step| step.what.clone()).collect();
         let Some(job) = self.job(&key.0) else {
@@ -2237,11 +2335,12 @@ impl Workspace {
             provider,
             model,
             session: job.sessions.get(&provider).map(|s| s.id.clone()),
-            system: to_model::SYSTEM_PROMPT.into(),
+            system: to_model::system(provider, self.settings.stop_disk_scans),
             files,
             prompt: with_alarms(prompt, &alarm::known(self.backend.store.root())),
             folder: self.folder_of(job),
             reads: writer.is_some(),
+            patience: self.settings.patience(),
         };
         // Every agent of this question is started before the note goes.
         let last = job
@@ -2279,9 +2378,7 @@ impl Workspace {
                 while let Ok(next) = rx.try_recv() {
                     events.push(next);
                 }
-                finished |= events
-                    .iter()
-                    .any(|e| matches!(e, Event::Done | Event::Failed(_)));
+                finished |= events.iter().any(Event::is_last);
                 if this
                     .update(cx, |this, cx| this.hear(&key, run, events, cx))
                     .is_err()
@@ -2322,6 +2419,7 @@ impl Workspace {
         let mut heard = Vec::new();
         let mut refused = Vec::new();
         let (mut session, mut lost_session) = (None, false);
+        let mut limited = None;
         for event in events {
             match event {
                 Event::Text(text) => {
@@ -2372,6 +2470,12 @@ impl Workspace {
                     answer.error = Some(error);
                     lost_session = true;
                 }
+                // The session is still good, it only met its limit.
+                Event::Limited { error, resets } => {
+                    answer.status = AnswerStatus::Failed;
+                    answer.error = Some(error);
+                    limited = Some(resets);
+                }
             }
         }
         let provider = answer.provider;
@@ -2403,6 +2507,11 @@ impl Workspace {
         if finished || added {
             self.rewrite(key, cx);
         }
+        match limited.filter(|_| self.settings.go_on_at_reset) {
+            Some(Some(resets)) => self.rest_until(&key.0, provider, resets, cx),
+            Some(None) => self.rest_when_known(key, provider, cx),
+            None => {}
+        }
         if finished {
             self.finish(key, cx);
         }
@@ -2421,10 +2530,14 @@ impl Workspace {
         if self.send_queue(&key.0, cx) {
             return;
         }
+        let rests = self.watches.iter().any(|w| w.limit && w.job == key.0);
         if let Some(job) = self.job_mut(&key.0).filter(|j| !j.is_running()) {
             job.updated_at = now_millis();
-            job.unread = true;
+            // Alone and resting, it needs nothing from the user.
+            let rests = rests && job.turns.last().is_some_and(|t| t.answers.len() == 1);
+            job.unread = !rests;
             let text = match job.waiting() {
+                _ if rests => to_user::job_rests(&job.title),
                 Some(Waiting::Failed) => to_user::job_failed(&job.title),
                 _ => to_user::job_finished(&job.title),
             };
@@ -2433,9 +2546,48 @@ impl Workspace {
             self.cheer(cx);
         }
         self.save_job(&key.0, cx);
+        self.name_job(&key.0, cx);
         if self.selected.as_ref() == Some(&key.0) {
             self.mark_seen(cx);
         }
+    }
+
+    /// Gives a job a title that says what it is about, from the agent it already talks to.
+    fn name_job(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(job) = self.job(id).filter(|job| !job.named && !job.archived) else {
+            return;
+        };
+        let answers = job.turns.last().map(|turn| &turn.answers);
+        let Some(provider) = answers.and_then(|a| a.first()).map(|a| a.provider) else {
+            return;
+        };
+        if !self.has_agent(provider) || self.being_named.contains(id) {
+            return;
+        }
+        let talk = follow::talk_to_name(job);
+        let model = match provider {
+            Provider::Claude => "haiku".into(),
+            _ => self.settings.model(provider),
+        };
+        let agents = self.backend.agents.clone();
+        let work = follow::name(agents, provider, model, talk);
+        let work = self.backend.runtime.spawn(work);
+        let id = id.to_string();
+        self.being_named.insert(id.clone());
+        cx.spawn(async move |this, cx| {
+            let name = work.await.map_err(Into::into).flatten();
+            this.update(cx, |this, cx| {
+                this.being_named.remove(&id);
+                // Without a name the job keeps its first words, and the next message tries again.
+                if let (Ok(Some(name)), Some(job)) = (name, this.job_mut(&id)) {
+                    (job.title, job.named) = (name, true);
+                    this.save_job(&id, cx);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Asks what the user said meanwhile, once nobody is answering any more.
@@ -2718,13 +2870,15 @@ impl Workspace {
 
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.read_models(cx);
-        let page = cx.new(|_| {
+        let page = cx.new(|cx| {
             SettingsPage::new(
                 self.settings.clone(),
                 &self.backend.agents,
                 (self.backend.installed_vault.clone(), self.installing_vault),
                 self.permits.clone(),
                 &self.models,
+                window,
+                cx,
             )
         });
         let subscription =
@@ -2732,6 +2886,28 @@ impl Workspace {
                 SettingsEvent::AskFirst(ask) => {
                     this.settings.ask_first = *ask;
                     this.save_settings(cx);
+                }
+                SettingsEvent::Background(on, after) => {
+                    this.settings.to_background = *on;
+                    this.settings.background_after = *after;
+                    this.save_settings(cx);
+                }
+                SettingsEvent::Scans(disk, table) => {
+                    let settings = &mut this.settings;
+                    (settings.stop_disk_scans, settings.scan_depth) = *disk;
+                    (settings.stop_table_scans, settings.scan_rows) = *table;
+                    this.save_settings(cx);
+                }
+                SettingsEvent::SideAfter(after) => {
+                    this.settings.side_after = *after;
+                    this.save_settings(cx);
+                }
+                SettingsEvent::GoOnAtReset(on) => {
+                    this.settings.go_on_at_reset = *on;
+                    this.save_settings(cx);
+                    if !on {
+                        this.end_rests(|_| true);
+                    }
                 }
                 SettingsEvent::Model(provider, model) => {
                     this.set_model(*provider, model.clone(), cx);
@@ -2829,9 +3005,17 @@ impl Workspace {
     }
 
     fn toggle_steps(&mut self, steps: (AnswerKey, usize, bool), cx: &mut Context<Self>) {
-        // What the user opened must not run away from under the pointer.
+        let (job, turn, answer) = &steps.0;
+        let answer = self
+            .job(job)
+            .and_then(|job| job.turns.get(*turn)?.answers.get(*answer));
+        let running = answer.is_some_and(|a| a.status == AnswerStatus::Running);
         if let Some(place) = self.places.get_mut(&steps.0) {
-            place.loose = true;
+            let most = place.scroll.max_offset().y;
+            let at_end = most + place.scroll.offset().y <= px(view::AT_END);
+            // At the end it opens upwards. Elsewhere it must not run away from under the pointer.
+            place.loose = !(at_end && (running || most > px(0.)));
+            place.changed = Some(Instant::now());
         }
         if !self.open_steps.remove(&steps) {
             self.open_steps.insert(steps);

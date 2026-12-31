@@ -27,6 +27,8 @@ const APART: u64 = 90 * MINUTE;
 const LOOK_BACK: u64 = 14 * DAY;
 const JOBS: usize = 20;
 const LISTED: usize = 30;
+/// Earlier questions of a job told in short, so that a topic is seen wherever it was talked about.
+const EARLIER: usize = 8;
 /// Alarms the helper looks into by itself in one day; the rest are only shown.
 const CHECKS_PER_DAY: u32 = 10;
 /// An alarm that comes back within this time is the same trouble.
@@ -285,6 +287,16 @@ impl Follow {
         Some(self.reminders.remove(ix))
     }
 
+    /// Takes the shown reminder away for good and remembers what the user said to it.
+    pub fn settle(&mut self, words: &str) {
+        if let Some(reminder) = self.take() {
+            self.past.retain(|past| *past != reminder.text);
+            let words = head(words, 200);
+            self.past
+                .push(to_model::answered_before(&reminder.text, &words));
+        }
+    }
+
     /// An ignored reminder comes back later and later, but it does come back.
     pub fn snooze(&mut self) {
         if let Some(mut reminder) = self.take() {
@@ -302,7 +314,7 @@ impl Follow {
             .iter()
             .filter(|j| j.trashed_at.is_none() && !j.is_running());
         for job in live
-            .filter(|j| j.is_parked() || j.updated_at > since)
+            .filter(|j| j.is_parked() || (j.updated_at > since && !was_let_go(j)))
             .take(JOBS)
         {
             let whole = match job.archived {
@@ -323,6 +335,15 @@ fn lines(alarms: &[Alarm]) -> String {
     lines.join("\n")
 }
 
+/// The user stopped its last answer and left it there.
+fn was_let_go(job: &Job) -> bool {
+    let last = job.turns.last();
+    last.is_some_and(|turn| {
+        let mut answers = turn.answers.iter();
+        !turn.answers.is_empty() && answers.all(|a| a.stopped_by.is_some())
+    })
+}
+
 fn describe(job: &Job) -> String {
     let days = now_millis().saturating_sub(job.updated_at) / DAY;
     let folder = job.folder.as_ref().map(|f| f.display().to_string());
@@ -330,7 +351,13 @@ fn describe(job: &Job) -> String {
     if job.is_parked() {
         rest.push_str(&to_model::put_aside(&head(&job.draft, 600)));
     }
-    if let Some(turn) = job.turns.last() {
+    if let Some((turn, earlier)) = job.turns.split_last() {
+        let skipped = earlier.len().saturating_sub(EARLIER);
+        let earlier = earlier[skipped..].iter().map(|t| head(&t.prompt, 120));
+        let earlier: Vec<_> = earlier.map(|prompt| prompt.replace('\n', " ")).collect();
+        if !earlier.is_empty() {
+            rest.push_str(&to_model::earlier_requests(&earlier.join("\n- ")));
+        }
         rest.push_str(&to_model::last_request(&head(&turn.prompt, 300)));
         match turn.answers.iter().find(|a| !a.text.is_empty()) {
             Some(answer) => rest.push_str(&to_model::end_of_answer(&tail(&answer.words(), 500))),
@@ -471,6 +498,7 @@ pub async fn talk(
         files: Vec::new(),
         folder: agents.root.join("takip"),
         reads: false,
+        patience: None,
     };
     let (_, silent) = async_channel::bounded(1);
     agents::run(agents, request, silent, events).await;
@@ -483,6 +511,59 @@ pub async fn look(
     model: String,
     brief: String,
 ) -> Result<Option<Reminder>> {
+    parse(&ask(agents, provider, model, brief, false, LIMIT).await?)
+}
+
+const NAMING: Duration = Duration::from_secs(90);
+/// How much of each side of a talk its name is made from.
+const TOLD: usize = 1200;
+
+/// What the job is about in a few words; `None` while that is not clear yet.
+pub async fn name(
+    agents: Agents,
+    provider: Provider,
+    model: String,
+    talk: String,
+) -> Result<Option<String>> {
+    let brief = to_model::name_job(&talk);
+    let text = ask(agents, provider, model, brief, true, NAMING).await?;
+    Ok(name_in(&text))
+}
+
+fn name_in(text: &str) -> Option<String> {
+    let json = text.get(text.find('{')?..=text.rfind('}')?)?;
+    let value: Value = serde_json::from_str(json).ok()?;
+    let words: Vec<_> = value["baslik"].as_str()?.split_whitespace().collect();
+    let name = words.join(" ");
+    let name = name.trim_end_matches('.');
+    (!name.is_empty() && name.chars().count() <= 70).then(|| name.to_string())
+}
+
+/// The beginning of a job and where it is now.
+pub fn talk_to_name(job: &Job) -> String {
+    let cut = |text: &str| text.chars().take(TOLD).collect::<String>();
+    let mut turns: Vec<_> = job.turns.iter().collect();
+    if turns.len() > 2 {
+        turns.drain(1..turns.len() - 1);
+    }
+    let mut told = Vec::new();
+    for turn in turns {
+        told.push(format!("Kullanıcı: {}", cut(turn.heading())));
+        if let Some(answer) = turn.answers.iter().find(|a| !a.text.is_empty()) {
+            told.push(format!("Ajan: {}", cut(&answer.text)));
+        }
+    }
+    told.join("\n\n")
+}
+
+async fn ask(
+    agents: Agents,
+    provider: Provider,
+    model: String,
+    brief: String,
+    reads: bool,
+    limit: Duration,
+) -> Result<String> {
     let (tx, rx) = async_channel::unbounded();
     let request = Request {
         job: "takip".into(),
@@ -493,15 +574,16 @@ pub async fn look(
         prompt: brief,
         files: Vec::new(),
         folder: agents.root.join("takip"),
-        reads: false,
+        reads,
+        patience: None,
     };
     let listen = async {
         let mut text = String::new();
         while let Ok(event) = rx.recv().await {
             match event {
                 Event::Text(more) => text.push_str(&more),
-                Event::Done => return parse(&text),
-                Event::Failed(error) => bail!(error),
+                Event::Done => return Ok(text),
+                Event::Failed(error) | Event::Limited { error, .. } => bail!(error),
                 _ => {}
             }
         }
@@ -509,7 +591,7 @@ pub async fn look(
     };
     let (_, silent) = async_channel::bounded(1);
     let work = async { tokio::join!(agents::run(agents, request, silent, tx), listen).1 };
-    tokio::time::timeout(LIMIT, work)
+    tokio::time::timeout(limit, work)
         .await
         .context(to_user::HELPER_TOO_LONG)?
 }
@@ -531,8 +613,17 @@ fn parse(text: &str) -> Result<Option<Reminder>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     const ANSWER: &str = "Baktım, {hazır}.\n```json\n{\"soru\":\"PR iki gündür duruyor. Bakayım mı?\",\"secenekler\":[{\"ad\":\"Bak\",\"istek\":\"PR'a bak\"}],\"is\":\"\"}\n```";
+
+    #[test]
+    fn a_name_is_taken_only_when_there_is_one() {
+        let said = "Tamam:\n```json\n{\"baslik\": \"Kahve menüsü  sayfası.\"}\n```";
+        assert_eq!(name_in(said).as_deref(), Some("Kahve menüsü sayfası"));
+        assert_eq!(name_in("{\"baslik\":\"\"}"), None);
+        assert_eq!(name_in("Merhaba, ne yapalım?"), None);
+    }
 
     #[test]
     fn reads_the_decision_at_the_end_of_the_answer() {
@@ -588,6 +679,33 @@ mod tests {
         assert_eq!(follow.hear(&[alarm("a")]), None, "gidip gelen aynı derttir");
         follow.heard.clear();
         assert!(follow.hear(&[alarm("a")]).is_some());
+    }
+
+    #[test]
+    fn what_the_user_stopped_or_settled_is_not_asked_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().into()).unwrap();
+        let job = |by: Option<&str>| {
+            let answer = json!({ "provider": "claude", "model": "", "text": "", "status": "stopped", "stopped_by": by });
+            let earlier = json!({ "prompt": "yedeklere bak", "answers": [] });
+            let last = json!({ "prompt": "ödemeye bak", "answers": [answer] });
+            let mut job = Job::new("ödeme");
+            job.turns = serde_json::from_value(json!([earlier, last])).unwrap();
+            job
+        };
+        let mut follow = Follow::default();
+        assert!(
+            !follow
+                .brief(&[job(Some("Durdur"))], &store)
+                .contains("ödemeye bak")
+        );
+        let brief = follow.brief(&[job(None)], &store);
+        assert!(brief.contains("ödemeye bak") && brief.contains("yedeklere bak"));
+
+        follow.add(parse(ANSWER).unwrap().unwrap());
+        follow.settle("baktık ya");
+        assert!(follow.current().is_none() && follow.past.len() == 1);
+        assert!(follow.past[0].starts_with("PR") && follow.past[0].ends_with("baktık ya"));
     }
 
     #[test]

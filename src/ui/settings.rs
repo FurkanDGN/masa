@@ -12,10 +12,12 @@ use crate::{
 };
 use gpui_kit::{
     component::{
-        ActiveTheme as _, Disableable as _, IconName, Side,
+        ActiveTheme as _, Disableable as _, Side, Sizable as _,
         button::{Button, ButtonVariants as _},
         h_flex,
+        input::{Input, InputEvent, InputState},
         menu::{DropdownMenu as _, PopupMenuItem},
+        slider::{Slider, SliderEvent, SliderState},
         switch::Switch,
         v_flex,
     },
@@ -24,8 +26,21 @@ use gpui_kit::{
 };
 use std::{collections::HashMap, path::PathBuf};
 
+/// Seconds to choose from.
+const PATIENCE: [u32; 6] = [5, 10, 15, 30, 60, 120];
+const SCAN_DEPTHS: [u32; 5] = [2, 3, 4, 6, 8];
+const SCAN_ROWS: [u64; 5] = [100, 1000, 5000, 10_000, 100_000];
+/// The longest wait at a side, in milliseconds.
+const SIDE_MOST: u64 = 1000;
+
 pub enum SettingsEvent {
     AskFirst(bool),
+    /// Whether long commands go to the background, and after how many seconds.
+    Background(bool, u32),
+    SideAfter(u64),
+    GoOnAtReset(bool),
+    /// Whether wide scans of disks and tables are stopped, and how far they may still go.
+    Scans((bool, u32), (bool, u64)),
     /// Allowed for good, or no longer.
     Permit(Permit, bool),
     Model(Provider, String),
@@ -56,10 +71,28 @@ struct Link {
     message: Option<SharedString>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Agents,
+    Permits,
+    Connections,
+    Window,
+}
+
 pub struct SettingsPage {
+    tab: Tab,
     links: Vec<Link>,
     rows: Vec<Row>,
     ask_first: bool,
+    to_background: bool,
+    background_after: u32,
+    go_on_at_reset: bool,
+    disk_scans: (bool, u32),
+    table_scans: (bool, u64),
+    side_after: u64,
+    side_slider: Entity<SliderState>,
+    side_input: Entity<InputState>,
+    _sides: [Subscription; 2],
     permits: Permits,
     vault: Option<PathBuf>,
     vault_message: Option<SharedString>,
@@ -76,7 +109,44 @@ impl SettingsPage {
         (installed_vault, installing): (Option<PathBuf>, bool),
         permits: Permits,
         models: &HashMap<Provider, Offer>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Self {
+        let after = settings.side_after.min(SIDE_MOST);
+        let side_slider = cx.new(|_| {
+            let slider = SliderState::new().min(0.).max(SIDE_MOST as f32).step(5.);
+            slider.default_value(after as f32)
+        });
+        let side_input = cx.new(|cx| InputState::new(window, cx).default_value(after.to_string()));
+        let sides = [
+            cx.subscribe_in(&side_slider, window, |this, _, event, window, cx| {
+                let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
+                this.side_after = value.end().round() as u64;
+                let words = this.side_after.to_string();
+                this.side_input
+                    .update(cx, |input, cx| input.set_value(words, window, cx));
+                if let SliderEvent::Release(_) = event {
+                    cx.emit(SettingsEvent::SideAfter(this.side_after));
+                }
+                cx.notify();
+            }),
+            cx.subscribe_in(&side_input, window, |this, _, event, window, cx| {
+                if matches!(event, InputEvent::Focus) {
+                    return;
+                }
+                if let Some(after) = this.side_after_typed(cx).filter(|a| *a != this.side_after) {
+                    this.side_after = after;
+                    this.side_slider
+                        .update(cx, |slider, cx| slider.set_value(after as f32, window, cx));
+                    cx.emit(SettingsEvent::SideAfter(after));
+                }
+                if !matches!(event, InputEvent::Change) {
+                    let words = this.side_after.to_string();
+                    this.side_input
+                        .update(cx, |input, cx| input.set_value(words, window, cx));
+                }
+            }),
+        ];
         let rows = Provider::ALL
             .into_iter()
             .map(|provider| Row {
@@ -102,9 +172,19 @@ impl SettingsPage {
             })
             .collect();
         Self {
+            tab: Tab::Agents,
             links,
             rows,
             ask_first: settings.ask_first,
+            to_background: settings.to_background,
+            background_after: settings.background_after,
+            go_on_at_reset: settings.go_on_at_reset,
+            disk_scans: (settings.stop_disk_scans, settings.scan_depth),
+            table_scans: (settings.stop_table_scans, settings.scan_rows),
+            side_after: after,
+            side_slider,
+            side_input,
+            _sides: sides,
             permits,
             vault: settings.vault,
             vault_message: None,
@@ -166,44 +246,43 @@ impl SettingsPage {
         cx.notify();
     }
 
-    fn link(&self, ix: usize, cx: &mut Context<Self>) -> impl IntoElement {
+    fn link(&self, ix: usize, cx: &mut Context<Self>) -> Div {
         let link = &self.links[ix];
-        let (muted, danger) = (cx.theme().muted_foreground, cx.theme().danger);
+        let danger = cx.theme().danger;
         let state = match (link.waiting, link.signed_in) {
             (true, _) => to_user::APPROVE_IN_BROWSER,
             (_, true) => to_user::CONNECTED,
             (_, false) => to_user::SIGN_IN_NEEDED,
         };
-        h_flex()
-            .gap_3()
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .child(link.name.clone())
-                    .child(div().text_sm().text_color(muted).child(state))
-                    .when_some(link.message.clone(), |this, message| {
-                        this.child(div().text_sm().text_color(danger).child(message))
-                    }),
-            )
-            .child(
-                Button::new(("sign-in", ix))
-                    .label(if link.signed_in {
-                        to_user::SIGN_IN_AGAIN
-                    } else {
-                        to_user::SIGN_IN
-                    })
-                    .when(!link.signed_in, |this| this.primary())
-                    .loading(link.waiting)
-                    .disabled(link.waiting)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let link = &mut this.links[ix];
-                        link.waiting = true;
-                        link.message = None;
-                        cx.emit(SettingsEvent::SignIn(link.name.clone(), link.url.clone()));
-                        cx.notify();
-                    })),
-            )
+        let about = match &link.message {
+            Some(message) => div().text_color(danger).child(message.clone()),
+            None => div().child(state),
+        };
+        let button = Button::new(("sign-in", ix))
+            .label(if link.signed_in {
+                to_user::SIGN_IN_AGAIN
+            } else {
+                to_user::SIGN_IN
+            })
+            .map(|this| match link.signed_in {
+                true => this.ghost(),
+                false => this.primary(),
+            })
+            .loading(link.waiting)
+            .disabled(link.waiting)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let link = &mut this.links[ix];
+                link.waiting = true;
+                link.message = None;
+                cx.emit(SettingsEvent::SignIn(link.name.clone(), link.url.clone()));
+                cx.notify();
+            }));
+        line(
+            link.name.clone(),
+            Some(about.into_any_element()),
+            button,
+            cx,
+        )
     }
 
     pub fn set_models(&mut self, provider: Provider, models: Offer, cx: &mut Context<Self>) {
@@ -226,55 +305,32 @@ impl SettingsPage {
         cx.notify();
     }
 
-    fn permit_row(
-        &self,
-        permit: &Permit,
-        about: Option<String>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn permit_row(&self, permit: &Permit, about: Option<String>, cx: &mut Context<Self>) -> Div {
         let yes = about.is_some();
-        let text = to_user::permit(permit);
+        let (kind, what) = to_user::permit_parts(permit);
         let label = match yes {
             true => to_user::ALWAYS_ALLOW,
             false => to_user::TAKE_BACK,
         };
+        let about = match about {
+            Some(about) => format!("{kind} · {about}"),
+            None => kind.into(),
+        };
+        let id = SharedString::from(format!("permit-{yes}-{}", to_user::permit(permit)));
         let permit = permit.clone();
-        h_flex()
-            .gap_3()
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .child(div().line_clamp(4).child(text.clone()))
-                    .children(about.map(|about| {
-                        let about = div().text_sm().truncate().child(about);
-                        about.text_color(cx.theme().muted_foreground)
-                    })),
-            )
-            .child(
-                Button::new(SharedString::from(format!("permit-{yes}-{text}")))
-                    .label(label)
-                    .when(!yes, |this| this.ghost())
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(SettingsEvent::Permit(permit.clone(), yes))
-                    })),
-            )
-            .into_any_element()
-    }
-
-    /// One list of permits with its title; nothing when it is empty.
-    fn permit_list(
-        &self,
-        title: &'static str,
-        about: &'static str,
-        rows: Vec<AnyElement>,
-        cx: &App,
-    ) -> Option<Div> {
-        let title = div().font_weight(FontWeight::SEMIBOLD).child(title);
-        let about = div().text_sm().child(about);
-        let about = about.text_color(cx.theme().muted_foreground);
-        let head = v_flex().child(title).child(about);
-        (!rows.is_empty()).then(|| v_flex().gap_3().child(head).children(rows))
+        let button = Button::new(id)
+            .label(label)
+            .when(!yes, |this| this.ghost())
+            .on_click(
+                cx.listener(move |_, _, _, cx| cx.emit(SettingsEvent::Permit(permit.clone(), yes))),
+            );
+        let what = div()
+            .text_sm()
+            .font_family(cx.theme().mono_font_family.clone())
+            .line_clamp(4)
+            .child(what);
+        let about = div().truncate().child(about).into_any_element();
+        line(what, Some(about), button, cx)
     }
 
     fn set_vault(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -289,32 +345,71 @@ impl SettingsPage {
         cx.notify();
     }
 
-    fn row(&self, ix: usize, cx: &mut Context<Self>) -> impl IntoElement {
+    fn row(&self, ix: usize, cx: &mut Context<Self>) -> Div {
         let row = &self.rows[ix];
         let provider = row.provider;
-        h_flex()
-            .min_h(px(52.))
-            .px_4()
+        let name = h_flex()
             .gap_3()
-            .when(ix > 0, |this| {
-                this.border_t_1().border_color(cx.theme().border)
-            })
             .child(dot(provider_color(provider)))
-            .child(
-                div()
-                    .flex_1()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(provider.name()),
-            )
-            .map(|this| match row.found {
-                true => this.child(self.model_menu(row, cx)),
-                false => this.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().danger)
-                        .child(to_user::not_on_this_mac(provider.program())),
-                ),
+            .child(provider.name());
+        let model = match row.found {
+            true => self.model_menu(row, cx).into_any_element(),
+            false => div()
+                .text_sm()
+                .text_color(cx.theme().danger)
+                .child(to_user::not_on_this_mac(provider.program()))
+                .into_any_element(),
+        };
+        line(name, None, model, cx)
+    }
+
+    /// A title with what it means, and its switch on the right.
+    fn set_background(&mut self, on: bool, after: u32, cx: &mut Context<Self>) {
+        (self.to_background, self.background_after) = (on, after);
+        cx.emit(SettingsEvent::Background(on, after));
+        cx.notify();
+    }
+
+    fn patience_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (page, chosen) = (cx.entity().downgrade(), self.background_after);
+        Button::new("background-after")
+            .ghost()
+            .label(to_user::seconds(chosen))
+            .dropdown_caret(true)
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                PATIENCE.into_iter().fold(menu, |menu, after| {
+                    let page = page.clone();
+                    let item = PopupMenuItem::new(to_user::seconds(after));
+                    menu.item(item.checked(after == chosen).on_click(move |_, _, cx| {
+                        page.update(cx, |page, cx| page.set_background(true, after, cx))
+                            .ok();
+                    }))
+                })
             })
+    }
+
+    fn side_after_typed(&mut self, cx: &mut Context<Self>) -> Option<u64> {
+        let typed = self.side_input.read(cx).value();
+        Some(typed.trim().parse::<u64>().ok()?.min(SIDE_MOST))
+    }
+
+    fn side_control(&self, cx: &App) -> impl IntoElement {
+        h_flex()
+            .flex_shrink_0()
+            .gap_3()
+            .child(
+                Slider::new(&self.side_slider)
+                    .accessibility_label(to_user::SIDE_LISTS)
+                    .w(px(180.)),
+            )
+            .child(
+                Input::new(&self.side_input).small().w(px(84.)).suffix(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(to_user::MILLIS),
+                ),
+            )
     }
 
     fn model_menu(&self, row: &Row, cx: &mut Context<Self>) -> impl IntoElement {
@@ -335,7 +430,7 @@ impl SettingsPage {
         Button::new(provider.name())
             .ghost()
             .label(label)
-            .icon(IconName::ChevronDown)
+            .dropdown_caret(true)
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
                 let menu = menu
                     .min_w(px(250.))
@@ -358,15 +453,213 @@ impl SettingsPage {
     }
 }
 
-impl Render for SettingsPage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        let rows: Vec<_> = (0..self.rows.len())
-            .map(|ix| self.row(ix, cx).into_any_element())
-            .collect();
-        let links: Vec<_> = (0..self.links.len())
-            .map(|ix| self.link(ix, cx).into_any_element())
-            .collect();
+/// One setting: what it is, what it does now, and the thing to change it with.
+fn line(
+    title: impl IntoElement,
+    about: Option<AnyElement>,
+    control: impl IntoElement,
+    cx: &App,
+) -> Div {
+    let muted = cx.theme().muted_foreground;
+    h_flex()
+        .min_h(px(56.))
+        .px_4()
+        .py_2()
+        .gap_4()
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(title)
+                .children(about.map(|about| div().text_sm().text_color(muted).child(about))),
+        )
+        .child(div().flex_shrink_0().child(control))
+}
+
+fn part(title: &'static str, about: Option<&'static str>, lines: Vec<Div>, cx: &App) -> Div {
+    let (border, muted) = (cx.theme().border, cx.theme().muted_foreground);
+    let lines = lines
+        .into_iter()
+        .enumerate()
+        .map(|(ix, line)| line.when(ix > 0, |this| this.border_t_1().border_color(border)));
+    v_flex()
+        .gap_2()
+        .child(
+            h_flex()
+                .px_1()
+                .gap_2()
+                .text_sm()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                .children(about.map(|about| div().text_color(muted).child(about))),
+        )
+        .child(
+            v_flex()
+                .rounded(cx.theme().radius * 1.5)
+                .border_1()
+                .border_color(border)
+                .children(lines),
+        )
+}
+
+impl SettingsPage {
+    fn tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let unsigned = self.links.iter().filter(|link| !link.signed_in).count();
+        let tabs = [
+            (Tab::Agents, to_user::AGENTS, 0),
+            (Tab::Permits, to_user::PERMITS, self.permits.refused.len()),
+            (Tab::Connections, to_user::CONNECTIONS, unsigned),
+            (Tab::Window, to_user::WINDOW, 0),
+        ];
+        let (muted, chosen) = (cx.theme().muted_foreground, cx.theme().secondary);
+        h_flex().gap_1().children(tabs.map(|(tab, name, count)| {
+            let here = self.tab == tab;
+            h_flex()
+                .id(name)
+                .role(Role::Tab)
+                .aria_label(name)
+                .aria_selected(here)
+                .h(px(32.))
+                .px_3()
+                .gap_2()
+                .rounded(cx.theme().radius)
+                .cursor_pointer()
+                .map(|this| match here {
+                    true => this.bg(chosen),
+                    false => this
+                        .text_color(muted)
+                        .hover(|this| this.bg(chosen.opacity(0.5))),
+                })
+                .child(name)
+                .when(count > 0, |this| {
+                    this.child(div().text_xs().text_color(muted).child(count.to_string()))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.tab = tab;
+                    cx.notify();
+                }))
+        }))
+    }
+
+    fn agents_tab(&self, cx: &mut Context<Self>) -> Vec<Div> {
+        let rows = (0..self.rows.len()).map(|ix| self.row(ix, cx)).collect();
+        let models = part(to_user::MODELS, Some(to_user::ABOUT_MODELS), rows, cx);
+        let switch = Switch::new("to-background").checked(self.to_background);
+        let switch = switch.on_click(cx.listener(|this, on: &bool, _, cx| {
+            this.set_background(*on, this.background_after, cx)
+        }));
+        let menu = self
+            .to_background
+            .then(|| self.patience_menu(cx).into_any_element());
+        let background = line(
+            to_user::TO_BACKGROUND,
+            Some(to_user::about_background(self.to_background).into_any_element()),
+            h_flex().gap_3().children(menu).child(switch),
+            cx,
+        );
+        let switch = Switch::new("go-on-at-reset").checked(self.go_on_at_reset);
+        let switch = switch.on_click(cx.listener(|this, on: &bool, _, cx| {
+            this.go_on_at_reset = *on;
+            cx.emit(SettingsEvent::GoOnAtReset(*on));
+            cx.notify();
+        }));
+        let go_on = line(
+            to_user::GO_ON_AT_RESET,
+            Some(to_user::about_going_on(self.go_on_at_reset).into_any_element()),
+            switch,
+            cx,
+        );
+        vec![
+            models,
+            part(to_user::AT_WORK, None, vec![background, go_on], cx),
+        ]
+    }
+
+    /// A switch with a menu of amounts beside it while it is on.
+    fn scan_line<T: Copy + PartialEq + 'static>(
+        &self,
+        id: &'static str,
+        (title, about): (&'static str, &'static str),
+        (on, chosen, choices): (bool, T, &'static [T]),
+        name: fn(T) -> String,
+        set: fn(&mut Self, bool, T),
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let switch = Switch::new(id).checked(on);
+        let switch = switch.on_click(cx.listener(move |this, on: &bool, _, cx| {
+            set(this, *on, chosen);
+            this.scans_changed(cx);
+        }));
+        let page = cx.entity().downgrade();
+        let menu = on.then(|| {
+            Button::new(SharedString::from(format!("{id}-most")))
+                .ghost()
+                .label(name(chosen))
+                .dropdown_caret(true)
+                .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                    choices.iter().copied().fold(menu, |menu, choice| {
+                        let page = page.clone();
+                        let item = PopupMenuItem::new(name(choice)).checked(choice == chosen);
+                        menu.item(item.on_click(move |_, _, cx| {
+                            page.update(cx, |page, cx| {
+                                set(page, true, choice);
+                                page.scans_changed(cx);
+                            })
+                            .ok();
+                        }))
+                    })
+                })
+        });
+        let control = h_flex().gap_3().children(menu).child(switch);
+        line(title, Some(about.into_any_element()), control, cx)
+    }
+
+    fn scans_changed(&mut self, cx: &mut Context<Self>) {
+        cx.emit(SettingsEvent::Scans(self.disk_scans, self.table_scans));
+        cx.notify();
+    }
+
+    fn scans(&self, cx: &mut Context<Self>) -> Div {
+        let (disk, depth) = self.disk_scans;
+        let (table, rows) = self.table_scans;
+        let lines = vec![
+            self.scan_line(
+                "stop-disk-scans",
+                (to_user::STOP_DISK_SCANS, to_user::about_disk_scans(disk)),
+                (disk, depth, &SCAN_DEPTHS),
+                to_user::folders,
+                |this, on, depth| this.disk_scans = (on, depth),
+                cx,
+            ),
+            self.scan_line(
+                "stop-table-scans",
+                (to_user::STOP_TABLE_SCANS, to_user::about_table_scans(table)),
+                (table, rows, &SCAN_ROWS),
+                to_user::rows,
+                |this, on, rows| this.table_scans = (on, rows),
+                cx,
+            ),
+        ];
+        let about = Some(to_user::ABOUT_WIDE_SCANS);
+        part(to_user::WIDE_SCANS, about, lines, cx)
+    }
+
+    fn permits_tab(&self, cx: &mut Context<Self>) -> Vec<Div> {
+        let switch = Switch::new("ask-first").checked(self.ask_first);
+        let switch = switch.on_click(cx.listener(|this, ask: &bool, _, cx| {
+            this.ask_first = *ask;
+            cx.emit(SettingsEvent::AskFirst(*ask));
+            cx.notify();
+        }));
+        let ask_first = line(
+            to_user::ASK_FIRST,
+            Some(to_user::about_asking(self.ask_first).into_any_element()),
+            switch,
+            cx,
+        );
+        let mut parts = vec![
+            part(to_user::AT_WORK, None, vec![ask_first], cx),
+            self.scans(cx),
+        ];
         let now = now_millis();
         let refused = self.permits.refused.iter().map(|refused| {
             let ago = to_user::ago(now.saturating_sub(refused.at));
@@ -375,163 +668,117 @@ impl Render for SettingsPage {
             let about = about.map(String::as_str).collect::<Vec<_>>().join(" · ");
             self.permit_row(&refused.permit, Some(about), cx)
         });
-        let refused = refused.collect();
+        let refused: Vec<_> = refused.collect();
         let allowed = self.permits.allowed.iter();
-        let allowed = allowed.map(|permit| self.permit_row(permit, None, cx));
-        let allowed = allowed.collect();
-        let refused = self.permit_list(to_user::REFUSED, to_user::ABOUT_REFUSED, refused, cx);
-        let allowed = self.permit_list(to_user::ALLOWED, to_user::ABOUT_ALLOWED, allowed, cx);
+        let allowed: Vec<_> = allowed.map(|p| self.permit_row(p, None, cx)).collect();
+        for (title, about, rows) in [
+            (to_user::REFUSED, to_user::ABOUT_REFUSED, refused),
+            (to_user::ALLOWED, to_user::ABOUT_ALLOWED, allowed),
+        ] {
+            if !rows.is_empty() {
+                parts.push(part(title, Some(about), rows, cx));
+            }
+        }
+        parts
+    }
+
+    fn connections_tab(&self, cx: &mut Context<Self>) -> Vec<Div> {
+        let links: Vec<_> = (0..self.links.len()).map(|ix| self.link(ix, cx)).collect();
         let vault = match &self.vault {
             Some(path) => path.display().to_string(),
             None if self.installing => to_user::INSTALLING_NOTES.into(),
             None if self.installed_vault.is_some() => to_user::NOTES_OFF.into(),
             None => to_user::NOT_INSTALLED.into(),
         };
-        div()
-            .id("settings-page")
-            .size_full()
-            .overflow_y_scroll()
+        let about = match self.vault_message.clone() {
+            Some(message) => div().text_color(cx.theme().danger).child(message),
+            None => div().child(to_user::ABOUT_NOTES),
+        };
+        let buttons = h_flex()
+            .gap_2()
+            .map(|this| match self.vault {
+                Some(_) => this.child(
+                    Button::new("clear-vault")
+                        .ghost()
+                        .label(to_user::REMOVE)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.vault = None;
+                            cx.emit(SettingsEvent::Vault(None));
+                            cx.notify();
+                        })),
+                ),
+                None => this.child(
+                    Button::new("install-vault")
+                        .primary()
+                        .label(match self.installed_vault {
+                            Some(_) => to_user::USE,
+                            None => to_user::INSTALL,
+                        })
+                        .loading(self.installing)
+                        .disabled(self.installing)
+                        .on_click(cx.listener(|this, _, _, cx| this.install_vault(cx))),
+                ),
+            })
             .child(
-                v_flex()
-                    .w_full()
-                    .max_w(px(640.))
-                    .mx_auto()
-                    .p_6()
-                    .gap_8()
+                Button::new("pick-vault")
+                    .label(to_user::PICK_FOLDER)
+                    .on_click(cx.listener(|this, _, _, cx| this.pick_vault(cx))),
+            );
+        let vault = div().truncate().child(vault);
+        let vault = line(vault, Some(about.into_any_element()), buttons, cx);
+        let mut parts = Vec::new();
+        if !links.is_empty() {
+            parts.push(part(to_user::SERVICES, None, links, cx));
+        }
+        parts.push(part(to_user::NOTES, None, vec![vault], cx));
+        parts
+    }
+
+    fn window_tab(&self, cx: &mut Context<Self>) -> Vec<Div> {
+        let sides = line(
+            to_user::SIDE_LISTS,
+            Some(to_user::ABOUT_SIDES.into_any_element()),
+            self.side_control(cx),
+            cx,
+        );
+        vec![part(to_user::SIDES, None, vec![sides], cx)]
+    }
+}
+
+impl Render for SettingsPage {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let parts = match self.tab {
+            Tab::Agents => self.agents_tab(cx),
+            Tab::Permits => self.permits_tab(cx),
+            Tab::Connections => self.connections_tab(cx),
+            Tab::Window => self.window_tab(cx),
+        };
+        let column = || v_flex().w_full().max_w(px(680.)).mx_auto().px_6();
+        let close = Button::new("close").label(to_user::DONE);
+        v_flex()
+            .size_full()
+            .child(
+                column()
+                    .pt_6()
+                    .pb_4()
+                    .gap_4()
                     .child(
                         h_flex()
                             .justify_between()
                             .child(div().text_xl().child(to_user::SETTINGS))
-                            .child(Button::new("close").label(to_user::DONE).on_click(
+                            .child(close.on_click(
                                 cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Close)),
                             )),
                     )
-                    .child(
-                        v_flex()
-                            .gap_3()
-                            .child(
-                                v_flex()
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(to_user::AGENTS),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(muted)
-                                            .child(to_user::ABOUT_AGENTS),
-                                    ),
-                            )
-                            .child(
-                                v_flex()
-                                    .rounded(cx.theme().radius * 1.5)
-                                    .border_1()
-                                    .border_color(cx.theme().border)
-                                    .children(rows),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child(to_user::ASK_FIRST),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(muted)
-                                            .child(to_user::ABOUT_ASKING),
-                                    ),
-                            )
-                            .child(Switch::new("ask-first").checked(self.ask_first).on_click(
-                                cx.listener(|this, ask: &bool, _, cx| {
-                                    this.ask_first = *ask;
-                                    cx.emit(SettingsEvent::AskFirst(*ask));
-                                    cx.notify();
-                                }),
-                            )),
-                    )
-                    .children(refused)
-                    .children(allowed)
-                    .when(!links.is_empty(), |this| {
-                        this.child(
-                            v_flex()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(to_user::CONNECTIONS),
-                                )
-                                .children(links),
-                        )
-                    })
-                    .child(
-                        v_flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(to_user::NOTES),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(muted)
-                                    .child(to_user::ABOUT_NOTES),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(div().flex_1().min_w_0().truncate().child(vault))
-                                    .when(self.vault.is_some(), |this| {
-                                        this.child(
-                                            Button::new("clear-vault")
-                                                .ghost()
-                                                .label(to_user::REMOVE)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.vault = None;
-                                                    cx.emit(SettingsEvent::Vault(None));
-                                                    cx.notify();
-                                                })),
-                                        )
-                                    })
-                                    .when(self.vault.is_none(), |this| {
-                                        let label = match self.installed_vault {
-                                            Some(_) => to_user::USE,
-                                            None => to_user::INSTALL,
-                                        };
-                                        this.child(
-                                            Button::new("install-vault")
-                                                .primary()
-                                                .label(label)
-                                                .loading(self.installing)
-                                                .disabled(self.installing)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.install_vault(cx)
-                                                })),
-                                        )
-                                    })
-                                    .child(
-                                        Button::new("pick-vault")
-                                            .label(to_user::PICK_FOLDER)
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| this.pick_vault(cx)),
-                                            ),
-                                    ),
-                            )
-                            .when_some(self.vault_message.clone(), |this, message| {
-                                this.child(
-                                    div().text_sm().text_color(cx.theme().danger).child(message),
-                                )
-                            }),
-                    ),
+                    .child(self.tabs(cx)),
+            )
+            .child(
+                div()
+                    .id(("settings-page", self.tab as usize))
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(column().pt_2().pb_6().gap_6().children(parts)),
             )
     }
 }

@@ -1,7 +1,9 @@
 use crate::attach::{self, Picture};
+use crate::behind::{self, Outcome};
+use crate::limits;
 use crate::model::{Provider, Tool};
 use crate::permits::Permits;
-use crate::texts::to_user;
+use crate::texts::{to_model, to_user};
 use anyhow::{Context, Result, anyhow, bail};
 use async_channel::{Receiver, Sender};
 use base64::{Engine as _, prelude::BASE64_STANDARD};
@@ -54,10 +56,25 @@ pub enum Event {
     Session(String),
     Done,
     Failed(String),
+    /// Failed because the limit has run out.
+    Limited {
+        error: String,
+        /// When it starts over, in seconds since 1970, if the agent said so.
+        resets: Option<u64>,
+    },
+}
+
+impl Event {
+    /// Nothing comes after it.
+    pub fn is_last(&self) -> bool {
+        matches!(self, Self::Done | Self::Failed(_) | Self::Limited { .. })
+    }
 }
 
 /// How long Claude has to speak about what finished as its answer ended.
 const LAST_WORD: Duration = Duration::from_secs(8);
+/// How often the door's commands in the background are looked at.
+const LOOK: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug)]
 pub struct Request {
@@ -73,6 +90,8 @@ pub struct Request {
     pub folder: PathBuf,
     /// Another agent changes the folder now, this one may only look.
     pub reads: bool,
+    /// Seconds after which Claude no longer waits for a command.
+    pub patience: Option<u32>,
 }
 
 /// The agent programs found on this Mac and where Masa keeps its own files.
@@ -100,12 +119,26 @@ impl Agents {
         Self {
             programs,
             root,
-            door: std::env::current_exe().unwrap_or_else(|_| "masa".into()),
+            door: door_of(std::env::current_exe().ok()),
         }
     }
 
     pub fn has(&self, provider: Provider) -> bool {
         self.programs.contains_key(&provider)
+    }
+
+    /// Masa under the name that makes it stand before Claude's shell. Claude takes no
+    /// arguments here, because it starts the servers through it too.
+    fn shell(&self) -> std::io::Result<PathBuf> {
+        let link = self.root.join(SHELL);
+        if std::fs::read_link(&link).ok().as_deref() != Some(&self.door) {
+            // Put in place at once, since another job may be starting right now.
+            let new = tempfile::Builder::new().tempdir_in(&self.root)?;
+            let fresh = new.path().join(SHELL);
+            std::os::unix::fs::symlink(&self.door, &fresh)?;
+            std::fs::rename(&fresh, &link)?;
+        }
+        Ok(link)
     }
 
     fn door_env(&self, request: &Request) -> Value {
@@ -115,6 +148,7 @@ impl Agents {
             "MASA_AGENT": request.provider.name(),
             "MASA_FOLDER": request.folder,
             "MASA_READS": if request.reads { "1" } else { "" },
+            "MASA_PATIENCE": request.patience.map(|s| s.to_string()).unwrap_or_default(),
         })
     }
 
@@ -192,6 +226,13 @@ impl Agents {
             .args(["--system-prompt", &request.system])
             // Masa closes Claude with its answer, so nothing may be left running behind it.
             .env("MCP_TOOL_TIMEOUT", (DOOR_TIMEOUT_SECS * 1000).to_string());
+        if let Ok(shell) = self.shell() {
+            command.env("CLAUDE_CODE_SHELL_PREFIX", shell);
+        }
+        if let Some(seconds) = request.patience {
+            let after = (u64::from(seconds) * 1000).to_string();
+            command.env("CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS", after);
+        }
         if !request.model.is_empty() {
             command.args(["--model", &request.model]);
         }
@@ -336,7 +377,15 @@ pub async fn run(
     events: Sender<Event>,
 ) {
     if let Err(error) = stream(&agents, &request, &asides, &events).await {
-        events.send(Event::Failed(format!("{error:#}"))).await.ok();
+        let error = format!("{error:#}");
+        let event = match limits::ran_out(&error) {
+            true => Event::Limited {
+                error,
+                resets: None,
+            },
+            false => Event::Failed(error),
+        };
+        events.send(event).await.ok();
     }
 }
 
@@ -370,9 +419,7 @@ async fn stream(
     fs::create_dir_all(&request.folder)
         .with_context(|| to_user::folder_not_opened(&request.folder))?;
     let pictures = attach::pictures(&agents.root, &request.files).await;
-    let mut child = agents
-        .command(request, &pictures)?
-        .spawn()
+    let mut child = crate::start(&mut agents.command(request, &pictures)?)
         .with_context(|| to_user::agent_not_started(request.provider))?;
     let _group = child.id().map(|id| Group(id as i32));
     let mut stdin = child.stdin.take().context(to_user::NO_INPUT)?;
@@ -404,17 +451,38 @@ async fn stream(
     let mut lines = BufReader::new(child.stdout.take().context(to_user::NO_OUTPUT)?).lines();
     let mut reader = Reader::new(request.provider);
     let mut unread: Vec<String> = Vec::new();
+    // What Claude is told about commands that finished behind it, until it has read it.
+    let mut told: Vec<String> = Vec::new();
+    let mut look = tokio::time::interval(LOOK);
     loop {
         let line = tokio::select! {
             line = lines.next_line() => line?,
             // Claude had nothing to add to what finished behind it.
-            _ = tokio::time::sleep(LAST_WORD), if reader.owes && unread.is_empty() => {
+            _ = tokio::time::sleep(LAST_WORD), if reader.owes && unread.is_empty() && told.is_empty() => {
                 events.send(Event::Done).await.ok();
                 return Ok(());
+            }
+            _ = look.tick(), if !reader.doors.is_empty() => {
+                for (id, outcome) in reader.finished(&agents.root) {
+                    let news = to_model::finished_behind(id, &outcome.text);
+                    if let Some(stdin) = &mut hears {
+                        stdin.write_all(message(&news, &[]).as_bytes()).await?;
+                        stdin.flush().await?;
+                        told.push(news);
+                    }
+                    if let Some(step) = reader.doors.remove(&id) {
+                        reader.behind.remove(&step);
+                        let text = clip(&outcome.text);
+                        let output = Event::Output { id: step, text, failed: outcome.failed };
+                        events.send(output).await.ok();
+                    }
+                }
+                continue;
             }
             Ok(aside) = asides.recv(), if hears.is_some() => {
                 if let Some(stdin) = &mut hears {
                     let pictures = attach::pictures(&agents.root, &attach::split(&aside).1).await;
+                    behind::make_way(&agents.root, &request.job).ok();
                     stdin.write_all(make_way().as_bytes()).await?;
                     stdin.write_all(message(&aside, &pictures).as_bytes()).await?;
                     stdin.flush().await?;
@@ -431,6 +499,11 @@ async fn stream(
         };
         for event in reader.read(&value) {
             if let Event::Said(text) = &event {
+                if let Some(ix) = told.iter().position(|news| news.trim() == text.trim()) {
+                    told.remove(ix);
+                    (reader.news, reader.owes) = (false, false);
+                    continue;
+                }
                 // Claude also passes its own notes this way; those are not the user's words.
                 let Some(ix) = unread.iter().position(|said| said == text.trim()) else {
                     continue;
@@ -438,10 +511,10 @@ async fn stream(
                 unread.remove(ix);
             }
             // Said too late for this answer: Claude goes on with it by itself.
-            if event == Event::Done && !unread.is_empty() {
+            if event == Event::Done && !(unread.is_empty() && told.is_empty()) {
                 continue;
             }
-            let last = matches!(event, Event::Done | Event::Failed(_));
+            let last = event.is_last();
             events
                 .send(event)
                 .await
@@ -467,6 +540,10 @@ pub struct Reader {
     /// Commands in the background, by task, with the step each came from.
     tasks: HashMap<String, String>,
     behind: HashSet<String>,
+    /// The door's commands among them, by the door's number.
+    doors: HashMap<u64, String>,
+    /// Set while Claude's limit turns questions away.
+    limited: Option<Option<u64>>,
     /// Something finished behind Claude and it has not spoken since.
     news: bool,
     /// The answer has ended, but Claude may still speak about the news.
@@ -482,12 +559,35 @@ impl Reader {
             asked: false,
             tasks: HashMap::new(),
             behind: HashSet::new(),
+            doors: HashMap::new(),
+            limited: None,
             news: false,
             owes: false,
         }
     }
 
+    /// The door's commands that have ended since the last look.
+    fn finished(&self, root: &Path) -> Vec<(u64, Outcome)> {
+        let ids = self.doors.keys();
+        ids.filter_map(|id| Some((*id, behind::take(root, *id)?)))
+            .collect()
+    }
+
     pub fn read(&mut self, line: &Value) -> Vec<Event> {
+        let events = self.events(line).into_iter();
+        let events = events.map(|event| match event {
+            Event::Failed(error) if self.limited.is_some() || limits::ran_out(&error) => {
+                Event::Limited {
+                    error,
+                    resets: self.limited.flatten(),
+                }
+            }
+            event => event,
+        });
+        events.collect()
+    }
+
+    fn events(&mut self, line: &Value) -> Vec<Event> {
         match self.provider {
             Provider::Claude => self.claude(line),
             Provider::Chatgpt => self.codex(line),
@@ -544,6 +644,12 @@ impl Reader {
         match line["type"].as_str() {
             Some("system") if line["subtype"] == "init" => session(&line["session_id"]),
             Some("system") => self.task(line),
+            Some("rate_limit_event") => {
+                let info = &line["rate_limit_info"];
+                let turned_away = info["status"] == "rejected";
+                self.limited = turned_away.then(|| info["resetsAt"].as_u64());
+                vec![]
+            }
             Some("stream_event") if line["parent_tool_use_id"].is_null() => {
                 let event = &line["event"];
                 if event["type"] == "content_block_start"
@@ -586,10 +692,24 @@ impl Reader {
                     let id = part["tool_use_id"].as_str().unwrap_or_default();
                     !self.behind.contains(id)
                 })
-                .map(|part| Event::Output {
-                    id: part["tool_use_id"].as_str().unwrap_or_default().into(),
-                    text: clip(&plain(&part["content"])),
-                    failed: part["is_error"] == true,
+                .map(|part| {
+                    let id = part["tool_use_id"].as_str().unwrap_or_default().to_string();
+                    let text = plain(&part["content"]);
+                    (id, text, part["is_error"] == true)
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|(id, text, failed)| match behind::moved(&text) {
+                    Some(door) => {
+                        self.doors.insert(door, id.clone());
+                        self.behind.insert(id.clone());
+                        Event::Behind(id)
+                    }
+                    None => Event::Output {
+                        id,
+                        text: clip(&text),
+                        failed,
+                    },
                 })
                 .collect(),
             Some("result") if line["is_error"] == true || line["subtype"] != "success" => {
@@ -711,6 +831,9 @@ fn session(id: &Value) -> Vec<Event> {
         .collect()
 }
 
+/// Name of the link through which Masa is started as Claude's shell.
+pub const SHELL: &str = "kabuk";
+
 /// Longest input or output kept for each step.
 const KEPT: usize = 4000;
 
@@ -763,6 +886,13 @@ fn main_part(command: &str) -> &str {
     rest
 }
 
+/// The agents start this program again to reach Masa. Any other one that uses this code would
+/// start agents once more each time, without end.
+fn door_of(program: Option<PathBuf>) -> PathBuf {
+    let is_masa = |path: &PathBuf| path.file_name().is_some_and(|name| name == "masa");
+    program.filter(is_masa).unwrap_or_else(|| "masa".into())
+}
+
 fn step(id: &str, tool: &str, input: &Value) -> Event {
     let text = |name: &str| input[name].as_str().unwrap_or_default().trim();
     let file = |name: &str| {
@@ -781,11 +911,13 @@ fn step(id: &str, tool: &str, input: &Value) -> Event {
             (Tool::Write, file("file_path"), text("file_path").into())
         }
         "Edit" => {
+            // The spaces a line begins with are part of the code.
+            let lines = |name: &str| input[name].as_str().unwrap_or_default().trim_end();
             let change = format!(
                 "{}\n\n- {}\n+ {}",
                 text("file_path"),
-                text("old_string").replace('\n', "\n- "),
-                text("new_string").replace('\n', "\n+ ")
+                lines("old_string").replace('\n', "\n- "),
+                lines("new_string").replace('\n', "\n+ ")
             );
             (Tool::Write, file("file_path"), change)
         }
@@ -803,6 +935,11 @@ fn step(id: &str, tool: &str, input: &Value) -> Event {
             (Tool::Run, what, text("command").into())
         }
         "calistir" => (Tool::Run, first(["neden", "komut"]), text("komut").into()),
+        "yaz" => (
+            Tool::Run,
+            to_user::typed(&short(text("metin"))),
+            String::new(),
+        ),
         "izle" => (Tool::Other, first(["neden", "komut"]), text("komut").into()),
         "bul" => (Tool::Find, short(text("ne")), text("ne").into()),
         "ac" => (Tool::Open, short(text("isim")), text("isim").into()),
@@ -851,4 +988,20 @@ fn locate(provider: Provider) -> Option<PathBuf> {
         places.insert(0, CODEX.into());
     }
     places.into_iter().find(|path| path.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_masa_is_given_to_the_agents() {
+        let masa = PathBuf::from("/x/Masa.app/Contents/MacOS/masa");
+        assert_eq!(door_of(Some(masa.clone())), masa);
+        assert_eq!(
+            door_of(Some("/x/examples/ad".into())),
+            PathBuf::from("masa")
+        );
+        assert_eq!(door_of(None), PathBuf::from("masa"));
+    }
 }

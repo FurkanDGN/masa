@@ -50,14 +50,24 @@ async fn run(vault: &Path, args: &[String]) -> Result<Vec<u8>> {
             output.stderr
         };
         let text = String::from_utf8_lossy(&text);
-        bail!(to_user::notes_error(
-            &text.trim().chars().take(400).collect::<String>()
-        ));
+        bail!(to_user::notes_error(&reason(&text)));
     }
     Ok(output.stdout)
 }
 
+/// Beyin wraps its reasons in JSON; only the sentence is for people.
+fn reason(said: &str) -> String {
+    let told = serde_json::from_str::<serde_json::Value>(said.trim()).ok();
+    let told = told.and_then(|told| Some(told["message"].as_str()?.to_string()));
+    let told = told.unwrap_or_else(|| said.trim().into());
+    told.chars().take(400).collect()
+}
+
 pub async fn context(vault: &Path, query: &str) -> Result<Vec<Note>> {
+    // A message may be only a picture.
+    if query.trim().is_empty() {
+        return Ok(Vec::new());
+    }
     let query: String = query.chars().take(MAX_QUERY_CHARS).collect();
     let args = [
         "context",
@@ -221,6 +231,17 @@ fn matches_checksum(file: &[u8], checksum_file: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_message_without_words_looks_for_nothing() {
+        let nowhere = Path::new("/yok");
+        assert!(context(nowhere, " \n").await.unwrap().is_empty());
+        assert_eq!(
+            reason("{\"error\":\"X\",\"message\":\"Kilitli\"}\n"),
+            "Kilitli"
+        );
+        assert_eq!(reason("bozuk"), "bozuk");
+    }
     use std::fs;
 
     #[test]

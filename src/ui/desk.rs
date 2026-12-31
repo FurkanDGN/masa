@@ -1,4 +1,5 @@
 //! The desk when no job is open: what is going on, and the helper to talk to.
+use super::scroll::{inner_scroll, page_scrolls};
 use super::view::{breathing_dot, dot, provider_color};
 use super::*;
 use gpui_kit::{
@@ -135,6 +136,7 @@ impl Workspace {
             }
             false => String::new(),
         };
+        let said = text.clone();
         for (mine, text) in [(true, text.clone()), (false, String::new())] {
             let view = cx.new(|cx| TextViewState::markdown(&text, cx));
             self.talk.lines.push(Line { mine, text, view });
@@ -162,7 +164,7 @@ impl Workspace {
                         continue;
                     }
                     Event::Done => end = Some(None),
-                    Event::Failed(error) => end = Some(Some(error)),
+                    Event::Failed(error) | Event::Limited { error, .. } => end = Some(Some(error)),
                     _ => continue,
                 }
                 let shown = follow::shown(&whole).to_string();
@@ -202,7 +204,7 @@ impl Workspace {
                         this.save_follow(cx);
                     }
                     if reply.settled && shown.is_some() && this.follow.current() == shown.as_ref() {
-                        this.follow.take();
+                        this.follow.settle(&said);
                         this.save_follow(cx);
                     }
                     this.talk.offers = reply.offers;
@@ -311,8 +313,7 @@ impl Workspace {
             })
             .collect();
         if group == Group::Recent {
-            jobs.sort_by_key(|job| std::cmp::Reverse(job.updated_at));
-            jobs.truncate(SHORT);
+            jobs.sort_by_key(|job| self.look_order(job));
         }
         jobs
     }
@@ -341,6 +342,7 @@ impl Workspace {
             .min_h_0()
             .w_full()
             .overflow_y_scroll()
+            .on_scroll(|event, window, _| page_scrolls(event, window))
             .child(
                 v_flex()
                     .w_full()
@@ -508,13 +510,8 @@ impl Workspace {
         v_flex()
             .gap_3()
             .child(
-                v_flex()
-                    .id("talk")
-                    .max_h(px(280.))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.talk.scroll)
-                    .gap_2()
-                    .children(lines),
+                inner_scroll("talk", v_flex().max_h(px(280.)).gap_2().children(lines))
+                    .track(&self.talk.scroll),
             )
             .when(!offers.is_empty(), |this| {
                 this.child(h_flex().gap_2().flex_wrap().children(offers))
@@ -580,6 +577,10 @@ impl Workspace {
                 true => to_user::SHOW_LESS.into(),
                 false => to_user::more(count - SHORT),
             };
+            let label = match (group, open) {
+                (Group::Recent, false) => to_user::SHOW_ALL.into(),
+                _ => label,
+            };
             Button::new(SharedString::from(format!("more-{}", group.name())))
                 .ghost()
                 .xsmall()
@@ -591,6 +592,10 @@ impl Workspace {
                     cx.notify();
                 }))
         });
+        let (beside, below) = match group {
+            Group::Recent => (more, None),
+            _ => (None, more),
+        };
         let counted = !matches!(group, Group::Recent | Group::Limits);
         Some(
             v_flex()
@@ -608,10 +613,11 @@ impl Workspace {
                         .text_sm()
                         .text_color(muted)
                         .child(group.name())
-                        .when(counted, |this| this.child(count.to_string())),
+                        .when(counted, |this| this.child(count.to_string()))
+                        .children(beside.map(|all| h_flex().flex_1().justify_end().child(all))),
                 )
                 .children(rows)
-                .children(more.map(|more| h_flex().px_1().child(more)))
+                .children(below.map(|more| h_flex().px_1().child(more)))
                 .into_any_element(),
         )
     }
@@ -634,7 +640,9 @@ impl Workspace {
     fn job_row(&self, group: Group, job: &Job, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let working = job.working();
+        let place = self.place(job).filter(|_| group == Group::Recent);
         let color = match (job.waiting(), working) {
+            _ if place.is_some() => place.as_ref().map_or(muted, |place| place.color),
             (Some(Waiting::Asking), _) => cx.theme().warning,
             (Some(Waiting::Failed), _) => cx.theme().danger,
             (Some(Waiting::Finished), _) => cx.theme().primary,
@@ -659,15 +667,21 @@ impl Workspace {
                 _ => this.child(dot(color)),
             })
             .child(div().flex_1().min_w_0().truncate().child(job.title.clone()))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .max_w(px(150.))
-                    .truncate()
-                    .text_xs()
-                    .text_color(muted)
-                    .child(note),
-            )
+            .when_some(place, |this, place| {
+                let name = div().flex_shrink_0().max_w(px(110.)).truncate();
+                this.child(name.text_xs().text_color(muted).child(place.project))
+            })
+            .when(group != Group::Recent, |this| {
+                this.child(
+                    div()
+                        .flex_shrink_0()
+                        .max_w(px(150.))
+                        .truncate()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(note),
+                )
+            })
             .when(done, |this| {
                 this.child(
                     Button::new(SharedString::from(format!("seen-{seen}")))

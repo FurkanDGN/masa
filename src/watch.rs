@@ -14,6 +14,9 @@ use tokio::process::Command;
 
 const LOOK: Duration = Duration::from_secs(2 * 60);
 const WORK: Duration = Duration::from_secs(2 * 60 * 60);
+/// Milliseconds after a limit starts over; and until the next try when it should have already.
+const LIMIT_SLACK: u64 = 5 * 1000;
+const LIMIT_RETRY: u64 = 5 * 60 * 1000;
 /// Longest output, in characters, an agent wakes up with.
 const OUTPUT: usize = 6000;
 
@@ -33,6 +36,9 @@ pub struct Watch {
     pub at: Option<String>,
     pub repeat: bool,
     pub due: u64,
+    /// Not set by the agent: it was cut short by a limit and goes on at `due`.
+    #[serde(default)]
+    pub limit: bool,
     /// The background command has been started.
     #[serde(default)]
     pub started: bool,
@@ -42,6 +48,30 @@ pub struct Watch {
 }
 
 impl Watch {
+    /// `resets` is in seconds since 1970.
+    pub fn for_limit(job: &str, agent: Provider, reason: &str, resets: u64) -> Self {
+        let now = now_millis();
+        let due = match resets.saturating_mul(1000) {
+            at if at > now => at + LIMIT_SLACK,
+            _ => now + LIMIT_RETRY,
+        };
+        Self {
+            id: format!("limit-{job}-{}", agent.program()),
+            job: job.into(),
+            agent,
+            reason: reason.into(),
+            folder: PathBuf::new(),
+            command: None,
+            every: None,
+            at: None,
+            repeat: false,
+            due,
+            limit: true,
+            started: false,
+            found: None,
+        }
+    }
+
     pub fn is_background(&self) -> bool {
         self.command.is_some() && self.every.is_none() && self.at.is_none()
     }
@@ -143,16 +173,18 @@ pub fn end(root: &Path, id: &str) {
 
 /// Exit code and output; a command that takes too long ends with 124.
 pub async fn shell(command: &str, folder: &Path, limit: Duration) -> (i32, String) {
-    let child = Command::new("/bin/zsh")
-        .args(["-c", command])
-        .current_dir(folder)
-        .env("PATH", search_path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .kill_on_drop(true)
-        .spawn();
+    let child = crate::start(
+        Command::new("/bin/zsh")
+            .args(crate::trace::ZSH)
+            .arg(command)
+            .current_dir(folder)
+            .env("PATH", search_path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true),
+    );
     let child = match child {
         Ok(child) => child,
         Err(error) => return (126, error.to_string()),
@@ -219,6 +251,7 @@ mod tests {
             at: None,
             repeat: false,
             due: 0,
+            limit: false,
             started: false,
             found: None,
         }
