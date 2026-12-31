@@ -1,5 +1,5 @@
 //! What the user looked at last, waiting behind the right edge of the window.
-use super::view::{breathing_dot, dot, fades, provider_color};
+use super::view::{breathing_dot, dot, fades, provider_color, whole_name};
 use super::*;
 use gpui_kit::{
     component::{ActiveTheme as _, h_flex, v_flex},
@@ -220,7 +220,7 @@ impl Workspace {
                     .font_weight(FontWeight::SEMIBOLD)
             })
             .hover(|this| this.bg(cx.theme().secondary))
-            .child(div().flex_1().min_w_0().truncate().child(job.title.clone()))
+            .child(whole_name("name", job.title.clone(), job.whole_title(), 64.).flex_1())
             .children(mark)
             .child(
                 h_flex()

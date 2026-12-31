@@ -33,6 +33,7 @@ const FADE: f32 = 56.;
 /// Closer than this to the end counts as being there.
 pub(super) const AT_END: f32 = 12.;
 const SETTLE: Duration = Duration::from_millis(700);
+const NAME_WAIT: Duration = Duration::from_millis(300);
 const BREATH: Duration = Duration::from_millis(1800);
 const BREATH_STEP: Duration = Duration::from_millis(100);
 
@@ -472,6 +473,41 @@ struct CardState {
 
 fn pin_icon() -> Icon {
     Icon::empty().data(include_bytes!("../../assets/pin.svg"))
+}
+
+/// A name on one line. Resting on it shows all of it when its end is cut off, or lies
+/// under what the row shows there while hovered, `covered` wide.
+pub(super) fn whole_name(
+    id: impl Into<ElementId>,
+    name: impl Into<SharedString>,
+    whole: impl Into<SharedString>,
+    covered: f32,
+) -> Stateful<Div> {
+    let whole = whole.into();
+    let text = StyledText::new(name);
+    let shown = text.layout().clone();
+    div()
+        .id(id)
+        .min_w_0()
+        .truncate()
+        .child(text)
+        .tooltip_show_delay(NAME_WAIT)
+        .tooltip(move |window, cx| {
+            let end = shown.position_for_index(shown.len());
+            let free = shown.bounds().right() - px(covered);
+            if shown.text() == *whole && end.is_none_or(|end| end.x <= free) {
+                return cx.new(|_| EmptyView).into();
+            }
+            let whole = whole.clone();
+            Tooltip::element(move |_, _| {
+                div()
+                    .debug_selector(|| "whole-name".into())
+                    .max_w(px(420.))
+                    .whitespace_normal()
+                    .child(whole.clone())
+            })
+            .build(window, cx)
+        })
 }
 
 /// Rows melt into the ground where a list goes on out of sight.
@@ -1065,14 +1101,11 @@ impl Workspace {
             .cursor_pointer()
             .hover(|this| this.bg(cx.theme().sidebar_accent))
             .child(
-                div()
+                whole_name("name", project.name.clone(), project.name.clone(), 16.)
                     .flex_1()
-                    .min_w_0()
-                    .truncate()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(muted)
-                    .child(project.name.clone()),
+                    .text_color(muted),
             )
             .when(waiting, |this| this.child(dot(cx.theme().warning)))
             .when(running && !waiting, |this| {
@@ -1191,13 +1224,10 @@ impl Workspace {
             })
             .hover(|this| this.bg(cx.theme().sidebar_accent))
             .child(
-                div()
+                whole_name("name", job.title.clone(), job.whole_title(), 20.)
                     .flex_1()
-                    .min_w_0()
                     .pr_3()
-                    .truncate()
-                    .when(!selected || !open, |this| this.text_color(muted))
-                    .child(job.title.clone()),
+                    .when(!selected || !open, |this| this.text_color(muted)),
             )
             .when(open && pinned && self.is_filtered(cx), |this| {
                 this.child(pin_mark(muted))

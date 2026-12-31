@@ -1610,3 +1610,28 @@ echo '{"type":"result","subtype":"success"}'"#;
     ask(&workspace, cx);
     assert!(watch::all(&root).is_empty(), "kullanıcı kendisi sürdürdü");
 }
+
+#[gpui_kit::test]
+fn a_name_that_does_not_fit_shows_whole_under_the_pointer(cx: &mut TestAppContext) {
+    let (_world, workspace, cx) = open(cx, ANSWERS, &[]);
+    cx.update(|_, cx| ui::bind_keys(cx));
+    two_projects(&workspace, cx);
+    let shown = |cx: &mut VisualTestContext| {
+        let rest = |cx: &mut VisualTestContext, at: Point<Pixels>| {
+            for _ in 0..4 {
+                cx.simulate_mouse_move(at, None, Modifiers::none());
+                cx.executor().advance_clock(Duration::from_millis(250));
+                cx.run_until_parked();
+            }
+            cx.debug_bounds("whole-name").is_some()
+        };
+        rest(cx, point(px(20.), px(136.)));
+        let rows = (0..6).map(|n| point(px(100.), px(136. + 32. * n as f32)));
+        rows.filter(|at| rest(cx, *at)).count()
+    };
+    assert_eq!(shown(cx), 0, "sığan isim kutu açmaz");
+    cx.simulate_input("Menü sayfasının önbelleğini sunucuya taşı ve fiyatları temizle");
+    workspace.update_in(cx, |w, window, cx| w.park(window, cx));
+    cx.simulate_click(point(px(100.), px(136.)), Modifiers::none());
+    assert_eq!(shown(cx), 1, "yalnız sığmayan ismin tamamı görünür");
+}
