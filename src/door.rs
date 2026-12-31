@@ -6,11 +6,15 @@ use crate::{
     agents::{Group, search_path},
     alarm::{self, Alarm},
     approval::{self, Question},
+    behind::{self, Outcome},
     catalog::{self, Catalog, Server},
     icons, login,
     mcp::{Connection, Tool},
-    model::Provider,
-    store::Store,
+    model::{Job, Provider},
+    scan,
+    store::{Settings, Store},
+    talk::Talk,
+    trace,
     watch::{self, Watch},
 };
 use anyhow::{Context, Result, bail};
@@ -20,10 +24,10 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -33,6 +37,10 @@ use tokio::{
 };
 
 const OUTPUT: usize = 8000;
+/// How long a command that asks questions may stay silent; and the most an agent can ask for.
+const LISTEN: Duration = Duration::from_secs(10);
+const LONGEST_LISTEN: Duration = Duration::from_secs(10 * 60);
+const LOOK: Duration = Duration::from_millis(250);
 const LEARN: Duration = Duration::from_secs(40);
 const COMMAND: Duration = Duration::from_secs(20 * 60);
 /// These only read, so they run without asking.
@@ -97,7 +105,16 @@ pub struct Door {
     open: Mutex<HashMap<String, Slot>>,
     /// What commands left running; it ends together with the door.
     left: Mutex<Vec<Group>>,
+    /// Seconds after which Claude no longer waits for a command.
+    pub patience: Option<u64>,
+    /// Commands that ask questions, by the number the agent answers to.
+    talks: Mutex<HashMap<u64, Arc<Talk>>>,
+    /// Commands that went to the background.
+    behind: Mutex<JoinSet<()>>,
 }
+
+/// When the work itself started, after the user's yes.
+type Began = OnceLock<Instant>;
 
 /// Calls to one server wait for each other, calls to different ones do not.
 type Slot = Arc<tokio::sync::Mutex<Option<Connection>>>;
@@ -112,6 +129,9 @@ impl Door {
             reads: false,
             open: Default::default(),
             left: Default::default(),
+            patience: None,
+            talks: Default::default(),
+            behind: Default::default(),
         }
     }
 
@@ -124,6 +144,7 @@ impl Door {
             var("MASA_AGENT"),
         );
         door.reads = var("MASA_READS") == "1";
+        door.patience = var("MASA_PATIENCE").parse().ok();
         Ok(door)
     }
 
@@ -161,10 +182,12 @@ impl Door {
             });
         }
         working.shutdown().await;
+        let mut behind = std::mem::take(&mut *door.behind.lock().unwrap());
+        behind.shutdown().await;
         Ok(())
     }
 
-    async fn reply(&self, message: &Value) -> Value {
+    async fn reply(self: &Arc<Self>, message: &Value) -> Value {
         let params = &message["params"];
         match message["method"].as_str() {
             Some("initialize") => json!({
@@ -179,7 +202,15 @@ impl Door {
                     let answer = self.allow(&params["arguments"]).await.to_string();
                     return json!({ "content": [{ "type": "text", "text": answer }] });
                 }
-                let result = self.call(name, &params["arguments"]).await;
+                let input = &params["arguments"];
+                let result = match name {
+                    "calistir" | "cagir"
+                        if input["soruyor"] != true && self.agent == Provider::Claude.name() =>
+                    {
+                        self.call_or_leave(name, input).await
+                    }
+                    _ => self.call(name, input).await,
+                };
                 let failed = result.is_err();
                 let text = result.unwrap_or_else(|error| format!("{error:#}"));
                 json!({ "content": [{ "type": "text", "text": text }], "isError": failed })
@@ -216,6 +247,45 @@ impl Door {
     }
 
     pub async fn call(&self, tool: &str, input: &Value) -> Result<String> {
+        self.work(tool, input, &Began::new()).await
+    }
+
+    /// Like `call`, but a long one goes on behind; its result comes back through Masa.
+    pub async fn call_or_leave(self: &Arc<Self>, tool: &str, input: &Value) -> Result<String> {
+        let asked = SystemTime::now();
+        let began = Arc::new(Began::new());
+        let mut work = JoinSet::new();
+        let (door, tool, input, begins) =
+            (self.clone(), tool.to_string(), input.clone(), began.clone());
+        work.spawn(async move { door.work(&tool, &input, &begins).await });
+        loop {
+            tokio::select! {
+                Some(done) = work.join_next() => return done?,
+                _ = tokio::time::sleep(LOOK) => {}
+            }
+            let Some(began) = began.get() else {
+                continue;
+            };
+            let long = self
+                .patience
+                .is_some_and(|s| began.elapsed().as_secs() >= s);
+            if long || behind::is_way_wanted(&self.root, &self.job, asked) {
+                break;
+            }
+        }
+        let (id, root) = (stamp(), self.root.clone());
+        self.behind.lock().unwrap().spawn(async move {
+            let done = work.join_next().await;
+            let done = done.map(|done| done.map_err(Into::into).flatten());
+            let done = done.unwrap_or_else(|| bail!(to_model::NO_COMMAND));
+            let failed = done.is_err();
+            let text = done.unwrap_or_else(|error| format!("{error:#}"));
+            behind::put(&root, id, &Outcome { text, failed }).ok();
+        });
+        Ok(to_model::moved_behind(id))
+    }
+
+    async fn work(&self, tool: &str, input: &Value, began: &Began) -> Result<String> {
         let text = |name: &str| input[name].as_str().unwrap_or_default().trim().to_string();
         match tool {
             "bul" => Ok(Catalog::load(&self.root).search(&text("ne"))),
@@ -229,12 +299,37 @@ impl Door {
                     other => other.clone(),
                 };
                 let text = self
-                    .use_tool(&text("sunucu"), &text("arac"), input, text("neden"))
+                    .use_tool(&text("sunucu"), &text("arac"), input, text("neden"), began)
                     .await?;
                 self.fit(text)
             }
+            "calistir" if input["soruyor"] == true => {
+                let command = text("komut");
+                self.may_run(&command, text("neden")).await?;
+                began.set(Instant::now()).ok();
+                let talk = Arc::new(Talk::start(&command, &self.folder)?);
+                let id = stamp();
+                self.talks.lock().unwrap().insert(id, talk.clone());
+                self.listen(id, &talk, LISTEN).await
+            }
+            "yaz" => {
+                let id = text("no").parse().unwrap_or_default();
+                let talk = self.talks.lock().unwrap().get(&id).cloned();
+                let talk = talk.context(to_model::NO_TALK)?;
+                let said = text("metin");
+                if !said.is_empty() {
+                    let action = format!("{} ← {said}", talk.command);
+                    let permit = Permit::Command(action.clone());
+                    self.permit(to_user::WANTS_TO_ANSWER.into(), action, permit)
+                        .await?;
+                    talk.say(&said)?;
+                }
+                let wait = input["saniye"].as_u64().map(Duration::from_secs);
+                let wait = wait.unwrap_or(LISTEN).min(LONGEST_LISTEN);
+                self.listen(id, &talk, wait).await
+            }
             "calistir" => {
-                let text = self.run(&text("komut"), text("neden")).await?;
+                let text = self.run(&text("komut"), text("neden"), began).await?;
                 self.fit(text)
             }
             "izle" => self.watch(input).await,
@@ -269,10 +364,14 @@ impl Door {
             at: text("saat"),
             repeat: input["tekrar"] == true,
             due: 0,
+            limit: false,
             started: false,
             found: None,
         };
         watch.plan()?;
+        if let Some(command) = &watch.command {
+            self.refuse_scan(command)?;
+        }
         if let Some(command) = watch.command.clone().filter(|c| !only_reads(c)) {
             self.permit(
                 watch.reason.clone(),
@@ -362,11 +461,20 @@ impl Door {
     fn find_jobs(&self, word: &str) -> Result<String> {
         let (jobs, _) = Store::open(self.root.clone())?.jobs()?;
         let word = catalog::fold(word.trim());
+        let in_title = |job: &Job| catalog::fold(&job.title).contains(&word);
+        let in_talk = |job: &Job| {
+            let mut turns = job.turns.iter();
+            turns.any(|turn| {
+                let answers = turn.answers.iter().map(|a| a.text.as_str());
+                let mut texts = std::iter::once(turn.prompt.as_str()).chain(answers);
+                texts.any(|text| catalog::fold(text).contains(&word))
+            })
+        };
         let mut found: Vec<_> = jobs
             .iter()
-            .filter(|j| j.trashed_at.is_none() && catalog::fold(&j.title).contains(&word))
+            .filter(|j| j.trashed_at.is_none() && (in_title(j) || in_talk(j)))
             .collect();
-        found.sort_by_key(|j| std::cmp::Reverse(j.updated_at));
+        found.sort_by_key(|j| (!in_title(j), std::cmp::Reverse(j.updated_at)));
         let now = crate::model::now_millis();
         let lines = found.into_iter().take(30).map(|j| {
             let ago = to_user::ago(now.saturating_sub(j.updated_at));
@@ -415,6 +523,10 @@ impl Door {
             let server = catalog.servers.get(name);
             let server = server.with_context(|| to_model::nothing_named(name))?;
             *slot = Some(connect(&self.root, name, server).await?);
+        } else if let Some(open) = slot.as_mut().filter(|open| open.is_remote())
+            && let Some(token) = login::token(&self.root, name).await?
+        {
+            open.sign(&token);
         }
         slot.as_mut().context(to_model::NOT_CONNECTED)
     }
@@ -436,7 +548,11 @@ impl Door {
         tool: &str,
         input: Value,
         reason: String,
+        began: &Began,
     ) -> Result<String> {
+        if let Some(why) = scan::stops_input(&input, &self.settings()) {
+            bail!(why);
+        }
         let mut catalog = Catalog::load(&self.root);
         if !catalog.tools.contains_key(server) {
             let tools = self.ask_tools(&catalog, server).await?;
@@ -452,6 +568,7 @@ impl Door {
             )
             .await?;
         }
+        began.set(Instant::now()).ok();
         let slot = self.slot(server);
         let mut slot = slot.lock().await;
         let connection = self.connection(&mut slot, &catalog, server).await?;
@@ -462,24 +579,56 @@ impl Door {
         result
     }
 
-    async fn run(&self, command: &str, reason: String) -> Result<String> {
+    async fn listen(&self, id: u64, talk: &Talk, wait: Duration) -> Result<String> {
+        let asked = SystemTime::now();
+        let way = || behind::is_way_wanted(&self.root, &self.job, asked);
+        let (output, code) = talk.listen(wait, way).await;
+        if code.is_some() {
+            self.talks.lock().unwrap().remove(&id);
+        }
+        self.fit(to_model::talks(id, &output, code))
+    }
+
+    fn settings(&self) -> Settings {
+        Settings::at(&self.root)
+    }
+
+    fn refuse_scan(&self, command: &str) -> Result<()> {
+        match scan::stops(command, &self.folder, &self.settings()) {
+            Some(why) => bail!(why),
+            None => Ok(()),
+        }
+    }
+
+    async fn may_run(&self, command: &str, reason: String) -> Result<()> {
         if command.is_empty() {
             bail!(to_model::NO_COMMAND);
         }
+        self.refuse_scan(command)?;
         if !only_reads(command) {
             self.permit(reason, command.into(), Permit::Command(command.into()))
                 .await?;
         }
-        let child = Command::new("/bin/zsh")
-            .args(["-c", command])
-            .current_dir(&self.folder)
-            .env("PATH", search_path())
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .kill_on_drop(true)
-            .spawn()?;
+        Ok(())
+    }
+
+    async fn run(&self, command: &str, reason: String, began: &Began) -> Result<String> {
+        self.may_run(command, reason).await?;
+        began.set(Instant::now()).ok();
+        // What goes wrong is told under the step it belongs to.
+        let traced = trace::wrap(command).map(|script| format!("exec 2>&1\n{script}"));
+        let child = crate::start(
+            Command::new("/bin/zsh")
+                .args(trace::ZSH)
+                .arg(traced.as_deref().unwrap_or(command))
+                .current_dir(&self.folder)
+                .env("PATH", search_path())
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .process_group(0)
+                .kill_on_drop(true),
+        )?;
         let group = child.id().map(|id| Group(id as i32));
         let output = tokio::time::timeout(COMMAND, child.wait_with_output())
             .await
@@ -552,8 +701,7 @@ async fn connect(root: &Path, name: &str, server: &Server) -> Result<Connection>
     if server.url.is_some()
         && let Some(token) = login::token(root, name).await?
     {
-        let headers = &mut server.headers;
-        headers.insert("authorization".into(), format!("Bearer {token}"));
+        server.sign(&token);
     }
     Connection::open(&server).await
 }
@@ -689,8 +837,22 @@ fn tools(asks: bool) -> Value {
         tool(
             "calistir",
             to_model::RUN,
-            json!({ "komut": text(to_model::RUN_COMMAND), "neden": text(to_model::REASON) }),
+            json!({
+                "komut": text(to_model::RUN_COMMAND),
+                "neden": text(to_model::REASON),
+                "soruyor": { "type": "boolean", "description": to_model::RUN_TALKS },
+            }),
             &["komut", "neden"],
+        ),
+        tool(
+            "yaz",
+            to_model::TYPE,
+            json!({
+                "no": text(to_model::TYPE_TO),
+                "metin": text(to_model::TYPE_WHAT),
+                "saniye": { "type": "integer", "description": to_model::TYPE_WAIT },
+            }),
+            &["no", "metin"],
         ),
         tool(
             "izle",

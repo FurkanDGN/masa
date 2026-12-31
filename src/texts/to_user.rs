@@ -1,6 +1,7 @@
 //! Every text the user reads: the window, notices, notifications and errors.
-use crate::model::{Provider, Tool};
+use crate::model::{Provider, Tool, now_millis};
 use crate::permits::Permit;
+use crate::trace::End;
 use crate::watch::Watch;
 use std::{fmt::Display, path::Path};
 
@@ -80,16 +81,26 @@ pub const AREA_PERSONAL: &str = "Kişisel";
 pub const NO_FOLDER_PROJECT: &str = "Klasörsüz";
 pub const NAME: &str = "Adı";
 pub const NEW_AREA_KEY: &str = "Yeni alan  ⌥⌘N";
+pub fn rest_of_jobs(left_out: usize) -> String {
+    match left_out {
+        0 => "Daha az göster".into(),
+        _ => format!("{left_out} sohbet daha"),
+    }
+}
 pub const NEW_PROJECT: &str = "Yeni proje";
 pub const REMOVE_AREA: &str = "Bu alanı kaldır";
 pub const PROJECT_NOT_EMPTY: &str = "Bu projede sohbet var. Önce onları taşı ya da çöpe at.";
 pub const PIN: &str = "İğnele  ⌘P";
+pub const PINNED: &str = "İğneli";
 pub const UNPIN: &str = "İğneyi çıkar  ⌘P";
 pub const SORT: &str = "Sıralamayı değiştir  ⇧⌘S";
 pub const SORT_MANUAL: &str = "Elle";
 pub const SORT_RECENT: &str = "Son";
 pub const SORT_NAME: &str = "A-Z";
 pub const TRASH: &str = "Çöp kutusu";
+pub const PUT_IN_TRASH: &str = "Çöpe at";
+pub const RENAME: &str = "Adını değiştir";
+pub const REMOVE_PROJECT: &str = "Projeyi kaldır";
 pub const BACK_TO_JOBS: &str = "İşlere dön";
 pub const RESTORE: &str = "Geri al";
 pub const STILL_RUNNING: &str = "Bu iş hâlâ sürüyor. Önce durdur.";
@@ -166,6 +177,7 @@ pub const YES: &str = "Evet, yap";
 pub const NO: &str = "Hayır";
 pub const WANTS_TO_READ: &str = "Klasör dışındaki bir dosyayı okumak istiyor.";
 pub const WANTS_TO_WRITE: &str = "Klasör dışındaki bir dosyayı değiştirmek istiyor.";
+pub const WANTS_TO_ANSWER: &str = "Komutun sorusuna cevap vermek istiyor";
 pub const WANTS_MORE: &str = "Kendi izninin dışında bir iş yapmak istiyor.";
 pub const DOOR_FAILED: &str = "İzin kapısı açılamadı. Masa'yı kapatıp yeniden aç.";
 pub const ALREADY_OPEN: &str = "Masa zaten açık. Yanında bir tane daha denemek için ayrı klasör ver: MASA_HOME=~/masa-deneme cargo run";
@@ -175,16 +187,19 @@ pub const EMPTY_QUESTION: &str = "boş soru";
 // Settings
 pub const DONE: &str = "Bitti";
 pub const AGENTS: &str = "Ajanlar";
-pub const ABOUT_AGENTS: &str =
-    "Kendi aboneliklerinle çalışırlar. Seçtiğin model bütün sohbetlerde geçerli olur.";
+pub const PERMITS: &str = "İzinler";
+pub const WINDOW: &str = "Pencere";
+pub const MODELS: &str = "Model";
+pub const ABOUT_MODELS: &str = "Bütün sohbetlerde geçerli.";
+pub const AT_WORK: &str = "Çalışırken";
+pub const SERVICES: &str = "Hesaplar";
 pub const CONNECTIONS: &str = "Bağlantılar";
 pub const APPROVE_IN_BROWSER: &str = "Tarayıcıda onaylamanı bekliyor";
 pub const CONNECTED: &str = "Bağlı";
 pub const SIGN_IN_NEEDED: &str = "Giriş gerekiyor";
 pub const SIGN_IN_AGAIN: &str = "Yeniden giriş";
 pub const SIGN_IN: &str = "Giriş yap";
-pub const ABOUT_NOTES: &str =
-    "Her soruda bu klasörden ilgili notlar bulunur ve seçtiğin modellere gönderilir.";
+pub const ABOUT_NOTES: &str = "Her soruda bu klasördeki ilgili notlar da modele gider.";
 pub const NO_NOTES_HERE: &str = "Bu klasörde Beyin kurulu değil.";
 pub const INSTALLING_NOTES: &str = "~/Beynim klasörüne kuruluyor";
 pub const NOTES_OFF: &str = "Kapalı";
@@ -239,7 +254,7 @@ pub const SERVER_TOO_SLOW: &str = "zamanında cevap vermedi";
 pub const NO_DATA_FOLDER: &str = "veri klasörü bulunamadı";
 
 pub fn settings_unreadable(error: &impl Display) -> String {
-    format!("Ayarlar okunamadı: {error:#}")
+    format!("Ayarlar okunamadı, bozuk dosya silinmedi: {error:#}")
 }
 
 pub fn settings_not_saved(error: &impl Display) -> String {
@@ -251,7 +266,7 @@ pub fn jobs_unreadable(error: &impl Display) -> String {
 }
 
 pub fn shelf_unreadable(error: &impl Display) -> String {
-    format!("Düzen okunamadı: {error:#}")
+    format!("Düzen okunamadı, bozuk dosya silinmedi: {error:#}")
 }
 
 pub fn shelf_not_saved(error: &impl Display) -> String {
@@ -447,9 +462,92 @@ pub const RAN_BEHIND: &str = "arka planda bitti";
 pub const WAITS_FOR_COMMAND: &str = "arkadaki komutu bekliyor";
 pub const WAITS_ITS_TURN: &str = "Cevap bitince gidecek. Esc hemen gönderir.";
 pub const SOON_READ: &str = "Claude birazdan okuyacak.";
+pub fn typed(text: &str) -> String {
+    match text {
+        "" => "Komutu dinledi".into(),
+        text => format!("Komuta yazdı: {text}"),
+    }
+}
+
+/// One command of a chain: its exit code when it failed, and its time.
+pub fn chain_step(end: End, seconds: Option<f32>, hidden: bool) -> String {
+    // Only a wait worth noticing is told.
+    let time = seconds
+        .filter(|s| *s >= 1.)
+        .map(|s| format!("{s:.1} sn").replace('.', ","));
+    let end = match end {
+        End::Failed(code) => Some(format!("hata {code}")),
+        End::Skipped => Some("atlandı".into()),
+        End::Last => Some("burada bitti".into()),
+        End::Unknown => Some("çıktısı kısaltıldı".into()),
+        End::Done if hidden => Some("içinde hata var".into()),
+        End::Done => None,
+    };
+    let parts: Vec<_> = end.into_iter().chain(time).collect();
+    parts.join(" · ")
+}
+
 pub const NO_STEP_OUTPUT: &str = "Çıktı yok.";
 pub const ASK_FIRST: &str = "Önce bana sor";
-pub const ABOUT_ASKING: &str = "Açıkken ajanlar gönderme, silme ve klasör dışı işlerde iznini bekler. Kapalıyken sormadan yapar.";
+pub fn about_asking(on: bool) -> &'static str {
+    match on {
+        true => "Göndermeden, silmeden ve klasör dışına çıkmadan önce izin istiyorlar.",
+        false => "Şu an sormadan gönderiyor, siliyor ve klasör dışına çıkıyorlar.",
+    }
+}
+
+pub const WIDE_SCANS: &str = "Büyük taramalar";
+pub const ABOUT_WIDE_SCANS: &str = "Açıkken Masa bu komutları hiç başlatmaz";
+pub const STOP_DISK_SCANS: &str = "Diski baştan sona taramasın";
+pub fn about_disk_scans(on: bool) -> &'static str {
+    match on {
+        true => "Bütün diskte ya da ev klasöründe en çok bu kadar derine inebilir.",
+        false => "Şu an istedikleri yeri baştan sona tarayabiliyorlar.",
+    }
+}
+pub fn folders(count: u32) -> String {
+    format!("{count} klasör")
+}
+pub const STOP_TABLE_SCANS: &str = "Veritabanını baştan sona okumasın";
+pub fn about_table_scans(on: bool) -> &'static str {
+    match on {
+        true => "Koşulsuz sorgu en çok bu kadar satır isteyebilir.",
+        false => "Şu an bütün tabloyu okuyan sorgu çalıştırabiliyorlar.",
+    }
+}
+pub fn rows(count: u64) -> String {
+    match count {
+        1000.. => format!("{} bin satır", count / 1000),
+        _ => format!("{count} satır"),
+    }
+}
+
+pub const TO_BACKGROUND: &str = "Uzun komut arkaya geçsin";
+pub fn about_background(on: bool) -> &'static str {
+    match on {
+        true => "Claude komutu beklemez, bitince sonucuna döner.",
+        false => "Şu an yalnız sen yazınca arkaya geçiyor.",
+    }
+}
+pub fn seconds(seconds: u32) -> String {
+    match seconds % 60 {
+        0 => format!("{} dakika", seconds / 60),
+        _ => format!("{seconds} saniye"),
+    }
+}
+
+pub const SIDES: &str = "Kenar listeleri";
+pub const SIDE_LISTS: &str = "Açılma süresi";
+pub const ABOUT_SIDES: &str = "Fare kenarda bu kadar durunca açılır.";
+pub const MILLIS: &str = "ms";
+
+pub const GO_ON_AT_RESET: &str = "Limit açılınca kendisi sürdürsün";
+pub fn about_going_on(on: bool) -> &'static str {
+    match on {
+        true => "Yarıda kalan iş, Masa açıkken kendiliğinden devam eder.",
+        false => "Şu an yarıda kalan iş sen yazana kadar bekliyor.",
+    }
+}
 
 pub const ATTACH: &str = "Ekle";
 pub const ATTACH_KEY: &str = "Resim, dosya ekle  ⌘U";
@@ -485,14 +583,24 @@ pub fn used(percent: u32) -> String {
 
 /// How long until a limit starts over.
 pub fn starts_over(seconds: u64) -> String {
+    format!("{} sonra sıfırlanır", time_left(seconds))
+}
+
+fn time_left(seconds: u64) -> String {
     let minutes = seconds.div_ceil(60);
     let (days, hours, rest) = (minutes / (24 * 60), minutes / 60 % 24, minutes % 60);
-    let left = match (days, hours) {
+    match (days, hours) {
         (0, 0) => format!("{rest} dk"),
         (0, _) => format!("{hours} sa {rest} dk"),
         _ => format!("{days} gün {hours} sa"),
-    };
-    format!("{left} sonra sıfırlanır")
+    }
+}
+
+pub const GOES_ON_AT_RESET: &str = "Limit açılınca sürecek";
+pub const LIMIT_STARTED_OVER: &str = "Limit açıldı, sürdürüyor";
+
+pub fn job_rests(title: &str) -> String {
+    format!("Limit doldu, açılınca sürecek: {title}")
 }
 
 pub const STOP_WATCHING: &str = "İzlemeyi bırak";
@@ -508,6 +616,10 @@ pub fn watch_pace(watch: &Watch) -> String {
         60..3600 => format!("{} dakika", seconds / 60),
         _ => format!("{} saat", seconds / 3600),
     };
+    if watch.limit {
+        let left = watch.due.saturating_sub(now_millis()) / 1000;
+        return format!("{} sonra", time_left(left));
+    }
     match (&watch.at, watch.every) {
         (Some(at), _) if watch.repeat => format!("her gün {at}"),
         (Some(at), _) => format!("saat {at}"),
@@ -532,6 +644,8 @@ pub const SAY: &str = "Söyle";
 pub const FORGOT_KEYS: &str = "⌘G, Enter";
 pub const PUT_AWAY: &str = "Gördüm";
 pub const SHOW_LESS: &str = "Daha az";
+pub const SHOW_ALL: &str = "Tümü";
+pub const SHOW_WHOLE: &str = "Tamamını göster";
 pub const HELPER_READY: &str = "Tamam.";
 pub const LET_US_DO_IT: &str = "Şimdi yapalım";
 pub const JOB_IS_GONE: &str = "O sohbet artık yok.";
@@ -632,6 +746,37 @@ pub const READS: &str = "okur";
 pub const ONLY_READ: &str = "yalnız okudu";
 pub const ONLY_READING: &str = "yalnız okuyor";
 
+pub fn step_output(output: &str) -> String {
+    if let Some(rest) = super::to_model::after_watch_set(output) {
+        return format!("Arkada bekliyor, olunca burada haber verir.{rest}");
+    }
+    // Claude repeats the whole command when it was refused.
+    if output.starts_with("Permission to use ") && output.trim_end().ends_with("has been denied.") {
+        return "İzin verilmedi, çalışmadı.".into();
+    }
+    match output.strip_prefix("Exit code ") {
+        Some(rest) => format!("Hata {rest}"),
+        None => output.into(),
+    }
+}
+
+/// A file that was written says so by itself.
+pub fn only_says_written(output: &str) -> bool {
+    let first = output.lines().next().unwrap_or_default();
+    first.is_empty()
+        || first.starts_with("File created successfully")
+        || first.starts_with("The file ") && first.contains(" has been updated successfully")
+}
+
+/// A path under the user's own folder, without the part that is always the same.
+pub fn path(path: &str) -> String {
+    let home = dirs::home_dir().map(|home| home.display().to_string());
+    match home.and_then(|home| Some(path.strip_prefix(&home)?.to_string())) {
+        Some(rest) if rest.starts_with('/') => format!("~{rest}"),
+        _ => path.into(),
+    }
+}
+
 // Refused and allowed
 pub const REFUSED: &str = "Son reddedilenler";
 pub const ABOUT_REFUSED: &str =
@@ -642,14 +787,19 @@ pub const ALWAYS_ALLOW: &str = "Hep izin ver";
 pub const TAKE_BACK: &str = "Geri al";
 
 pub fn permit(permit: &Permit) -> String {
+    let (kind, what) = permit_parts(permit);
+    format!("{kind}: {what}")
+}
+
+pub fn permit_parts(permit: &Permit) -> (&'static str, String) {
     match permit {
-        Permit::Site(host) => format!("İnternet: {host}"),
-        Permit::Tool(name) => format!("Araç, her içerikle: {name}"),
-        Permit::Read(path) => format!("Oku: {path}"),
-        Permit::Write(path) => format!("Yaz: {path}"),
+        Permit::Site(host) => ("İnternet", host.clone()),
+        Permit::Tool(name) => ("Araç, her içerikle", name.clone()),
+        Permit::Read(path) => ("Oku", path.clone()),
+        Permit::Write(path) => ("Yaz", path.clone()),
         Permit::Command(command) => {
             let words: Vec<_> = command.split_whitespace().collect();
-            format!("Komut: {}", words.join(" "))
+            ("Komut", words.join(" "))
         }
     }
 }

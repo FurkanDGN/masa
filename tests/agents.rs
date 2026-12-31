@@ -1,11 +1,11 @@
 use masa::{
     agents::{self, Agents, Event, Reader, Request},
-    approval,
+    approval, behind,
     door::Door,
     model::{Provider, Tool},
 };
 use serde_json::json;
-use std::{fs, os::unix::fs::PermissionsExt, path::Path, time::Duration};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path, sync::Arc, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 fn read(provider: Provider, lines: &str) -> Vec<Event> {
@@ -62,6 +62,13 @@ fn reads_claude() {
         read(Provider::Claude, failed),
         [Event::Failed("sınır doldu".into())]
     );
+    let full = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":42}}
+{"type":"result","subtype":"success","is_error":true,"result":"limit"}"#;
+    let limited = Event::Limited {
+        error: "limit".into(),
+        resets: Some(42),
+    };
+    assert_eq!(read(Provider::Claude, full), [limited]);
 }
 
 #[test]
@@ -185,6 +192,7 @@ sleep 20"#,
         files: vec![],
         folder: dir.path().join("is"),
         reads: false,
+        patience: None,
     };
     let (tx, rx) = async_channel::unbounded();
     let (say, asides) = async_channel::unbounded();
@@ -219,6 +227,7 @@ async fn a_crashing_agent_reports_what_it_said() {
         files: vec![],
         folder: dir.path().join("is"),
         reads: false,
+        patience: None,
     };
     let (tx, rx) = async_channel::unbounded();
     let (_say, asides) = async_channel::unbounded();
@@ -278,13 +287,46 @@ async fn nothing_leaves_without_a_yes() {
 }
 
 #[tokio::test]
+async fn a_wide_scan_never_starts_unless_the_settings_let_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let _asked = answer_with(dir.path(), true).await;
+    let door = door(dir.path());
+    let scan =
+        json!({ "komut": "ls /private/yok; find / -maxdepth 9 -name x -quit", "neden": "a" });
+    let refused = door.call("calistir", &scan).await.unwrap_err();
+    assert!(refused.to_string().contains("Çalıştırılmadı"), "{refused}");
+    let query = json!({ "komut": "echo psql 'select * from siparis'", "neden": "a" });
+    assert!(door.call("calistir", &query).await.is_err());
+
+    let shell = dir.path().join(masa::agents::SHELL);
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_masa"), &shell).unwrap();
+    let run = |command: &str| {
+        let line = format!("true && eval '{command}' < /dev/null");
+        let out = std::process::Command::new(&shell).arg(line).output();
+        let out = out.unwrap();
+        (out.status.success(), String::from_utf8(out.stderr).unwrap())
+    };
+    let (ran, why) = run("find / -maxdepth 4 -name x -prune");
+    assert!(!ran && why.contains("Çalıştırılmadı"), "{why}");
+    assert!(run("echo selam").0);
+
+    std::fs::write(
+        dir.path().join("settings.json"),
+        r#"{"stop_table_scans":false,"scan_depth":4}"#,
+    )
+    .unwrap();
+    assert!(door.call("calistir", &query).await.is_ok());
+    assert!(run("true || find / -maxdepth 4").0);
+}
+
+#[tokio::test]
 async fn a_yes_runs_the_command_and_long_output_is_cut() {
     let dir = tempfile::tempdir().unwrap();
     let _seen = answer_with(dir.path(), true).await;
     let command = json!({ "komut": "touch gitti; seq 1 9000", "neden": "deneme" });
     let output = door(dir.path()).call("calistir", &command).await.unwrap();
     assert!(dir.path().join("gitti").exists());
-    assert!(output.starts_with("1\n2\n") && output.ends_with("9000\n"));
+    assert!(output.contains("1\n2\n") && output.contains("\n9000\n[adım 2/2: 0, "));
     assert!(output.contains("karakter atlandı") && output.len() < 9000);
 }
 
@@ -351,6 +393,71 @@ for line in sys.stdin:
     let open = json!({ "isim": "defter" });
     assert!(door.call("ac", &open).await.unwrap().contains("kim"));
     assert_ne!(door.call("cagir", &call("kim")).await.unwrap(), first);
+}
+
+/// The token ends between two calls of the same answer, while the connection stays open.
+#[tokio::test]
+async fn an_open_connection_gets_the_new_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = dir.path().join("sunucu.py");
+    fs::write(
+        &server,
+        r#"import json, http.server
+good = 'a1'
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_POST(self):
+        global good
+        body = self.rfile.read(int(self.headers['content-length']))
+        if self.path == '/token':
+            good = 'a2'
+            return self.say(200, {'access_token': good, 'expires_in': 3600})
+        if self.headers['authorization'] != 'Bearer ' + good:
+            return self.say(401, {})
+        m = json.loads(body)
+        r = {}
+        if m['method'] == 'tools/list':
+            r = {'tools': [{'name': 'oku', 'annotations': {'readOnlyHint': True}}]}
+        if m['method'] == 'tools/call':
+            r = {'content': [{'type': 'text', 'text': good}]}
+        self.say(200, {'jsonrpc': '2.0', 'id': m.get('id'), 'result': r})
+    def say(self, code, value):
+        data = json.dumps(value).encode()
+        self.send_response(code)
+        self.send_header('content-length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+s = http.server.HTTPServer(('127.0.0.1', 0), H)
+print(s.server_port, flush=True)
+s.serve_forever()
+"#,
+    )
+    .unwrap();
+    let mut python = tokio::process::Command::new("python3")
+        .arg(&server)
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(python.stdout.take().unwrap()).lines();
+    let port = lines.next_line().await.unwrap().unwrap();
+    let origin = format!("http://127.0.0.1:{port}");
+    let servers = json!({ "defter": { "url": format!("{origin}/mcp") } });
+    fs::write(dir.path().join("mcp.json"), servers.to_string()).unwrap();
+    let sign_in = |expires_at: u64| {
+        let login = json!({
+            "access": "a1", "refresh": "r1", "client": "c1", "expires_at": expires_at,
+            "token_url": format!("{origin}/token"),
+        });
+        let logins = json!({ "defter": login }).to_string();
+        fs::write(dir.path().join("girisler.json"), logins).unwrap();
+    };
+    let door = door(dir.path());
+    let call = json!({ "sunucu": "defter", "arac": "oku", "neden": "deneme" });
+    sign_in(u64::MAX);
+    assert_eq!(door.call("cagir", &call).await.unwrap(), "a1");
+    sign_in(0);
+    assert_eq!(door.call("cagir", &call).await.unwrap(), "a2");
 }
 
 /// The door as the agents start it, with a command that writes its number and stays.
@@ -451,4 +558,128 @@ for line in sys.stdin:
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
     assert!(opened.unwrap().contains("oku"));
     assert_eq!(called.unwrap(), "oldu");
+}
+
+fn claude_request(root: &Path) -> Request {
+    Request {
+        job: "is-1".into(),
+        provider: Provider::Claude,
+        model: String::new(),
+        session: None,
+        system: "s".into(),
+        prompt: "soru".into(),
+        files: vec![],
+        folder: root.join("is"),
+        reads: false,
+        patience: Some(15),
+    }
+}
+
+/// The door's long command ends while Claude has nothing else to do; its result wakes Claude.
+#[tokio::test]
+async fn claude_hears_of_what_the_door_finished_behind_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("claude");
+    script(
+        &program,
+        r#"echo "$CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS" > sure
+back() { read -r line; printf '%s\n' "${line%?},\"isReplay\":true}"; }
+back
+echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"[arkada 42] sürüyor"}]}]}}'
+echo '{"type":"result","subtype":"success"}'
+back
+echo "$line" > duydu
+echo '{"type":"assistant","message":{"content":[]}}'
+echo '{"type":"result","subtype":"success"}'
+sleep 20"#,
+    );
+    let agents = Agents {
+        programs: [(Provider::Claude, program)].into(),
+        root: dir.path().into(),
+        door: "masa".into(),
+    };
+    let (tx, rx) = async_channel::unbounded();
+    let (_say, asides) = async_channel::unbounded();
+    let request = claude_request(dir.path());
+    let run = tokio::spawn(agents::run(agents, request, asides, tx));
+    assert_eq!(rx.recv().await.unwrap(), Event::Behind("t1".into()));
+    let outcome = behind::Outcome {
+        text: "derlendi".into(),
+        failed: false,
+    };
+    behind::put(dir.path(), 42, &outcome).unwrap();
+    let output = Event::Output {
+        id: "t1".into(),
+        text: "derlendi".into(),
+        failed: false,
+    };
+    assert_eq!(rx.recv().await.unwrap(), output);
+    assert_eq!(rx.recv().await.unwrap(), Event::Done);
+    run.await.unwrap();
+    let read = |name: &str| fs::read_to_string(dir.path().join("is").join(name)).unwrap();
+    assert!(read("duydu").contains("derlendi"));
+    assert_eq!(read("sure").trim(), "15000");
+    assert!(behind::take(dir.path(), 42).is_none());
+}
+
+#[tokio::test]
+async fn the_door_lets_go_of_a_long_command_or_when_the_user_speaks() {
+    let dir = tempfile::tempdir().unwrap();
+    let _seen = answer_with(dir.path(), true).await;
+    let command = json!({ "komut": "sleep 2; echo bitti", "neden": "deneme" });
+    let quick = json!({ "komut": "echo kısa", "neden": "deneme" });
+    let mut hasty = door(dir.path());
+    hasty.patience = Some(1);
+    let (hasty, patient) = (Arc::new(hasty), Arc::new(door(dir.path())));
+
+    let answer = hasty.call_or_leave("calistir", &quick).await.unwrap();
+    assert_eq!(answer.trim(), "kısa");
+    let speaks = async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        behind::make_way(dir.path(), "is-1").unwrap();
+    };
+    let (long, spoken, _) = tokio::join!(
+        hasty.call_or_leave("calistir", &command),
+        patient.call_or_leave("calistir", &command),
+        speaks,
+    );
+    let moved = [long.unwrap(), spoken.unwrap()].map(|answer| behind::moved(&answer).unwrap());
+    let early = moved.map(|id| behind::take(dir.path(), id).is_none());
+    assert_eq!(early, [true, true], "daha bitmedi");
+    for id in moved {
+        let mut outcome = None;
+        for _ in 0..50 {
+            outcome = behind::take(dir.path(), id);
+            if outcome.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let outcome = outcome.unwrap();
+        assert!(outcome.text.contains("bitti") && !outcome.failed);
+    }
+    let patient = patient.call_or_leave("calistir", &command).await.unwrap();
+    assert!(patient.contains("bitti"), "ayar kapalıyken bekler");
+}
+
+#[tokio::test]
+async fn a_command_that_asks_is_answered() {
+    let dir = tempfile::tempdir().unwrap();
+    let seen = answer_with(dir.path(), true).await;
+    let door = door(dir.path());
+    let command = json!({
+        "komut": "read 'x?Emin misin? '; echo \"dedi: $x\"",
+        "neden": "deneme",
+        "soruyor": true,
+    });
+    let asked = door.call("calistir", &command).await.unwrap();
+    assert!(asked.starts_with("Emin misin?"), "{asked}");
+    let id = asked.split("[komut ").nth(1).unwrap();
+    let id = id.split(' ').next().unwrap();
+    let answer = json!({ "no": id, "metin": "evet" });
+    let said = door.call("yaz", &answer).await.unwrap();
+    assert!(said.contains("dedi: evet") && said.contains("çıkış kodu 0"));
+    seen.recv().await.unwrap();
+    assert!(seen.recv().await.unwrap().action.ends_with("← evet"));
+    assert!(door.call("yaz", &answer).await.is_err(), "bitti");
 }

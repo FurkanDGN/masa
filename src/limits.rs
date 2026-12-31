@@ -11,6 +11,8 @@ use tokio::{
 };
 
 const PATIENCE: Duration = Duration::from_secs(20);
+/// The programs round what they report, so a little less than all counts as full.
+const FULL: u32 = 98;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Limit {
@@ -19,6 +21,27 @@ pub struct Limit {
     pub used: u32,
     /// Seconds since 1970.
     pub resets: Option<u64>,
+}
+
+/// When the limit that stopped an agent starts over: the fullest one's time.
+pub fn starts_over(limits: &[Limit]) -> Option<u64> {
+    let full = limits
+        .iter()
+        .filter(|l| l.used >= FULL && l.resets.is_some());
+    full.max_by_key(|l| (l.used, l.resets))?.resets
+}
+
+/// Whether an agent's last words say that its limit has run out.
+pub fn ran_out(error: &str) -> bool {
+    let error = error.to_lowercase();
+    let signs = [
+        "usage limit",
+        "hit your limit",
+        "session limit",
+        "weekly limit",
+    ];
+    let more = ["quota", "resource_exhausted", "exhausted your capacity"];
+    signs.iter().chain(&more).any(|sign| error.contains(sign))
 }
 
 pub async fn read(agents: &Agents, provider: Provider) -> Result<Vec<Limit>> {
@@ -98,7 +121,7 @@ async fn talk(
     lines: &[Value],
     answers: impl Fn(&Value) -> bool,
 ) -> Result<Value> {
-    let mut child = command.spawn()?;
+    let mut child = crate::start(&mut command)?;
     let mut stdin = child.stdin.take().context(to_user::NO_INPUT)?;
     for line in lines {
         stdin.write_all(format!("{line}\n").as_bytes()).await?;
@@ -226,5 +249,21 @@ mod tests {
         assert_eq!((limits[0].used, limits[0].resets), (5, Some(1_798_983_238)));
         assert_eq!(limits[1].name, "Claude, GPT, 5 saatlik");
         assert_eq!((limits[1].used, limits[1].resets), (0, None));
+    }
+
+    #[test]
+    fn the_fullest_limit_tells_when_to_go_on() {
+        let limit = |used, resets| Limit {
+            name: String::new(),
+            used,
+            resets,
+        };
+        let both = [limit(100, Some(9)), limit(40, Some(3)), limit(100, None)];
+        assert_eq!(starts_over(&both), Some(9));
+        assert_eq!(starts_over(&both[1..]), None);
+        assert!(ran_out(
+            "You've hit your usage limit. Try again at 3:40 PM."
+        ));
+        assert!(!ran_out("connection reset"));
     }
 }

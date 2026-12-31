@@ -27,6 +27,8 @@ Masa bu dağınıklıktan doğdu. Aynı anda çok iş açan ve yarısını unuta
 | Biten ve seni bekleyen işi unutmak | Maskot takip eder, tek soruyla önüne getirir |
 | Uzun cevabı okuyamamak | Ajan anlatacağını yazıyla değil, hareketli çizimle gösterir |
 | "Limitim ne kadar kaldı?" | Üç aboneliğin limiti tek ekranda |
+| Limit dolunca yarıda kalan iş | Limit yenilenince kendiliğinden sürer |
+| Ajan bir komutu beklerken seni duymaz | Uzun komut arka plana geçer, sohbet sürer |
 
 ## Ne yapar
 
@@ -48,6 +50,12 @@ Ajanın ne okuduğunu, hangi komutu çalıştırdığını cevabın içinde gör
 
 ![Ajanın yaptığı adımlar, çizim ve cevap düğmeleri](docs/gorseller/sohbet.webp)
 
+### Komutun nerede takıldığını gör
+
+Ajan beş komutu arka arkaya çalıştırınca tek bir yığın yazı görmezsin. Her adımın sonucu, süresi ve çıktısı ayrı durur; hata veren adım kırmızıdır.
+
+![Beş adımlı bir komut: dördü geçmiş, yayına alma adımı hata vermiş](docs/gorseller/adimlar.webp)
+
 ### Unuttuğunu maskot hatırlasın
 
 Son işlerine bakar, yarım kalanı bulur, hazırlığını yapar ve sana tek bir karar sorar. "Sonra" dersen sonra yine gelir. "Yarın hatırlat" yazman da yeter. Sürekli dürtmez: günde en çok altı kez kendiliğinden bakar.
@@ -56,6 +64,8 @@ Son işlerine bakar, yarım kalanı bulur, hazırlığını yapar ve sana tek bi
 
 "Testler bitince haber ver" ya da "her sabah yedeğe bak" de. Ajan izlemeyi kurar ve kapanır; sonuç gelince Masa onu aynı sohbette uyandırır. Masa kapalıyken bakılmaz, açılınca kaldığı yerden sürer.
 
+Limit dolarsa da beklemek sana kalmaz: yarıda kalan iş, limit yenilenince aynı cevapta devam eder.
+
 ### İşlerini ayır
 
 <img src="docs/gorseller/liste.webp" width="280" align="right" alt="Alanlar, projeler ve sohbetlerin durduğu yan liste">
@@ -63,8 +73,19 @@ Son işlerine bakar, yarım kalanı bulur, hazırlığını yapar ve sana tek bi
 - İş ve kişisel projeler ayrı alanlarda durur.
 - Sohbet, klasörüne göre kendi projesine yerleşir; istersen sürükleyip taşırsın.
 - Önemli olanı iğnele, sıralamayı değiştir.
+- Sohbetin başlığını ajan koyar, istersen değiştirirsin.
 - Attığın sohbet çöpte 30 gün bekler.
 - Her şeyin klavye kısayolu var. ⌘'ye iki kez bas, hepsi ekrana gelsin.
+
+<br clear="right">
+
+### Kaldığın yere dön
+
+<img src="docs/gorseller/son-baktiklarin.webp" width="300" align="right" alt="Son bakılan sohbetler, projelerine göre kutularda">
+
+Fareyi pencerenin sağ kenarına götür, son baktığın sohbetler açılsın. Her proje kendi kutusunda durur, üstünde iş mi kişisel mi olduğu yazar. Hangi sohbette olduğun işaretlidir.
+
+Listelerin ne kadar bekleyince açılacağını Ayarlar'dan seçersin.
 
 <br clear="right">
 
@@ -72,6 +93,9 @@ Son işlerine bakar, yarım kalanı bulur, hazırlığını yapar ve sana tek bi
 
 - **Menü çubuğu:** Çalışan ve bekleyen işler macOS'un üst çubuğundaki kapsülde görünür, soruya oradan cevap verilir (macOS 27.3 ister).
 - **Araya girme:** Ajan çalışırken yazabilirsin. Claude mesajını hemen okur; ChatGPT ve Gemini cevabı bitince.
+- **Uzun komut:** Claude'un 15 saniyeyi geçen komutu arka plana geçer. Süreyi değiştirebilir ya da kapatabilirsin.
+- **Soru soran komut:** Kurulum gibi soru soran komutları ajan kendisi cevaplar.
+- **Büyük tarama engeli:** Bütün diski ya da bütün bir tabloyu okuyacak komut başlamadan durur. Sınırı Ayarlar'dan seçersin. ChatGPT ve Gemini'nin kendi çalıştırdığı komutlar durdurulmaz, onlara yalnız yapmamaları söylenir.
 - **Skill ve MCP:** Hepsi üç ajana da açıktır. Ajan baştan hepsini yüklenmez, gerekeni arayıp açar.
 - **Ortak hafıza:** Notların [Beyin](https://github.com/avenoxai/avenoxbeyin)'den gelir, üç ajan da aynı notları görür.
 - **Sunucu alarmları:** Alertmanager'daki alarmı haber verir, nedenini yalnız okuyarak araştırır.

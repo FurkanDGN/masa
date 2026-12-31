@@ -1,14 +1,16 @@
 use anyhow::Result;
-use gpui_kit::{component::Theme, *};
+use gpui_kit::*;
 use masa::{
-    agents::Agents,
+    agents::{self, Agents},
     beyin,
     door::Door,
-    store::Store,
+    scan,
+    store::{Settings, Store},
     texts::to_user,
+    trace,
     ui::{self, Backend, Workspace},
 };
-use std::process::Command;
+use std::{os::unix::process::CommandExt as _, path::Path, process::Command};
 
 fn system_reduces_motion() -> bool {
     Command::new("/usr/bin/defaults")
@@ -17,7 +19,28 @@ fn system_reduces_motion() -> bool {
         .is_ok_and(|out| out.stdout.trim_ascii() == b"1")
 }
 
+/// Stands before Claude's shell and lets every step of a chain tell how it went.
+fn become_shell(root: &Path, line: &str) -> std::io::Error {
+    let command = trace::claude_command(line).map(|(_, command, _)| command);
+    let folder = std::env::current_dir().unwrap_or_default();
+    let settings = Settings::at(root);
+    if let Some(why) = scan::stops(command.as_deref().unwrap_or(line), &folder, &settings) {
+        eprintln!("{why}");
+        std::process::exit(1);
+    }
+    if line.contains("/snapshot-bash-") {
+        return Command::new("/bin/bash").args(["-c", line]).exec();
+    }
+    let line = trace::wrap_claude(line).unwrap_or_else(|| line.into());
+    Command::new("/bin/zsh").args(trace::ZSH).arg(line).exec()
+}
+
 fn main() -> Result<()> {
+    let mut called = std::env::args();
+    let name = called.next().unwrap_or_default();
+    if let (true, Some(line)) = (Path::new(&name).ends_with(agents::SHELL), called.next()) {
+        return Err(become_shell(Path::new(&name).parent().unwrap_or(Path::new("")), &line).into());
+    }
     let runtime = tokio::runtime::Runtime::new()?;
     if std::env::args().nth(1).as_deref() == Some("kapi") {
         let served = runtime.block_on(Door::from_env()?.serve());
@@ -61,12 +84,8 @@ fn main() -> Result<()> {
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, move |window, cx| {
-                Theme::sync_system_appearance(Some(window), cx);
-                window
-                    .observe_window_appearance(|window, cx| {
-                        Theme::sync_system_appearance(Some(window), cx)
-                    })
-                    .detach();
+                ui::follow_system(window, cx);
+                window.observe_window_appearance(ui::follow_system).detach();
                 cx.new(|cx| {
                     let mut workspace = Workspace::new(backend, window, cx);
                     workspace.wake_helper(cx);

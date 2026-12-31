@@ -6,6 +6,9 @@ use crate::{
     texts::to_user,
 };
 
+/// How many jobs of a project show until the rest is asked for.
+const SHOWN: usize = 8;
+
 /// The area on screen: pinned jobs, then every project with the rest of its jobs.
 struct Listing<'a> {
     pinned: Vec<&'a Job>,
@@ -26,11 +29,24 @@ impl Listing<'_> {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Row {
+    /// Says that the jobs below it are the pinned ones.
+    Pins,
+    /// Between the pinned jobs and the projects.
+    Line,
     Project(String),
     Job(String),
+    /// The end of a project with more jobs than fit: how many are left out, none when all are here.
+    Rest(String, usize),
     NewProject,
     /// Offered while the area on screen is empty.
     DropArea,
+}
+
+impl Row {
+    /// The keyboard goes past what cannot be used.
+    fn is_usable(&self) -> bool {
+        !matches!(self, Row::Pins | Row::Line)
+    }
 }
 
 /// What is being named in place.
@@ -113,13 +129,35 @@ impl Workspace {
         }
         let listing = self.listing();
         let mut empty = listing.pinned.is_empty();
-        let mut rows: Vec<Row> = listing.pinned.into_iter().map(row).collect();
+        let mut rows = Vec::new();
+        if !empty {
+            rows.push(Row::Pins);
+            rows.extend(listing.pinned.into_iter().map(row));
+            rows.push(Row::Line);
+        }
         for (project, jobs) in listing.projects {
             empty &= jobs.is_empty();
             rows.push(Row::Project(project.id.clone()));
-            if project.open {
-                rows.extend(jobs.into_iter().map(row));
+            if !project.open {
+                continue;
             }
+            if jobs.len() <= SHOWN + 1 {
+                rows.extend(jobs.into_iter().map(row));
+                continue;
+            }
+            let whole = self.whole.contains(&project.id);
+            let mut left_out = 0;
+            for (ix, job) in jobs.into_iter().enumerate() {
+                let shown = ix < SHOWN
+                    || self.selected.as_ref() == Some(&job.id)
+                    || job.waiting().is_some()
+                    || job.is_running();
+                match whole || shown {
+                    true => rows.push(row(job)),
+                    false => left_out += 1,
+                }
+            }
+            rows.push(Row::Rest(project.id.clone(), left_out));
         }
         rows.push(Row::NewProject);
         if empty && self.shelf.areas.len() > 1 {
@@ -203,7 +241,7 @@ impl Workspace {
     pub(super) fn show_area(&mut self, area: usize, cx: &mut Context<Self>) {
         if area != self.shelf.area && area < self.shelf.areas.len() {
             self.shelf.area = area;
-            self.cursor = self.rows(true, cx).first().cloned();
+            self.cursor = self.rows(true, cx).into_iter().find(Row::is_usable);
             self.save_shelf(cx);
         }
     }
@@ -251,7 +289,8 @@ impl Workspace {
     }
 
     pub(super) fn move_cursor(&mut self, by: isize, cx: &mut Context<Self>) {
-        let rows = self.rows(true, cx);
+        let mut rows = self.rows(true, cx);
+        rows.retain(Row::is_usable);
         let at = rows.iter().position(|r| Some(r) == self.cursor.as_ref());
         let last = rows.len().saturating_sub(1);
         let ix = at.map_or(0, |ix| ix.saturating_add_signed(by).min(last));
@@ -309,6 +348,23 @@ impl Workspace {
         }
     }
 
+    pub(super) fn show_rest(&mut self, id: String, all: bool, cx: &mut Context<Self>) {
+        let at = self
+            .rows(true, cx)
+            .iter()
+            .position(|row| Some(row) == self.cursor.as_ref());
+        match all {
+            true => self.whole.insert(id),
+            false => self.whole.remove(&id),
+        };
+        if let Some(at) = at.filter(|_| matches!(self.cursor, Some(Row::Rest(..)))) {
+            // The first of those that came, or the last that stayed.
+            let rows = self.rows(true, cx);
+            self.put_cursor(rows.get(at.min(rows.len() - 1)).cloned(), cx);
+        }
+        cx.notify();
+    }
+
     pub(super) fn activate(&mut self, row: Row, window: &mut Window, cx: &mut Context<Self>) {
         match row {
             Row::Project(id) => self.toggle_project(&id, cx),
@@ -318,7 +374,9 @@ impl Workspace {
                 }
                 self.select(Some(id), window, cx)
             }
+            Row::Rest(id, left_out) => self.show_rest(id, left_out > 0, cx),
             Row::NewProject => self.new_project(window, cx),
+            Row::Pins | Row::Line => {}
             Row::DropArea => {
                 let id = self.shelf.current().id.clone();
                 self.shelf.remove_area(&id);

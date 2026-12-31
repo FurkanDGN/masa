@@ -4,8 +4,8 @@ use image::{Delay, Frame, RgbaImage};
 use std::{f32::consts::TAU, sync::Arc, time::Duration};
 
 pub const SIZE: u32 = 240;
-const FRAMES: usize = 36;
-const FRAME: Duration = Duration::from_millis(80);
+const FRAMES: usize = 90;
+const FRAME: Duration = Duration::from_millis(32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Mood {

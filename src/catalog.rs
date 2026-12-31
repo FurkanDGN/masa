@@ -24,6 +24,13 @@ pub struct Server {
     pub headers: BTreeMap<String, String>,
 }
 
+impl Server {
+    pub fn sign(&mut self, token: &str) {
+        let headers = &mut self.headers;
+        headers.insert("authorization".into(), format!("Bearer {token}"));
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Skill {
     pub name: String,
