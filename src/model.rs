@@ -326,14 +326,20 @@ const HISTORY: usize = 40_000;
 const STEPS_TOLD: usize = 20;
 const STEP_TOLD: usize = 160;
 
-pub fn title_from(prompt: &str) -> String {
+const TITLE: usize = 48;
+
+fn first_line(prompt: &str) -> String {
     let (text, files) = attach::split(prompt);
     let line = text.trim().lines().next().unwrap_or_default().trim();
     let file = files.first().filter(|_| line.is_empty());
     let file = file.map(|file| attach::name(file)).unwrap_or_default();
-    let line = if line.is_empty() { &file } else { line };
-    let mut title: String = line.chars().take(48).collect();
-    if line.chars().count() > 48 {
+    if line.is_empty() { file } else { line.into() }
+}
+
+pub fn title_from(prompt: &str) -> String {
+    let line = first_line(prompt);
+    let mut title: String = line.chars().take(TITLE).collect();
+    if line.chars().count() > TITLE {
         title.push('…');
     }
     title
@@ -370,6 +376,16 @@ impl Job {
             archived: false,
             trashed_at: None,
             asking: false,
+        }
+    }
+
+    /// The title, with the end that did not fit into it when it came from the first words.
+    pub fn whole_title(&self) -> String {
+        let line = self.turns.first().map(|turn| first_line(&turn.prompt));
+        let line = line.unwrap_or_else(|| first_line(&self.draft));
+        match title_from(&line) == self.title {
+            true => line,
+            false => self.title.clone(),
         }
     }
 
@@ -516,6 +532,17 @@ mod tests {
             notes: vec![],
             answers,
         }
+    }
+
+    #[test]
+    fn a_cut_title_is_completed_from_the_first_words() {
+        let words = "Menü sayfasının önbelleğini sunucuya taşı ve eski fiyatları temizle";
+        let mut job = Job::new(words);
+        job.draft = words.into();
+        assert!(job.title.ends_with('…'));
+        assert_eq!(job.whole_title(), words);
+        job.title = "Önbellek".into();
+        assert_eq!(job.whole_title(), "Önbellek");
     }
 
     #[test]

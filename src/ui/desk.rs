@@ -1,6 +1,6 @@
 //! The desk when no job is open: what is going on, and the helper to talk to.
 use super::scroll::{inner_scroll, page_scrolls};
-use super::view::{breathing_dot, dot, provider_color};
+use super::view::{breathing_dot, dot, provider_color, whole_name};
 use super::*;
 use gpui_kit::{
     component::{
@@ -666,7 +666,7 @@ impl Workspace {
                 )),
                 _ => this.child(dot(color)),
             })
-            .child(div().flex_1().min_w_0().truncate().child(job.title.clone()))
+            .child(whole_name("name", job.title.clone(), job.whole_title(), 0.).flex_1())
             .when_some(place, |this, place| {
                 let name = div().flex_shrink_0().max_w(px(110.)).truncate();
                 this.child(name.text_xs().text_color(muted).child(place.project))
@@ -709,13 +709,7 @@ impl Workspace {
                 SharedString::from(format!("desk-watching-{id}")),
                 provider_color(watch.agent),
             ))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .child(watch.reason.clone()),
-            )
+            .child(whole_name("name", watch.reason.clone(), watch.reason.clone(), 0.).flex_1())
             .child(
                 div()
                     .flex_shrink_0()
@@ -757,7 +751,7 @@ impl Workspace {
             .gap_2()
             .text_sm()
             .child(dot(color))
-            .child(div().flex_1().min_w_0().truncate().child(name))
+            .child(whole_name(("alarm-name", ix), name.clone(), name, 0.).flex_1())
             .child(
                 Button::new(("alarm", ix))
                     .ghost()
