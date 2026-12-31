@@ -1343,6 +1343,16 @@ impl Workspace {
         let count = turn.answers.len();
         let open = self.open_card.filter(|ix| *ix < count);
         let can_ask = turn_ix + 1 == job.turns.len() && !job.is_running();
+        let answered = turn.answers.iter().filter(|a| a.is_shareable()).count();
+        let merge = (can_ask && answered > 1).then(|| {
+            let all = Button::new("merge-all")
+                .outline()
+                .small()
+                .label(to_user::MERGE_ALL)
+                .tooltip("⌘B")
+                .on_click(cx.listener(|this, _, _, cx| this.merge_focused(cx)));
+            h_flex().flex_shrink_0().justify_center().child(all)
+        });
         let cards: Vec<_> = (0..count)
             .map(|ix| {
                 let state = CardState {
@@ -1362,15 +1372,23 @@ impl Workspace {
             .gap_4()
             .child(self.prompt(turn, cx))
             .child(
-                div()
-                    .flex()
+                v_flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .gap_3()
-                    .items_start()
-                    .justify_center()
-                    .children(cards),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_initial()
+                            .min_h_0()
+                            .w_full()
+                            .gap_3()
+                            .items_stretch()
+                            .justify_center()
+                            .children(cards),
+                    )
+                    .children(merge),
             )
             .into_any_element()
     }
@@ -1432,6 +1450,7 @@ impl Workspace {
         steps: &[Step],
         start: usize,
         live: bool,
+        color: Hsla,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         const FEW: usize = 3;
@@ -1482,7 +1501,6 @@ impl Workspace {
             };
             let mark = match (step.running, step.failed) {
                 (true, _) => {
-                    let color = provider_color(Provider::Claude);
                     let dot = breathing_dot(SharedString::from(format!("live-{id}-{ix}")), color);
                     div().px_1().child(dot).into_any_element()
                 }
@@ -1850,9 +1868,18 @@ impl Workspace {
 
     /// Goes along with the end of the answer until the user scrolls up. Says whether there is
     /// more below, and whether any of it is new.
-    fn follow_down(&mut self, key: &AnswerKey, answer: &Answer) -> (ScrollHandle, Option<bool>) {
+    fn follow_down(
+        &mut self,
+        key: &AnswerKey,
+        answer: &Answer,
+        single: bool,
+    ) -> (ScrollHandle, Option<bool>) {
         let place = self.places.entry(key.clone()).or_default();
         let size = answer.text.len() + answer.steps.len();
+        // Finished answers are compared from their first words on.
+        if !single && place.size.is_none() && answer.status != AnswerStatus::Running {
+            (place.loose, place.size) = (true, Some(size));
+        }
         let left = place.scroll.max_offset().y + place.scroll.offset().y;
         let at_end = left <= px(AT_END);
         if std::mem::take(&mut place.moved) {
@@ -1933,7 +1960,9 @@ impl Workspace {
             .tooltip(|window, cx| Tooltip::new(to_user::TO_THE_END_KEY).build(window, cx))
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                this.places.remove(&key);
+                if let Some(place) = this.places.get_mut(&key) {
+                    place.go_to_end();
+                }
                 cx.notify();
             }));
         h_flex()
@@ -1984,7 +2013,7 @@ impl Workspace {
                                         .ok();
                                     }
                                 })
-                                .selectable(state.open)
+                                .selectable(true)
                                 .stream_fade(running && ix == last),
                         )
                         .into_any_element(),
@@ -1995,6 +2024,7 @@ impl Workspace {
                     &answer.steps[steps.clone()],
                     steps.start,
                     running && ix == last,
+                    color,
                     cx,
                 )),
                 Piece::Said(step) => Some(said(
@@ -2077,36 +2107,72 @@ impl Workspace {
                         .child(answer.model.clone()),
                 )
             })
-            .when(answer.reads && !state.narrow, |this| {
-                let reads = if running {
-                    to_user::ONLY_READING
-                } else {
-                    to_user::ONLY_READ
-                };
-                this.child(div().text_xs().text_color(muted).child(reads))
-            })
-            .when_some(status, |this, status| {
-                this.child(div().text_xs().text_color(muted).child(status))
-            })
-            .when(state.open && !state.single, |this| {
-                this.child(div().flex_1()).child(
-                    Button::new("shrink")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Minimize)
-                        .tooltip(to_user::SHRINK)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.toggle_card(card_ix, cx)
-                        })),
+            .when(answer.reads && status.is_none() && !state.narrow, |this| {
+                this.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(to_user::ONLY_READ),
                 )
             })
-            // An open card keeps its text selectable, so only its header is a handle.
-            .when(state.open, |this| match drag.clone() {
-                Some(drag) => this.cursor_grab().on_drag(drag, pick_up.clone()),
+            .when_some(status, |this, status| {
+                let color = match answer.status {
+                    AnswerStatus::Failed => cx.theme().danger,
+                    _ => muted,
+                };
+                this.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(color)
+                        .child(status),
+                )
+            })
+            .when(!state.single && !state.narrow, |this| {
+                let (icon, tip) = match state.open {
+                    true => (IconName::Minimize, to_user::SHRINK),
+                    false => (IconName::Maximize, to_user::ENLARGE),
+                };
+                this.child(div().flex_1()).child(
+                    div().flex_shrink_0().child(
+                        Button::new("size")
+                            .ghost()
+                            .xsmall()
+                            .icon(icon)
+                            .tooltip(tip)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_card(card_ix, cx)
+                            })),
+                    ),
+                )
+            })
+            .when(!state.single && !state.narrow, |this| {
+                this.cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_card(card_ix, cx)))
+            })
+            // The text can be selected, so only the header is a handle.
+            .when(!state.narrow, |this| match drag.clone() {
+                Some(drag) => this.on_drag(drag, pick_up.clone()),
                 None => this,
             });
-        let (scroll, below) = self.follow_down(&key, answer);
+        let gist = state.narrow.then(|| {
+            let (words, color) = match &answer.error {
+                Some(error) => (error.clone(), cx.theme().danger),
+                None => (answer.words().replace(['*', '`', '#'], ""), muted),
+            };
+            let words: String = words.chars().take(400).collect();
+            div()
+                .text_xs()
+                .text_color(color)
+                .line_clamp(12)
+                .text_ellipsis()
+                .child(words)
+        });
+        let (scroll, below) = self.follow_down(&key, answer, state.single);
         let (wheeled, held) = (key.clone(), key.clone());
         let body = v_flex()
             .id("body")
@@ -2138,6 +2204,7 @@ impl Workspace {
                 this.children(drawings.filter_map(|ix| self.picture((key.clone(), ix), false, cx)))
             })
             .children(pieces)
+            .children(gist)
             .when_some(
                 answer.error.clone().filter(|_| !state.narrow),
                 |this, error| {
@@ -2172,7 +2239,8 @@ impl Workspace {
             .child(
                 v_flex()
                     .relative()
-                    .flex_initial()
+                    .flex_grow(1.)
+                    .flex_shrink(1.)
                     .min_h_0()
                     .child(body)
                     .children(below.map(|new| self.down_arrow(&key, new, color, cx))),
@@ -2180,7 +2248,7 @@ impl Workspace {
             .when(!running && !state.narrow, |this| {
                 this.child(self.card_actions(key, turn, state, cx))
             })
-            .when(!state.open, |this| {
+            .when(state.narrow, |this| {
                 this.cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_card(card_ix, cx)))
                     .when_some(drag, |this, drag| this.on_drag(drag, pick_up))
@@ -2233,22 +2301,13 @@ impl Workspace {
             .into_iter()
             .filter(|p| *p != author && self.has_agent(*p))
             .collect();
-        let authors: Vec<_> = turn
-            .answers
-            .iter()
-            .filter(|a| a.is_shareable())
-            .map(|a| a.provider)
-            .collect();
         h_flex()
             .flex_shrink_0()
             .px_3()
+            .pt_2()
             .pb_3()
             .gap_1()
             .flex_wrap()
-            .when(done && !state.open, |this| {
-                this.opacity(0.)
-                    .group_hover("card", |this| this.opacity(1.))
-            })
             .when(!done && state.can_ask, |this| {
                 this.child(
                     Button::new("retry")
@@ -2290,29 +2349,26 @@ impl Workspace {
                         })),
                 )
             })
-            .when(done && has_text && state.can_ask && state.open, |this| {
-                this.children(checkers.into_iter().map(|checker| {
+            .when(done && has_text && state.can_ask, |this| {
+                let muted = cx.theme().muted_foreground;
+                let label = div().pl_1().text_xs().text_color(muted);
+                this.when(!state.open && !checkers.is_empty(), |this| {
+                    this.child(label.child(to_user::LET_CHECK))
+                })
+                .children(checkers.into_iter().map(|checker| {
                     Button::new(checker.name())
                         .ghost()
                         .xsmall()
-                        .label(to_user::let_check(checker))
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.ask_to_check(author, checker, cx)
-                            }),
-                        )
+                        .tooltip(to_user::let_check(checker))
+                        .label(match state.open {
+                            true => to_user::let_check(checker),
+                            false => checker.name().into(),
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.ask_to_check(author, checker, cx)
+                        }))
                 }))
-                .when(authors.len() > 1, |this| {
-                    this.child(
-                        Button::new("merge-all")
-                            .ghost()
-                            .xsmall()
-                            .label(to_user::MERGE_ALL)
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.merge(&authors, author, cx)),
-                            ),
-                    )
-                })
             })
     }
 

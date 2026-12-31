@@ -262,6 +262,12 @@ struct Place {
     changed: Option<Instant>,
 }
 
+impl Place {
+    fn go_to_end(&mut self) {
+        (self.loose, self.moved, self.size) = (false, false, Some(0));
+    }
+}
+
 pub struct Backend {
     pub store: Store,
     pub agents: Agents,
@@ -3000,7 +3006,7 @@ impl Workspace {
             cx.propagate();
             return;
         }
-        self.places.clear();
+        self.places.values_mut().for_each(Place::go_to_end);
         cx.notify();
     }
 

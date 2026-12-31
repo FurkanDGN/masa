@@ -144,6 +144,8 @@ pub const REPLAY_FIGURE: &str = "Baştan oynat";
 pub const DRAWING: &str = "Çiziyor…";
 pub const BROKEN_FIGURE: &str = "Buradaki çizim bozuk geldi, gösteremiyorum.";
 pub const SHRINK: &str = "Küçült";
+pub const ENLARGE: &str = "Büyüt";
+pub const LET_CHECK: &str = "Kontrol etsin:";
 pub const MERGE: &str = "Birleştir";
 pub const MERGE_ALL: &str = "Hepsini birleştir";
 pub const RETRY: &str = "Tekrar dene";
@@ -741,10 +743,9 @@ pub fn could_not_open(path: &str) -> String {
 }
 
 // Several agents on one question
-pub const WRITES: &str = "yazar";
+pub const WRITES: &str = "değiştirir";
 pub const READS: &str = "okur";
 pub const ONLY_READ: &str = "yalnız okudu";
-pub const ONLY_READING: &str = "yalnız okuyor";
 
 pub fn step_output(output: &str) -> String {
     if let Some(rest) = super::to_model::after_watch_set(output) {
