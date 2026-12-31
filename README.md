@@ -85,13 +85,18 @@ Limit dolarsa da beklemek sana kalmaz: yarıda kalan iş, limit yenilenince ayn�
 
 Fareyi pencerenin sağ kenarına götür, son baktığın sohbetler açılsın. Her proje kendi kutusunda durur, üstünde iş mi kişisel mi olduğu yazar. Hangi sohbette olduğun işaretlidir.
 
-Listelerin ne kadar bekleyince açılacağını Ayarlar'dan seçersin.
+Listelerin ne kadar bekleyince açılacağını Ayarlar'dan seçersin. Satıra sığmayan ismin üstünde durursan tamamı görünür.
 
 <br clear="right">
 
+### Masa'ya geçmeden cevapla
+
+Çalışan ve seni bekleyen işler macOS'un üst çubuğundaki kapsülde durur. Aç, kimin ne yaptığını gör, ajanın sorusunu oradan cevapla. macOS 27.3 ister.
+
+![Üst çubuktaki kapsül: solda çalışan işler, sağda ajanın sorusu ve cevap düğmeleri](docs/gorseller/kapsul.webp)
+
 ### Ayrıca
 
-- **Menü çubuğu:** Çalışan ve bekleyen işler macOS'un üst çubuğundaki kapsülde görünür, soruya oradan cevap verilir (macOS 27.3 ister).
 - **Araya girme:** Ajan çalışırken yazabilirsin. Claude mesajını hemen okur; ChatGPT ve Gemini cevabı bitince.
 - **Uzun komut:** Claude'un 15 saniyeyi geçen komutu arka plana geçer. Süreyi değiştirebilir ya da kapatabilirsin.
 - **Soru soran komut:** Kurulum gibi soru soran komutları ajan kendisi cevaplar.
