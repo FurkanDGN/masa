@@ -1012,6 +1012,7 @@ cat > "$(dirname "$0")/soru" < /dev/stdin
     let (world, workspace, cx) = open(cx, &script, &[Provider::Chatgpt]);
     let root = world.store.root().to_path_buf();
     fs::write(root.join("konusma.md"), "iki cümleyi geçme\n").unwrap();
+    fs::write(root.join("kurallar.md"), "sormadan gönderme\n").unwrap();
     workspace.update(cx, |w, cx| {
         assert!(w.send("selam".into(), vec![Provider::Chatgpt], cx));
     });
@@ -1020,6 +1021,8 @@ cat > "$(dirname "$0")/soru" < /dev/stdin
         let told = fs::read_to_string(root.join(file)).unwrap();
         assert!(told.contains("iki cümleyi geçme"), "{file}: {told}");
     }
+    let system = fs::read_to_string(root.join("sistem")).unwrap();
+    assert!(system.contains("sormadan gönderme"), "{system}");
     workspace.read_with(cx, |w, _| {
         assert_eq!(w.jobs()[0].turns[0].prompt, "selam", "sohbette görünmez");
     });

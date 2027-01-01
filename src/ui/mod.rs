@@ -2377,6 +2377,10 @@ impl Workspace {
         };
         let prompt = with_alarms(prompt, &alarm::known(self.backend.store.root()));
         let system = to_model::system(provider, self.settings.stop_disk_scans);
+        let system = match crate::store::rules(self.backend.store.root()) {
+            Some(rules) => to_model::with_rules(&rules, &system),
+            None => system,
+        };
         let (system, prompt) = match crate::store::manners(self.backend.store.root()) {
             Some(manners) => (
                 to_model::with_manners(&manners, &system),

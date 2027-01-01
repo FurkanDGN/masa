@@ -8,7 +8,7 @@ use crate::{
     approval::{self, Question},
     behind::{self, Outcome},
     catalog::{self, Catalog, Server},
-    icons, live, login,
+    guard, icons, live, login,
     mcp::{Connection, Tool},
     model::{Job, Provider},
     scan,
@@ -594,7 +594,8 @@ impl Door {
     }
 
     fn refuse_scan(&self, command: &str) -> Result<()> {
-        match scan::stops(command, &self.folder, &self.settings()) {
+        let why = scan::stops(command, &self.folder, &self.settings());
+        match why.or_else(|| guard::stops(&self.root, command)) {
             Some(why) => bail!(why),
             None => Ok(()),
         }

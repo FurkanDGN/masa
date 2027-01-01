@@ -103,7 +103,8 @@ Listelerin ne kadar bekleyince açılacağını Ayarlar'dan seçersin. Satıra s
 - **Soru soran komut:** Kurulum gibi soru soran komutları ajan kendisi cevaplar.
 - **Büyük tarama engeli:** Bütün diski ya da bütün bir tabloyu okuyacak komut başlamadan durur. Sınırı Ayarlar'dan seçersin.
 - **Skill ve MCP:** Hepsi üç ajana da açıktır. Ajan baştan hepsini yüklenmez, gerekeni arayıp açar.
-- **Konuşma biçimi:** Seninle nasıl konuşulacağını `~/Library/Application Support/masa/konusma.md` dosyasına yaz; üç ajana da her mesajda hatırlatılır.
+- **Konuşma biçimi:** Seninle nasıl konuşulacağını `~/Library/Application Support/masa/konusma.md` dosyasına yaz; üç ajana da her mesajda hatırlatılır. Her işte geçerli kurallarını aynı yerdeki `kurallar.md` dosyasına yaz.
+- **Kendi bekçin:** Claude Code'da komutlardan önce çalışan denetim programını `bekci` adıyla aynı klasöre koy; üç ajanın komutlarını da denetler.
 - **Ortak hafıza:** Notların [Beyin](https://github.com/avenoxai/avenoxbeyin)'den gelir, üç ajan da aynı notları görür.
 - **Sunucu alarmları:** Alertmanager'daki alarmı haber verir, nedenini yalnız okuyarak araştırır.
 - **Ekler:** Resim ve dosyayı yapıştır, sürükle ya da ⌘U ile ekle.

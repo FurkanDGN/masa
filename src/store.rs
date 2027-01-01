@@ -89,7 +89,16 @@ pub struct Store {
 
 /// How the user wants to be spoken to, in their own words.
 pub fn manners(root: &Path) -> Option<String> {
-    let text = fs::read_to_string(root.join("konusma.md")).ok()?;
+    own_words(&root.join("konusma.md"))
+}
+
+/// What the user wants to hold in every job.
+pub fn rules(root: &Path) -> Option<String> {
+    own_words(&root.join("kurallar.md"))
+}
+
+fn own_words(file: &Path) -> Option<String> {
+    let text = fs::read_to_string(file).ok()?;
     Some(text.trim().to_string()).filter(|text| !text.is_empty())
 }
 
