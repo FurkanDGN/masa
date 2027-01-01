@@ -89,7 +89,7 @@ impl Talk {
                 Ok(())
             })
         };
-        let mut child = shell.spawn()?;
+        let mut child = crate::alone(|| shell.spawn())?;
         // Its copies of the terminal would keep the reading below from ending.
         drop(shell);
         let group = Group(child.id() as i32);

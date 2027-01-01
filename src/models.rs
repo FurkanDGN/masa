@@ -38,7 +38,7 @@ async fn ask(agents: &Agents, provider: Provider) -> Result<Vec<Model>> {
         }
         Provider::Gemini => {
             let mut command = command;
-            let output = command.arg("models").stdin(Stdio::null()).output().await?;
+            let output = crate::output(command.arg("models").stdin(Stdio::null())).await?;
             Ok(gemini(&String::from_utf8_lossy(&output.stdout)))
         }
     }

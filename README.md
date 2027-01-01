@@ -98,6 +98,7 @@ Listelerin ne kadar bekleyince açılacağını Ayarlar'dan seçersin. Satıra s
 ### Ayrıca
 
 - **Araya girme:** Ajan çalışırken yazabilirsin. Claude mesajını hemen okur; ChatGPT ve Gemini cevabı bitince.
+- **Devretme:** Biri çalışırken başka ajanı seçip yaz. Çalışan durur, seçtiğin konuşmayı okuyup devam eder.
 - **Uzun komut:** Claude'un 15 saniyeyi geçen komutu arka plana geçer. Süreyi değiştirebilir ya da kapatabilirsin.
 - **Soru soran komut:** Kurulum gibi soru soran komutları ajan kendisi cevaplar.
 - **Büyük tarama engeli:** Bütün diski ya da bütün bir tabloyu okuyacak komut başlamadan durur. Sınırı Ayarlar'dan seçersin. ChatGPT ve Gemini'nin kendi çalıştırdığı komutlar durdurulmaz, onlara yalnız yapmamaları söylenir.

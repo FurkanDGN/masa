@@ -35,7 +35,20 @@ pub mod watch;
 pub(crate) fn start(
     command: &mut tokio::process::Command,
 ) -> std::io::Result<tokio::process::Child> {
+    alone(|| command.spawn())
+}
+
+pub(crate) fn alone<T>(start: impl FnOnce() -> T) -> T {
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|broken| broken.into_inner());
-    command.spawn()
+    start()
+}
+
+/// Runs to the end and gives what was said. Dropping it stops the program.
+pub(crate) async fn output(
+    command: &mut tokio::process::Command,
+) -> std::io::Result<std::process::Output> {
+    use std::process::Stdio;
+    let piped = command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    start(piped.kill_on_drop(true))?.wait_with_output().await
 }

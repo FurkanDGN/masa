@@ -33,12 +33,9 @@ fn python() -> PathBuf {
 }
 
 async fn run(vault: &Path, args: &[String]) -> Result<Vec<u8>> {
-    let output = Command::new(python())
-        .arg("beyin.py")
-        .args(args)
-        .current_dir(vault)
-        .kill_on_drop(true)
-        .output();
+    let mut command = Command::new(python());
+    command.arg("beyin.py").args(args).current_dir(vault);
+    let output = crate::output(&mut command);
     let output = tokio::time::timeout(Duration::from_secs(20), output)
         .await
         .context(to_user::NOTES_SLOW)?
@@ -137,11 +134,10 @@ pub async fn install() -> Result<PathBuf> {
     if occupied {
         bail!(to_user::NOTES_FOLDER_TAKEN);
     }
-    let supported = Command::new(python())
-        .args(["-c", "import sys; sys.exit(sys.version_info < (3, 11))"])
-        .status()
+    const NEW_ENOUGH: &str = "import sys; sys.exit(sys.version_info < (3, 11))";
+    let supported = crate::output(Command::new(python()).args(["-c", NEW_ENOUGH]))
         .await
-        .is_ok_and(|status| status.success());
+        .is_ok_and(|output| output.status.success());
     if !supported {
         bail!(to_user::PYTHON_NEEDED);
     }
@@ -150,21 +146,15 @@ pub async fn install() -> Result<PathBuf> {
     let zip = temp.path().join("beyin.zip");
     let package = temp.path().join("paket");
     std::fs::write(&zip, download().await?)?;
-    let unpacked = Command::new("/usr/bin/ditto")
-        .arg("-xk")
-        .args([&zip, &package])
-        .status()
-        .await?;
-    let installer = find_installer(&package).filter(|_| unpacked.success());
+    let mut ditto = Command::new("/usr/bin/ditto");
+    let unpacked = crate::output(ditto.arg("-xk").args([&zip, &package])).await?;
+    let installer = find_installer(&package).filter(|_| unpacked.status.success());
     let installer = installer.context(to_user::PACKAGE_UNREADABLE)?;
 
     std::fs::create_dir_all(&vault).context(to_user::NOTES_FOLDER_FAILED)?;
-    let output = Command::new(python())
-        .arg(installer)
-        .arg("--vault")
-        .arg(&vault)
-        .kill_on_drop(true)
-        .output();
+    let mut command = Command::new(python());
+    command.arg(installer).arg("--vault").arg(&vault);
+    let output = crate::output(&mut command);
     let output = tokio::time::timeout(Duration::from_secs(180), output)
         .await
         .context(to_user::INSTALL_TOO_LONG)??;

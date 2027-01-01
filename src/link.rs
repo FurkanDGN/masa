@@ -99,14 +99,10 @@ pub async fn open(path: PathBuf) -> bool {
         false => &[&[], &["-t"], &["-R"]],
     };
     for way in ways {
-        let done = Command::new("/usr/bin/open")
-            .args(*way)
-            .arg(&path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        if done.await.is_ok_and(|status| status.success()) {
+        let mut command = Command::new("/usr/bin/open");
+        command.args(*way).arg(&path).stdin(Stdio::null());
+        let done = crate::output(&mut command).await;
+        if done.is_ok_and(|output| output.status.success()) {
             return true;
         }
     }
