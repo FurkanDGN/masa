@@ -360,6 +360,8 @@ pub struct Workspace {
     being_named: HashSet<String>,
     /// How far down the user is in each answer on the screen.
     places: HashMap<AnswerKey, Place>,
+    /// The job that was open when the agents were last picked by hand.
+    picked_in: Option<String>,
     /// Other jobs that wait for the user, oldest first.
     toasts: Vec<aside::Toast>,
     reply_box: Entity<InputState>,
@@ -565,6 +567,7 @@ impl Workspace {
             open_steps: HashSet::new(),
             being_named: HashSet::new(),
             places: HashMap::new(),
+            picked_in: None,
             toasts: Vec::new(),
             reply_box,
             peeking: None,
@@ -2129,6 +2132,7 @@ impl Workspace {
             targets.push(provider);
             targets.sort();
         }
+        self.picked_in = self.selected.clone();
         self.save_settings(cx);
         cx.notify();
     }
@@ -2159,11 +2163,46 @@ impl Workspace {
         targets: Vec<Provider>,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.hands_over(&targets) {
+            return self.hand_over(prompt, label, targets, cx);
+        }
         if self.selected_job().is_some_and(Job::is_running) {
             self.say_meanwhile(prompt, cx);
             return true;
         }
         self.ask(self.selected.clone(), prompt, label, targets, cx)
+    }
+
+    /// The agents were changed here while another one works. The choice is shared by all jobs,
+    /// so one made elsewhere must not stop anybody.
+    fn hands_over(&self, targets: &[Provider]) -> bool {
+        let Some(job) = self.selected_job().filter(|job| job.is_running()) else {
+            return false;
+        };
+        let answers = job.turns.iter().flat_map(|turn| &turn.answers);
+        let mut working = answers.filter(|a| a.status == AnswerStatus::Running);
+        self.picked_in.as_ref() == Some(&job.id)
+            && !targets.is_empty()
+            && working.all(|a| !targets.contains(&a.provider))
+    }
+
+    fn hand_over(
+        &mut self,
+        prompt: String,
+        label: Option<String>,
+        targets: Vec<Provider>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let job = self.selected.clone();
+        // Without the agent, asking only says so; nobody is stopped for that.
+        if targets.iter().any(|agent| !self.has_agent(*agent)) {
+            return self.ask(job, prompt, label, targets, cx);
+        }
+        let waiting = job.as_ref().and_then(|id| self.job_mut(id));
+        let mut said = waiting.map_or_else(Vec::new, |job| std::mem::take(&mut job.queue));
+        said.push(prompt);
+        self.stop(to_user::HANDED_OVER, cx);
+        self.ask(job, attach::merge(&said), label, targets, cx)
     }
 
     /// `job` is where the question goes; a new one without it.
@@ -2852,9 +2891,8 @@ impl Workspace {
         let server = name.clone();
         let work = self.backend.runtime.spawn(async move {
             login::sign_in(&root, &server, &url, |page| {
-                std::process::Command::new("/usr/bin/open")
-                    .arg(page)
-                    .status()?;
+                let mut open = std::process::Command::new("/usr/bin/open");
+                crate::alone(|| open.arg(page).spawn())?.wait()?;
                 Ok(())
             })
             .await

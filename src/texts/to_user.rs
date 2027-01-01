@@ -339,8 +339,18 @@ pub fn from_your_notes(files: &str) -> String {
     format!("Notlarından eklendi: {files}")
 }
 
+pub const HANDED_OVER: &str = "iş devredildi";
+
 pub fn stopped_by(what: &str) -> String {
-    format!("{what} ile durduruldu")
+    match what {
+        HANDED_OVER => what.into(),
+        _ => format!("{what} ile durduruldu"),
+    }
+}
+
+pub fn let_go_on(agents: &[Provider]) -> String {
+    let names: Vec<_> = agents.iter().map(|agent| agent.name()).collect();
+    format!("{} devam etsin", names.join(" ve "))
 }
 
 pub fn let_check(checker: Provider) -> String {

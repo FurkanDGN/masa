@@ -163,12 +163,9 @@ pub async fn pictures(root: &Path, files: &[PathBuf]) -> Vec<Picture> {
 
 async fn picture(root: &Path, file: &Path) -> Option<Picture> {
     let bytes = fs::read(file).ok()?;
-    let sides = Command::new("/usr/bin/sips")
-        .args(["-g", "pixelWidth", "-g", "pixelHeight"])
-        .arg(file)
-        .output()
-        .await
-        .ok()?;
+    let mut sips = Command::new("/usr/bin/sips");
+    sips.args(["-g", "pixelWidth", "-g", "pixelHeight"]);
+    let sides = crate::output(sips.arg(file)).await.ok()?;
     let sides = String::from_utf8_lossy(&sides.stdout).into_owned();
     let sides = sides
         .split_whitespace()
@@ -190,13 +187,8 @@ async fn picture(root: &Path, file: &Path) -> Option<Picture> {
     if side > LARGEST_SIDE {
         sips.args(["-Z", &LARGEST_SIDE.to_string()]);
     }
-    let made = sips
-        .arg(file)
-        .arg("--out")
-        .arg(&small)
-        .output()
-        .await
-        .ok()?;
+    let made = crate::output(sips.arg(file).arg("--out").arg(&small));
+    let made = made.await.ok()?;
     (made.status.success() && small.exists()).then_some(Picture {
         file: small,
         kind: "image/jpeg",

@@ -2884,7 +2884,8 @@ impl Workspace {
                 })
         });
         let targets: Vec<_> = targets.collect();
-        let action = if busy {
+        let over = !empty && self.hands_over(&self.settings.targets);
+        let action = if busy && !over {
             Button::new("stop")
                 .small()
                 .label(to_user::STOP)
@@ -2894,7 +2895,10 @@ impl Workspace {
             Button::new("send")
                 .primary()
                 .small()
-                .label(to_user::SEND)
+                .label(match over {
+                    true => to_user::let_go_on(&self.settings.targets),
+                    false => to_user::SEND.into(),
+                })
                 .tooltip("Enter")
                 .disabled(empty)
                 .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))

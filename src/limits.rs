@@ -62,7 +62,7 @@ async fn ask(agents: &Agents, provider: Provider) -> Result<Vec<Limit>> {
             Ok(chatgpt(&answer.await?))
         }
         Provider::Gemini => {
-            let output = command.arg("usage").stdin(Stdio::null()).output().await?;
+            let output = crate::output(command.arg("usage").stdin(Stdio::null())).await?;
             Ok(gemini(&String::from_utf8_lossy(&output.stdout)))
         }
     }

@@ -49,13 +49,12 @@ pub async fn ringing(root: &Path) -> Result<Option<Vec<Alarm>>> {
         .komut
         .split_first()
         .context(to_user::ALARM_FILE_EMPTY)?;
-    let output = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .args(args)
         .env("PATH", crate::agents::search_path())
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    let output = tokio::time::timeout(LIMIT, output)
+        .stdin(Stdio::null());
+    let output = tokio::time::timeout(LIMIT, crate::output(&mut command))
         .await
         .context(to_user::NO_REPLY_IN_TIME)??;
     if !output.status.success() {

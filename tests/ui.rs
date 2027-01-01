@@ -54,6 +54,12 @@ fn open<'a>(
     });
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
+    for _ in 0..200 {
+        if dir.path().join("kapi.sock").exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
     (
         World {
             _dir: dir,
@@ -983,6 +989,42 @@ fn stopping_sends_what_was_waiting(cx: &mut TestAppContext) {
         assert_eq!(job.turns.len(), 1);
         assert_eq!(job.turns[0].answers[0].steps[0].what, "dur, şunu yap");
         assert!(job.is_running());
+        w.stop("Esc", cx);
+    });
+}
+
+#[gpui_kit::test]
+fn another_agent_takes_over_only_when_picked_in_this_job(cx: &mut TestAppContext) {
+    let (_world, workspace, cx) = open(cx, HANGS, &[Provider::Chatgpt, Provider::Gemini]);
+    let gemini = vec![Provider::Gemini];
+    workspace.update(cx, |w, cx| {
+        assert!(w.send("ilk".into(), vec![Provider::Chatgpt], cx));
+        assert!(w.send("bunu da yap".into(), gemini.clone(), cx));
+        assert_eq!(
+            w.jobs()[0].turns.len(),
+            1,
+            "burada seçilmeyen ajan kimseyi durdurmaz"
+        );
+        assert_eq!(w.jobs()[0].queue, ["bunu da yap"]);
+
+        w.toggle_target(Provider::Claude, cx);
+        assert!(!w.send("claude devam et".into(), vec![Provider::Claude], cx));
+        assert!(
+            w.jobs()[0].is_running(),
+            "kurulu olmayan ajan için kimse durmaz"
+        );
+
+        w.toggle_target(Provider::Gemini, cx);
+        assert!(w.send("gemini sen devam et".into(), gemini.clone(), cx));
+        let job = &w.jobs()[0];
+        assert_eq!(job.turns[0].answers[0].status, AnswerStatus::Stopped);
+        assert_eq!(job.turns[1].prompt, "bunu da yap\n\ngemini sen devam et");
+        assert_eq!(job.turns[1].answers[0].provider, Provider::Gemini);
+        assert!(job.queue.is_empty());
+
+        assert!(w.send("bir de bu".into(), gemini, cx));
+        assert_eq!(w.jobs()[0].turns.len(), 2, "çalışana yazmak devretmez");
+        w.stop("Esc", cx);
         w.stop("Esc", cx);
     });
 }
