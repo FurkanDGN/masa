@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
+    io::Write as _,
+    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -141,6 +143,28 @@ impl Agents {
         Ok(link)
     }
 
+    /// Found before the real ones, these tell the agent where its command does run. A bare
+    /// refusal from the system makes it give up.
+    fn closed_tools(&self) -> Result<PathBuf> {
+        let folder = self.root.join(CLOSED);
+        fs::create_dir_all(&folder)?;
+        for tool in NETWORK_TOOLS {
+            let name = tool.rsplit('/').next().unwrap_or(tool);
+            let said = to_model::closed_here(name);
+            let script = format!("#!/bin/sh\ncat >&2 <<'SON'\n{said}\nSON\nexit 126\n");
+            let path = folder.join(name);
+            if fs::read_to_string(&path).is_ok_and(|now| now == script) {
+                continue;
+            }
+            // Another job may be starting one right now.
+            let mut new = tempfile::NamedTempFile::new_in(&folder)?;
+            new.write_all(script.as_bytes())?;
+            fs::set_permissions(new.path(), fs::Permissions::from_mode(0o755))?;
+            new.persist(&path)?;
+        }
+        Ok(folder)
+    }
+
     fn door_env(&self, request: &Request) -> Value {
         json!({
             "MASA_HOME": self.root,
@@ -162,9 +186,13 @@ impl Agents {
             Provider::Chatgpt => self.codex(program, request, pictures),
             Provider::Gemini => self.agy(program, request)?,
         };
+        let path = match request.provider {
+            Provider::Gemini => format!("{}:{}", self.closed_tools()?.display(), search_path()),
+            _ => search_path(),
+        };
         command
             .current_dir(&request.folder)
-            .env("PATH", search_path())
+            .env("PATH", path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -836,6 +864,8 @@ fn session(id: &Value) -> Vec<Event> {
 /// Name of the link through which Masa is started as Claude's shell.
 pub const SHELL: &str = "kabuk";
 
+const CLOSED: &str = "kapali";
+
 /// Longest input or output kept for each step.
 const KEPT: usize = 4000;
 
@@ -976,8 +1006,15 @@ pub fn search_path() -> String {
         .map(|dir| home.join(dir).display().to_string())
         .collect();
     dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(String::from));
-    dirs.push(std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin:/usr/sbin:/sbin".into()));
+    let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin:/usr/sbin:/sbin".into());
+    dirs.extend(without_closed(&path).map(String::from));
     dirs.join(":")
+}
+
+/// The door is started by the agent and must find the real programs.
+fn without_closed(path: &str) -> impl Iterator<Item = &str> {
+    path.split(':')
+        .filter(|dir| !Path::new(dir).ends_with(CLOSED))
 }
 
 fn locate(provider: Provider) -> Option<PathBuf> {
@@ -995,6 +1032,31 @@ fn locate(provider: Provider) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_closed_program_tells_gemini_the_way() {
+        let root = tempfile::tempdir().unwrap();
+        let agents = Agents {
+            programs: BTreeMap::new(),
+            root: root.path().join("kök klasör"),
+            door: "masa".into(),
+        };
+        let closed = agents.closed_tools().unwrap();
+        let path = format!("{}:/usr/bin:/bin", closed.display());
+        let run = |line: &str| {
+            let mut git = std::process::Command::new("/bin/sh");
+            let git = git.args(["-c", line]).env("PATH", &path);
+            let said = crate::alone(|| git.output()).unwrap().stderr;
+            String::from_utf8(said).unwrap()
+        };
+        assert!(run("curl -s https://x.invalid").contains(&to_model::closed_here("curl")));
+        let fetch = run("GIT_CONFIG_GLOBAL=/dev/null git ls-remote git@x.invalid:a/b.git");
+        assert!(fetch.contains(&to_model::closed_here("ssh")), "{fetch}");
+        assert_eq!(
+            without_closed(&path).collect::<Vec<_>>(),
+            ["/usr/bin", "/bin"]
+        );
+    }
 
     #[test]
     fn only_masa_is_given_to_the_agents() {

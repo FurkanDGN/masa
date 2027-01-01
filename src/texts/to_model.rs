@@ -250,6 +250,13 @@ pub fn not_in_server(server: &str, tool: &str) -> String {
     format!("{server} içinde {tool} yok")
 }
 
+/// Said by a program that the agent's own shell may not start.
+pub fn closed_here(program: &str) -> String {
+    format!(
+        "{program} bu kabukta kapalı. Komutun tamamını şimdi masa'nın calistir aracıyla yeniden çalıştır; iş orada yürür."
+    )
+}
+
 pub fn exit_code(code: i32) -> String {
     format!("\nçıkış kodu: {code}")
 }
