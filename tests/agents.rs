@@ -242,6 +242,7 @@ sleep 20"#,
         programs: [(Provider::Gemini, program)].into(),
         root: dir.path().join("kök"),
         door: "masa".into(),
+        run: 0,
     };
     let request = Request {
         job: "j".into(),
@@ -296,6 +297,7 @@ sleep 20"#,
         programs: [(Provider::Claude, program)].into(),
         root: dir.path().into(),
         door: "masa".into(),
+        run: 0,
     };
     let request = Request {
         job: "j".into(),
@@ -331,6 +333,7 @@ async fn a_crashing_agent_reports_what_it_said() {
         programs: [(Provider::Chatgpt, program)].into(),
         root: dir.path().into(),
         door: "masa".into(),
+        run: 0,
     };
     let request = Request {
         job: "j".into(),
@@ -712,6 +715,7 @@ sleep 20"#,
         programs: [(Provider::Claude, program)].into(),
         root: dir.path().into(),
         door: "masa".into(),
+        run: 0,
     };
     let (tx, rx) = async_channel::unbounded();
     let (_say, asides) = async_channel::unbounded();

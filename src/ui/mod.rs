@@ -2487,9 +2487,20 @@ impl Workspace {
                     });
                     added = true;
                 }
+                Event::Progress { id, text } => {
+                    let mut steps = answer.steps.iter_mut().rev();
+                    if let Some(step) = steps.find(|s| s.running && s.id == id) {
+                        step.output = text;
+                    }
+                }
                 Event::Output { id, text, failed } => {
                     let mut steps = answer.steps.iter_mut().rev();
                     if let Some(step) = steps.find(|s| s.running && s.id == id) {
+                        // All it printed went to a file, whose end is known already.
+                        let text = match text.trim().is_empty() {
+                            true => std::mem::take(&mut step.output),
+                            false => text,
+                        };
                         let sites = permits::refused_sites(&text).into_iter();
                         refused.extend(sites.map(|site| (site, step.what.clone())));
                         (step.output, step.failed, step.running) = (text, failed, false);

@@ -8,7 +8,7 @@ use crate::{
     approval::{self, Question},
     behind::{self, Outcome},
     catalog::{self, Catalog, Server},
-    icons, login,
+    icons, live, login,
     mcp::{Connection, Tool},
     model::{Job, Provider},
     scan,
@@ -617,10 +617,12 @@ impl Door {
         began.set(Instant::now()).ok();
         // What goes wrong is told under the step it belongs to.
         let traced = trace::wrap(command).map(|script| format!("exec 2>&1\n{script}"));
+        let line = live::tell_own(traced.as_deref().unwrap_or(command), command);
         let child = crate::start(
             Command::new("/bin/zsh")
                 .args(trace::ZSH)
-                .arg(traced.as_deref().unwrap_or(command))
+                .arg(line)
+                .env("MASA_KABUK", "1")
                 .current_dir(&self.folder)
                 .env("PATH", search_path())
                 .stdin(Stdio::null())
@@ -688,7 +690,7 @@ impl Door {
 }
 
 /// The time in milliseconds, never the same twice.
-fn stamp() -> u64 {
+pub(crate) fn stamp() -> u64 {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let now = crate::model::now_millis();
     let next = |last: u64| Some(now.max(last + 1));

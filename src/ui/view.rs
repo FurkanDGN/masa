@@ -175,6 +175,7 @@ fn command_view(id: String, command: &str, cx: &App) -> SelectableText {
             Ink::Name => theme.cyan,
             Ink::Word => theme.magenta,
             Ink::Text => theme.yellow,
+            Ink::Set => theme.muted_foreground,
             Ink::Remark => theme.muted_foreground,
         };
         (range, HighlightStyle::color(color))
@@ -332,7 +333,9 @@ fn said(id: &str, text: &str, hint: Option<&'static str>, cx: &App) -> AnyElemen
         .bg(cx.theme().foreground.opacity(0.1))
         .gap_2()
         .when(!text.is_empty(), |this| {
-            this.child(words(format!("words-{id}"), text.to_string()))
+            let text = words(format!("words-{id}"), text.to_string());
+            let text = v_flex().max_h(px(120.)).child(text);
+            this.child(inner_scroll(SharedString::from(format!("said-{id}")), text))
         })
         .children(attachments(id, &files, cx))
         .children(hint.map(|hint| {
@@ -1642,7 +1645,21 @@ impl Workspace {
                 let whole = inner_scroll(SharedString::from(format!("whole-{id}-{ix}")), whole);
                 div().ml_6().my_1().child(whole.on(ground, radius))
             });
-            v_flex().w_full().child(line).children(whole)
+            let last = step
+                .output
+                .lines()
+                .rev()
+                .find(|line| !line.trim().is_empty());
+            let last = last.filter(|_| step.running && !open).map(|last| {
+                div()
+                    .ml_6()
+                    .truncate()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_xs()
+                    .text_color(muted)
+                    .child(last.trim().to_string())
+            });
+            v_flex().w_full().child(line).children(last).children(whole)
         });
         v_flex()
             .w_full()
@@ -2928,6 +2945,24 @@ impl Workspace {
                 .disabled(empty)
                 .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
         };
+        let waiting: Vec<_> = self
+            .selected_job()
+            .into_iter()
+            .flat_map(|job| {
+                let hint = match self.is_heard(&job.id) {
+                    true => to_user::SOON_READ,
+                    false => to_user::WAITS_ITS_TURN,
+                };
+                job.queue.iter().map(move |text| (text, hint))
+            })
+            .enumerate()
+            .map(|(ix, (text, hint))| said(&format!("waiting-{ix}"), text, Some(hint), cx))
+            .collect();
+        // However much was said, the answer above stays in sight.
+        let waiting = (!waiting.is_empty()).then(|| {
+            let waiting = v_flex().w_full().gap_2().max_h(px(240.)).children(waiting);
+            inner_scroll("waiting", waiting.debug_selector(|| "waiting".into()))
+        });
         v_flex()
             .w_full()
             .max_w(px(868.))
@@ -2936,22 +2971,7 @@ impl Workspace {
             .px_6()
             .py_5()
             .gap_2()
-            .children(
-                self.selected_job()
-                    .into_iter()
-                    .flat_map(|job| {
-                        let hint = match self.is_heard(&job.id) {
-                            true => to_user::SOON_READ,
-                            false => to_user::WAITS_ITS_TURN,
-                        };
-                        let waiting = job.queue.iter();
-                        waiting.map(move |text| (text.clone(), hint))
-                    })
-                    .enumerate()
-                    .map(|(ix, (text, hint))| {
-                        said(&format!("waiting-{ix}"), &text, Some(hint), cx)
-                    }),
-            )
+            .children(waiting)
             .children(watches)
             .children(limits)
             .when_some(self.notice.clone(), |this, notice| {
