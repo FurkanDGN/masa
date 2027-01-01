@@ -2,7 +2,7 @@ use super::scroll::{inner_scroll, page_scrolls};
 use super::*;
 use crate::attach;
 use crate::model::Tool;
-use crate::shown::{self, Side};
+use crate::shown::{self, Lines, Side};
 use crate::texts::to_user;
 use crate::trace::{self, End, Ink, Ran};
 use crate::{catalog::fold, shelf::Sort};
@@ -205,7 +205,7 @@ fn output_view(id: String, output: &str) -> Div {
 }
 
 /// The file and what became of its lines.
-fn written_view(id: &str, detail: &str, cx: &App) -> Div {
+fn written_view(id: &str, detail: &str, running: bool, cx: &App) -> Div {
     let theme = cx.theme();
     let name = |file: &str| {
         let file = words(format!("file-{id}"), to_user::path(file));
@@ -213,7 +213,12 @@ fn written_view(id: &str, detail: &str, cx: &App) -> Div {
     };
     let Some((file, blocks)) = shown::change(detail) else {
         let (file, text) = detail.split_once("\n\n").unwrap_or((detail, ""));
-        let text = (!text.is_empty()).then(|| words(format!("text-{id}"), text.to_string()));
+        let text = match text {
+            "" if running => None,
+            "" => Some(to_user::CHANGE_NOT_KNOWN),
+            text => Some(text),
+        };
+        let text = text.map(|text| words(format!("text-{id}"), text.to_string()));
         return v_flex().gap_2().child(name(file)).children(text);
     };
     let blocks = blocks.into_iter().enumerate().map(|(ix, (side, text))| {
@@ -237,6 +242,23 @@ fn written_view(id: &str, detail: &str, cx: &App) -> Div {
     });
     let blocks = v_flex().w_full().children(blocks);
     v_flex().gap_2().child(name(file)).child(blocks)
+}
+
+/// How much of a file was written, beside its name.
+fn lines_view(lines: Lines, cx: &App) -> Div {
+    let side = |sign: &str, count: usize, color: Hsla| {
+        let text = format!("{sign}{count}");
+        (count > 0).then(|| div().text_color(color).child(text))
+    };
+    let row = h_flex().flex_shrink_0().gap_1().text_xs();
+    match lines {
+        Lines::Changed { new, gone } => row
+            .children(side("+", new, provider_color(Provider::Chatgpt)))
+            .children(side("−", gone, cx.theme().danger)),
+        Lines::Whole(count) => row
+            .text_color(cx.theme().muted_foreground)
+            .child(to_user::lines(count)),
+    }
 }
 
 /// Every command of a chain with how it went, and what it gave below it.
@@ -1550,11 +1572,14 @@ impl Workspace {
                 .when(step.running, |this| this.text_color(cx.theme().foreground))
                 .hover(|this| this.text_color(cx.theme().foreground))
                 .child(mark)
-                .child(div().flex_1().min_w_0().truncate().child(to_user::step(
-                    tool,
-                    &step.what,
-                    step.running,
-                )))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .when(step.lines().is_none(), |this| this.flex_1())
+                        .child(to_user::step(tool, &step.what, step.running)),
+                )
+                .children(step.lines().map(|lines| lines_view(lines, cx)))
                 .when(step.behind, |this| {
                     let color = cx.theme().warning;
                     this.child(
@@ -1588,7 +1613,7 @@ impl Workspace {
                 let detail = match step.is_command() {
                     true => command_view(detail, &step.detail, cx).into_any_element(),
                     false if tool == Tool::Write => {
-                        written_view(&detail, &step.detail, cx).into_any_element()
+                        written_view(&detail, &step.detail, step.running, cx).into_any_element()
                     }
                     false => words(detail, step.detail.clone()).into_any_element(),
                 };

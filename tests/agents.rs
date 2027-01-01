@@ -157,6 +157,58 @@ fn reads_gemini() {
     assert_eq!(read(Provider::Gemini, lines), expected);
 }
 
+/// Gemini's output names the file only; its own record has the lines.
+#[tokio::test]
+async fn gemini_tells_what_it_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("agy");
+    script(
+        &program,
+        r#"logs="$HOME/.gemini/antigravity-cli/brain/c1/.system_generated/logs"; mkdir -p "$logs"
+step() { echo "{\"event\":\"step_update\",\"step_update\":{\"step_index\":$1,\"state\":\"$2\",\"step_type\":\"tool\",\"tool_info\":{\"name\":\"$3\",\"parameters\":{\"Path\":\"/a/$4\"}}}}"; }
+echo '{"event":"init","conversation_id":"c1","init":{}}'
+printf '%s\n' '{"step_index":1,"tool_calls":[{"name":"edit_file","args":{"Path":"/a/b.txt","Target":"armut","Replacement":"muz"}},{"name":"write_file","args":{"Path":"/a/c.txt","Content":"bir\niki\n"}}]}' > "$logs/transcript_full.jsonl"
+step 2 ACTIVE edit_file b.txt; step 2 DONE edit_file b.txt
+step 3 ACTIVE write_file c.txt; step 3 DONE write_file c.txt
+step 5 ACTIVE write_file d.txt; step 5 DONE write_file d.txt
+echo '{"step_index":4,"tool_calls":[{"name":"write_file","args":{"Path":"/a/d.txt","Content":"son"}}]}' >> "$logs/transcript_full.jsonl"
+echo '{"event":"result","result":{"status":"SUCCESS"}}'"#,
+    );
+    let agents = Agents {
+        programs: [(Provider::Gemini, program)].into(),
+        root: dir.path().join("kök"),
+        door: "masa".into(),
+    };
+    let request = Request {
+        job: "j".into(),
+        provider: Provider::Gemini,
+        model: String::new(),
+        session: None,
+        system: "s".into(),
+        prompt: "soru".into(),
+        files: vec![],
+        folder: dir.path().join("is"),
+        reads: false,
+        patience: None,
+    };
+    let (tx, rx) = async_channel::unbounded();
+    agents::run(agents, request, async_channel::unbounded().1, tx).await;
+    let mut told = Vec::new();
+    while let Ok(event) = rx.recv().await {
+        match event {
+            Event::Detail { id, detail } => told.push((id, detail)),
+            Event::Failed(error) => panic!("{error}"),
+            _ => {}
+        }
+    }
+    let expected = [
+        ("2", "/a/b.txt\n\n- armut\n+ muz"),
+        ("3", "/a/c.txt\n\nbir\niki"),
+        ("5", "/a/d.txt\n\nson"),
+    ];
+    assert_eq!(told, expected.map(|(id, text)| (id.into(), text.into())));
+}
+
 fn script(path: &Path, body: &str) {
     fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();

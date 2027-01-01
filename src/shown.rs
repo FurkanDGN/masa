@@ -52,6 +52,26 @@ pub fn change(detail: &str) -> Option<(&str, Vec<(Side, String)>)> {
     Some((file, blocks))
 }
 
+/// How many lines of a file a step wrote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lines {
+    Changed { new: usize, gone: usize },
+    Whole(usize),
+}
+
+pub fn lines(detail: &str) -> Option<Lines> {
+    let Some((_, blocks)) = change(detail) else {
+        let (_, text) = detail.split_once("\n\n")?;
+        return Some(Lines::Whole(text.lines().count()));
+    };
+    let count = |side: Side| {
+        let blocks = blocks.iter().filter(|(of, _)| *of == side);
+        blocks.map(|(_, text)| text.split('\n').count()).sum()
+    };
+    let (new, gone) = (count(Side::New), count(Side::Gone));
+    Some(Lines::Changed { new, gone })
+}
+
 fn compare<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<(Side, &'a str)> {
     let mut told = Vec::new();
     if old.len() * new.len() > PAIRS {
@@ -164,6 +184,9 @@ mod tests {
         assert_eq!(change("/a/liste.md\n\n- süt\n- ekmek"), None);
         assert_eq!(change("/a/b.py\n\nprint(1)"), None);
         assert_eq!(change("/a/b.py"), None);
+        assert_eq!(lines(detail), Some(Lines::Changed { new: 1, gone: 1 }));
+        assert_eq!(lines("/a/b.py\n\nbir\n\niki"), Some(Lines::Whole(3)));
+        assert_eq!(lines("/a/b.py"), None);
     }
 
     #[test]
