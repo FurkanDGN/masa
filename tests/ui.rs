@@ -90,6 +90,12 @@ const ASKS: &str = r#"cat > /dev/null
 echo '{"type":"thread.started","thread_id":"t1"}'
 echo '{"type":"item.completed","item":{"type":"agent_message","text":"Alayım mı?\\n```secenek\\nEvet al\\nHayır\\n```"}}'
 echo '{"type":"turn.completed"}'"#;
+/// Gemini keeps its input open, so that it can be spoken to while it works.
+const TALKS: &str = r#"case "$*" in *acp*) ;; *) cat > /dev/null
+echo '{"type":"thread.started","thread_id":"t1"}'
+echo '{"type":"turn.completed"}'; exit;; esac
+read -r hello; read -r open; echo '{"id":2,"result":{"sessionId":"c1"}}'
+read -r question; echo '{"id":10,"result":{"stopReason":"end_turn"}}'; sleep 20"#;
 const FAILS: &str = "exit 1";
 const HANGS: &str = "sleep 30";
 
@@ -627,7 +633,7 @@ fn a_pointer_passing_by_opens_nothing(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn only_the_first_of_several_may_write(cx: &mut TestAppContext) {
     let both = [Provider::Chatgpt, Provider::Gemini];
-    let (_world, workspace, cx) = open(cx, ANSWERS, &both);
+    let (_world, workspace, cx) = open(cx, TALKS, &both);
     let reads = |w: &Workspace, turn: usize| -> Vec<bool> {
         w.jobs()[0].turns[turn]
             .answers

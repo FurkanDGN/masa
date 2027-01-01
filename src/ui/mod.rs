@@ -2487,12 +2487,6 @@ impl Workspace {
                     });
                     added = true;
                 }
-                Event::Detail { id, detail } => {
-                    let mut steps = answer.steps.iter_mut().rev();
-                    if let Some(step) = steps.find(|s| s.id == id) {
-                        (step.detail, step.lines) = (detail, Default::default());
-                    }
-                }
                 Event::Output { id, text, failed } => {
                     let mut steps = answer.steps.iter_mut().rev();
                     if let Some(step) = steps.find(|s| s.running && s.id == id) {
@@ -2715,7 +2709,7 @@ impl Workspace {
         true
     }
 
-    /// Claude hears it while it works; for the others it waits until the answer ends.
+    /// Claude and Gemini hear it while they work; for ChatGPT it waits until the answer ends.
     fn say_meanwhile(&mut self, prompt: String, cx: &mut Context<Self>) {
         let Some(job) = self.selected.clone().and_then(|id| self.job_mut(&id)) else {
             return;
@@ -2732,14 +2726,14 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Whether the agent at work can be spoken to: Claude, and nobody beside it.
+    /// Whether the agent at work can be spoken to: not ChatGPT, and nobody beside it.
     fn is_heard(&self, id: &str) -> bool {
         let last = self.job(id).and_then(|job| job.turns.last());
         let answers = last.into_iter().flat_map(|turn| &turn.answers);
         let mut working = answers.filter(|a| a.status == AnswerStatus::Running);
         working
             .next()
-            .is_some_and(|a| a.provider == Provider::Claude)
+            .is_some_and(|a| a.provider != Provider::Chatgpt)
             && working.next().is_none()
     }
 

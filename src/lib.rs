@@ -10,6 +10,7 @@ pub mod catalog;
 pub mod door;
 pub mod figure;
 pub mod follow;
+pub mod gemini;
 pub mod icons;
 pub mod island;
 pub mod limits;

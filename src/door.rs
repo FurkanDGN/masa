@@ -205,7 +205,7 @@ impl Door {
                 let input = &params["arguments"];
                 let result = match name {
                     "calistir" | "cagir"
-                        if input["soruyor"] != true && self.agent == Provider::Claude.name() =>
+                        if input["soruyor"] != true && self.agent != Provider::Chatgpt.name() =>
                     {
                         self.call_or_leave(name, input).await
                     }

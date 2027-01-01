@@ -479,7 +479,7 @@ pub const RUNS_BEHIND: &str = "arka planda sürüyor";
 pub const RAN_BEHIND: &str = "arka planda bitti";
 pub const WAITS_FOR_COMMAND: &str = "arkadaki komutu bekliyor";
 pub const WAITS_ITS_TURN: &str = "Cevap bitince gidecek. Esc hemen gönderir.";
-pub const SOON_READ: &str = "Claude birazdan okuyacak.";
+pub const SOON_READ: &str = "Birazdan okuyacak.";
 pub fn typed(text: &str) -> String {
     match text {
         "" => "Komutu dinledi".into(),
@@ -543,7 +543,7 @@ pub fn rows(count: u64) -> String {
 pub const TO_BACKGROUND: &str = "Uzun komut arkaya geçsin";
 pub fn about_background(on: bool) -> &'static str {
     match on {
-        true => "Claude komutu beklemez, bitince sonucuna döner.",
+        true => "Claude ve Gemini komutu beklemez, bitince sonucuna döner.",
         false => "Şu an yalnız sen yazınca arkaya geçiyor.",
     }
 }
