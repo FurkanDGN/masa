@@ -41,6 +41,18 @@ pub fn system(provider: Provider, stop_disk_scans: bool) -> String {
     format!("{SYSTEM_PROMPT}{told}")
 }
 
+/// The user's own file on how to be spoken to stands before everything else.
+pub fn with_manners(manners: &str, system: &str) -> String {
+    format!(
+        "Kullanıcıyla konuşma kuralları; aşağıdaki her şeyin önünde gelir:\n{manners}\n\n{system}"
+    )
+}
+
+/// Said again with every message, since a long talk wears the rules away.
+pub fn reminded(manners: &str, prompt: &str) -> String {
+    format!("{prompt}\n\n<konusma_kurallari>\n{manners}\n</konusma_kurallari>")
+}
+
 /// How to draw, opened with `ac cizim`.
 pub const DRAWING_GUIDE: &str = include_str!("../../assets/cizim.md");
 

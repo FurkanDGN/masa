@@ -73,7 +73,8 @@ fn open<'a>(
 }
 
 fn settle(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
-    for _ in 0..500 {
+    // macOS looks at a program it has not met before for seconds.
+    for _ in 0..2000 {
         cx.run_until_parked();
         if workspace.read_with(cx, |w, _| w.jobs().iter().all(|j| !j.is_running())) {
             return;
@@ -997,6 +998,30 @@ fn stopping_sends_what_was_waiting(cx: &mut TestAppContext) {
         assert_eq!(job.turns[0].answers[0].steps[0].what, "dur, şunu yap");
         assert!(job.is_running());
         w.stop("Esc", cx);
+    });
+}
+
+#[gpui_kit::test]
+fn how_to_speak_is_told_with_every_message(cx: &mut TestAppContext) {
+    let script = format!(
+        r#"case $PWD in */takip) exit;; esac
+printf '%s\n' "$*" > "$(dirname "$0")/sistem"
+cat > "$(dirname "$0")/soru" < /dev/stdin
+{ANSWERS}"#
+    );
+    let (world, workspace, cx) = open(cx, &script, &[Provider::Chatgpt]);
+    let root = world.store.root().to_path_buf();
+    fs::write(root.join("konusma.md"), "iki cümleyi geçme\n").unwrap();
+    workspace.update(cx, |w, cx| {
+        assert!(w.send("selam".into(), vec![Provider::Chatgpt], cx));
+    });
+    settle(&workspace, cx);
+    for file in ["sistem", "soru"] {
+        let told = fs::read_to_string(root.join(file)).unwrap();
+        assert!(told.contains("iki cümleyi geçme"), "{file}: {told}");
+    }
+    workspace.read_with(cx, |w, _| {
+        assert_eq!(w.jobs()[0].turns[0].prompt, "selam", "sohbette görünmez");
     });
 }
 
