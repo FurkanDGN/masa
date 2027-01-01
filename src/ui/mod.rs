@@ -2375,14 +2375,23 @@ impl Workspace {
             Some(writer) => to_model::reads_beside(writer, &prompt),
             None => prompt,
         };
+        let prompt = with_alarms(prompt, &alarm::known(self.backend.store.root()));
+        let system = to_model::system(provider, self.settings.stop_disk_scans);
+        let (system, prompt) = match crate::store::manners(self.backend.store.root()) {
+            Some(manners) => (
+                to_model::with_manners(&manners, &system),
+                to_model::reminded(&manners, &prompt),
+            ),
+            None => (system, prompt),
+        };
         let request = Request {
             job: job.id.clone(),
             provider,
             model,
             session: job.sessions.get(&provider).map(|s| s.id.clone()),
-            system: to_model::system(provider, self.settings.stop_disk_scans),
+            system,
             files,
-            prompt: with_alarms(prompt, &alarm::known(self.backend.store.root())),
+            prompt,
             folder: self.folder_of(job),
             reads: writer.is_some(),
             patience: self.settings.patience(),

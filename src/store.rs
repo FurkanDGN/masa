@@ -87,6 +87,12 @@ pub struct Store {
     root: PathBuf,
 }
 
+/// How the user wants to be spoken to, in their own words.
+pub fn manners(root: &Path) -> Option<String> {
+    let text = fs::read_to_string(root.join("konusma.md")).ok()?;
+    Some(text.trim().to_string()).filter(|text| !text.is_empty())
+}
+
 impl Store {
     pub fn open(root: PathBuf) -> Result<Self> {
         fs::create_dir_all(root.join("jobs")).with_context(|| to_user::not_opened(&root))?;

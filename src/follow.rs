@@ -488,12 +488,16 @@ pub async fn talk(
     prompt: String,
     events: async_channel::Sender<Event>,
 ) {
+    let system = match crate::store::manners(&agents.root) {
+        Some(manners) => to_model::with_manners(&manners, to_model::HELPER_TALK),
+        None => to_model::HELPER_TALK.into(),
+    };
     let request = Request {
         job: "takip".into(),
         provider,
         model,
         session,
-        system: to_model::HELPER_TALK.into(),
+        system,
         prompt,
         files: Vec::new(),
         folder: agents.root.join("takip"),
