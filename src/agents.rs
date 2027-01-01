@@ -340,7 +340,9 @@ impl Agents {
             .arg(program)
             .args(["--no-server", "--disable-slash-commands"])
             .args(["--output-format", "stream-json"])
-            .env("HOME", &home);
+            .env("HOME", &home)
+            // That home has no keychain, and macOS would offer to reset the user's own.
+            .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
         if !request.model.is_empty() {
             command.args(["--model", &request.model]);
         }
