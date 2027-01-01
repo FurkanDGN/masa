@@ -1,9 +1,10 @@
 #!/bin/zsh
-# Masa'yı derler, ~/Applications'a kurar ve Mac açılınca başlatır.
+# Masa'yı derler, ~/Applications'a (taşındıysa /Applications'a) kurar ve Mac açılınca başlatır.
 set -euo pipefail
 cd "${0:A:h}"
 cargo build --release
 app="$HOME/Applications/Masa.app"
+if [[ -d /Applications/Masa.app ]]; then app=/Applications/Masa.app; fi
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/Masa.app/Contents/MacOS" "$work/Masa.app/Contents/Resources" "$work/masa.iconset"

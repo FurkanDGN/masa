@@ -134,7 +134,7 @@ cd masa
 ./kur.sh
 ```
 
-Masa'yı derler, `~/Applications/Masa.app` olarak kurar ve Mac açılınca başlatır. Programlardan biri yoksa öbürleri çalışmaya devam eder.
+Masa'yı derler, `~/Applications/Masa.app` olarak kurar ve Mac açılınca başlatır. `/Applications`'a taşırsan sonraki kurulum orayı günceller. Programlardan biri yoksa öbürleri çalışmaya devam eder.
 
 **İlk beş dakika:** ⌘N ile yeni iş aç, ⌘O ile klasörünü seç, alttan ajanını seç, yaz ve Enter'a bas. Ne yapacağını unutursan ⌘G.
 
