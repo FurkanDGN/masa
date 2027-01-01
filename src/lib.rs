@@ -12,6 +12,7 @@ pub mod door;
 pub mod figure;
 pub mod follow;
 pub mod gemini;
+pub mod guard;
 pub mod icons;
 pub mod island;
 pub mod limits;

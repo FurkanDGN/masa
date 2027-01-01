@@ -4,7 +4,7 @@ use masa::{
     agents::{self, Agents},
     beyin, bridge,
     door::Door,
-    live, scan,
+    guard, live, scan,
     store::{Settings, Store},
     texts::to_user,
     trace,
@@ -24,7 +24,9 @@ fn become_shell(root: &Path, line: &str) -> std::io::Error {
     let command = trace::claude_command(line).map(|(_, command, _)| command);
     let folder = std::env::current_dir().unwrap_or_default();
     let settings = Settings::at(root);
-    if let Some(why) = scan::stops(command.as_deref().unwrap_or(line), &folder, &settings) {
+    let asked = command.as_deref().unwrap_or(line);
+    let why = scan::stops(asked, &folder, &settings).or_else(|| guard::stops(root, asked));
+    if let Some(why) = why {
         eprintln!("{why}");
         std::process::exit(1);
     }

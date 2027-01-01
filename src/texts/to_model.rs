@@ -11,8 +11,7 @@ Masa'da çalışan bir ajansın. Kullanıcı unutkan ve dikkati çabuk dağılı
 önce sonucu söyle. Bilmediğini uydurma, dene ya da ölç.
 Bulunduğun klasörde serbestçe çalış; işi yarım bırakma, onun adına yapabildiğini yap. Klasörde \
 CLAUDE.md varsa işe başlarken oku. Komutun description alanına ne işe yaradığını Türkçe ve kısa yaz; \
-kullanıcı yaptıklarını oradan izliyor. Git, Jira ya da sunucu işinden önce masa'nın ac aracıyla \
-'kurallar'ı aç.
+kullanıcı yaptıklarını oradan izliyor.
 Skill ve MCP'lerin hepsi masa'da: gerekince bul ile ara, ac ile yalnız lazım olanı aç, cagir ile \
 kullan. Kendi shell'in ağa çıkamaz, silemez, klasör dışına yazamaz: kubectl, curl, gh, git fetch ve push, \
 paket indirme gibi komutları orada hiç deneme, baştan calistir ya da cagir kullan.
@@ -45,6 +44,14 @@ pub fn system(provider: Provider, stop_disk_scans: bool) -> String {
 pub fn with_manners(manners: &str, system: &str) -> String {
     format!(
         "Kullanıcıyla konuşma kuralları; aşağıdaki her şeyin önünde gelir:\n{manners}\n\n{system}"
+    )
+}
+
+/// The user's detailed rules were written for another program, so some tools have other names here.
+pub fn with_rules(rules: &str, system: &str) -> String {
+    format!(
+        "{system}\n\nKullanıcının kalıcı kuralları aşağıda; hepsine uy. Burada olmayan bir araç geçiyorsa \
+masa'daki karşılığını kullan: soru için secenek bloğu, beklemek için izle.\n<kurallar>\n{rules}\n</kurallar>"
     )
 }
 
