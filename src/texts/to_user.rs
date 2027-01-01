@@ -448,6 +448,12 @@ pub fn step(tool: Tool, what: &str, running: bool) -> String {
     }
 }
 
+pub fn lines(count: usize) -> String {
+    format!("{count} satır")
+}
+
+pub const CHANGE_NOT_KNOWN: &str = "Ne yazdığı kaydedilmemiş.";
+
 /// Many steps in one line, the most common kind first.
 pub fn steps(tools: &[Tool]) -> String {
     let count = |among: &[Tool]| tools.iter().filter(|t| among.contains(t)).count();

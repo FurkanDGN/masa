@@ -1,9 +1,11 @@
 use crate::attach;
+use crate::shown::{self, Lines};
 use crate::texts::to_model;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     path::PathBuf,
+    sync::OnceLock,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -100,9 +102,18 @@ pub struct Step {
     pub id: String,
     #[serde(skip)]
     pub running: bool,
+    /// Counted once, when first shown.
+    #[serde(skip)]
+    pub lines: OnceLock<Option<Lines>>,
 }
 
 impl Step {
+    /// How much of a file it wrote, if that is known.
+    pub fn lines(&self) -> Option<Lines> {
+        let count = || (self.tool == Some(Tool::Write)).then(|| shown::lines(&self.detail));
+        *self.lines.get_or_init(|| count().flatten())
+    }
+
     pub fn said(at: usize, text: String) -> Self {
         Self {
             at,
@@ -114,6 +125,7 @@ impl Step {
             behind: false,
             id: String::new(),
             running: false,
+            lines: OnceLock::new(),
         }
     }
 

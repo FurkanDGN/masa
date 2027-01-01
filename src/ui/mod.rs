@@ -2487,6 +2487,12 @@ impl Workspace {
                     });
                     added = true;
                 }
+                Event::Detail { id, detail } => {
+                    let mut steps = answer.steps.iter_mut().rev();
+                    if let Some(step) = steps.find(|s| s.id == id) {
+                        (step.detail, step.lines) = (detail, Default::default());
+                    }
+                }
                 Event::Output { id, text, failed } => {
                     let mut steps = answer.steps.iter_mut().rev();
                     if let Some(step) = steps.find(|s| s.running && s.id == id) {

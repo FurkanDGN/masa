@@ -45,6 +45,11 @@ pub enum Event {
         what: String,
         detail: String,
     },
+    /// What a step is about, when the agent told it only later.
+    Detail {
+        id: String,
+        detail: String,
+    },
     /// What came out of a step.
     Output {
         id: String,
@@ -163,6 +168,10 @@ impl Agents {
             new.persist(&path)?;
         }
         Ok(folder)
+    }
+
+    fn gemini_home(&self, job: &str) -> PathBuf {
+        self.root.join("gemini").join(job)
     }
 
     fn door_env(&self, request: &Request) -> Value {
@@ -316,7 +325,7 @@ impl Agents {
 
     /// Gemini runs in its own small home, so none of the user's other servers load.
     fn agy(&self, program: &Path, request: &Request) -> Result<Command> {
-        let home = self.root.join("gemini").join(&request.job);
+        let home = self.gemini_home(&request.job);
         let own = home.join(".gemini/antigravity-cli");
         let config = home.join(".gemini/config");
         fs::create_dir_all(&own)?;
@@ -480,6 +489,7 @@ async fn stream(
     });
     let mut lines = BufReader::new(child.stdout.take().context(to_user::NO_OUTPUT)?).lines();
     let mut reader = Reader::new(request.provider);
+    reader.home = agents.gemini_home(&request.job);
     let mut unread: Vec<String> = Vec::new();
     // What Claude is told about commands that finished behind it, until it has read it.
     let mut told: Vec<String> = Vec::new();
@@ -578,6 +588,10 @@ pub struct Reader {
     news: bool,
     /// The answer has ended, but Claude may still speak about the news.
     owes: bool,
+    /// Where Gemini keeps its own record. Its output names a file but not what changed in it.
+    home: PathBuf,
+    record: PathBuf,
+    untold: Vec<u64>,
 }
 
 impl Reader {
@@ -593,6 +607,9 @@ impl Reader {
             limited: None,
             news: false,
             owes: false,
+            home: PathBuf::new(),
+            record: PathBuf::new(),
+            untold: Vec::new(),
         }
     }
 
@@ -800,7 +817,12 @@ impl Reader {
     fn agy(&mut self, line: &Value) -> Vec<Event> {
         let step = &line["step_update"];
         match line["event"].as_str() {
-            Some("init") => session(&line["conversation_id"]),
+            Some("init") => {
+                let id = line["conversation_id"].as_str().unwrap_or_default();
+                let brain = self.home.join(".gemini/antigravity-cli/brain").join(id);
+                self.record = brain.join(".system_generated/logs/transcript_full.jsonl");
+                session(&line["conversation_id"])
+            }
             Some("step_update") if step["step_type"] == "agent_response" => {
                 let index = step["step_index"].as_i64();
                 let text = step["text_delta"].as_str().unwrap_or_default();
@@ -812,9 +834,13 @@ impl Reader {
             }
             Some("step_update") => {
                 let id = step["step_index"].to_string();
-                match step["state"].as_str() {
+                let mut events = match step["state"].as_str() {
                     Some("ACTIVE") if self.step != step["step_index"].as_i64() => {
                         self.step = step["step_index"].as_i64();
+                        let writes = ["write_file", "edit_file"].map(Value::from);
+                        if writes.contains(&step["tool_info"]["name"]) {
+                            self.untold.extend(step["step_index"].as_u64());
+                        }
                         vec![gemini_step(&id, step)]
                     }
                     Some("DONE") if step["step_type"] != "user_input" => vec![Event::Output {
@@ -823,9 +849,15 @@ impl Reader {
                         failed: false,
                     }],
                     _ => vec![],
-                }
+                };
+                events.extend(self.tell_changes());
+                events
             }
-            Some("result") if line["result"]["status"] == "SUCCESS" => vec![Event::Done],
+            Some("result") if line["result"]["status"] == "SUCCESS" => {
+                let mut events = self.tell_changes();
+                events.push(Event::Done);
+                events
+            }
             Some("result") => {
                 let text = line["result"]["error"].as_str();
                 vec![Event::Failed(text.unwrap_or(to_user::GEMINI_FAILED).into())]
@@ -835,11 +867,49 @@ impl Reader {
     }
 }
 
+impl Reader {
+    /// What the files Gemini wrote have become, as far as its record tells by now.
+    fn tell_changes(&mut self) -> Vec<Event> {
+        if self.untold.is_empty() {
+            return vec![];
+        }
+        let record = fs::read_to_string(&self.record).unwrap_or_default();
+        let mut told = Vec::new();
+        self.untold.retain(|index| {
+            let Some(Event::Step { id, detail, .. }) = recorded(&record, *index) else {
+                return true;
+            };
+            told.push(Event::Detail { id, detail });
+            false
+        });
+        told
+    }
+}
+
+/// Gemini plans its calls in one line of the record; they are the steps right after it.
+fn recorded(record: &str, index: u64) -> Option<Event> {
+    let plans = record.lines().rev();
+    let plans = plans.filter(|line| line.contains("\"tool_calls\""));
+    let mut plans = plans.filter_map(|line| serde_json::from_str::<Value>(line).ok());
+    let plan = plans.find(|plan| plan["step_index"].as_u64().is_some_and(|at| at < index))?;
+    let nth = index - plan["step_index"].as_u64()? - 1;
+    let call = plan["tool_calls"].get(nth as usize)?;
+    let info = json!({ "name": call["name"], "parameters": call["args"] });
+    let writes = ["write_file", "edit_file"].map(Value::from);
+    let event = gemini_step(&index.to_string(), &json!({ "tool_info": info }));
+    writes.contains(&call["name"]).then_some(event)
+}
+
 /// Gemini has its own names for the same tools.
 fn gemini_step(id: &str, done: &Value) -> Event {
     let info = &done["tool_info"];
     let input = &info["parameters"];
-    let path = json!({ "file_path": input["Path"] });
+    let path = json!({
+        "file_path": input["Path"],
+        "content": input["Content"],
+        "old_string": input["Target"],
+        "new_string": input["Replacement"],
+    });
     match info["name"].as_str() {
         Some("read_file") => step(id, "Read", &path),
         Some("write_file") => step(id, "Write", &path),
