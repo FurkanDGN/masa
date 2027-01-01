@@ -2,9 +2,11 @@ use masa::{
     agents::{self, Agents, Event, Reader, Request},
     approval, behind,
     door::Door,
+    gemini::Talk,
     model::{Provider, Tool},
+    texts::to_model,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, sync::Arc, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -126,53 +128,115 @@ fn reads_codex() {
     assert_eq!(read(Provider::Chatgpt, lines), expected);
 }
 
+fn hear(talk: &mut Talk, lines: &str) -> Vec<Event> {
+    let lines = lines.lines().map(|l| serde_json::from_str(l).unwrap());
+    lines.flat_map(|line: Value| talk.read(&line)).collect()
+}
+
+fn sent(talk: &mut Talk) -> Vec<Value> {
+    let lines = std::mem::take(&mut talk.outbox).into_iter();
+    lines.map(|l| serde_json::from_str(&l).unwrap()).collect()
+}
+
 #[test]
 fn reads_gemini() {
-    let lines = r#"{"event":"init","conversation_id":"c1","init":{}}
-{"event":"step_update","step_update":{"step_index":0,"state":"DONE","step_type":"user_input"}}
-{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"mer"}}
-{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"haba"}}
-{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_info":{"name":"read_file","parameters":{"Path":"/a/b.rs"}}}}
-{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_info":{"name":"read_file","output":"3 satır"}}}
-{"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":"oldu"}}
-{"event":"result","result":{"status":"SUCCESS"}}"#;
-    let expected = vec![
-        Event::Session("c1".into()),
+    let mut talk = Talk::new(Path::new("/is"), None, "g-1");
+    talk.say("/selam", None);
+    let methods = |lines: &[Value]| {
+        lines
+            .iter()
+            .map(|l| l["method"].to_string())
+            .collect::<String>()
+    };
+    assert_eq!(methods(&sent(&mut talk)), r#""initialize""session/new""#);
+    let opened = hear(
+        &mut talk,
+        r#"{"id":1,"result":{}}
+{"id":2,"result":{"sessionId":"c1"}}"#,
+    );
+    assert_eq!(opened, [Event::Session("c1".into())]);
+    let model = sent(&mut talk);
+    assert_eq!(model[0]["params"]["modelId"], "g-1");
+    assert_eq!(model.len(), 1, "model seçilmeden soru gitmez");
+    hear(&mut talk, r#"{"id":3,"result":{}}"#);
+    assert_eq!(
+        sent(&mut talk)[0]["params"]["prompt"][0]["text"],
+        "\n/selam"
+    );
+
+    let lines = r#"{"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"mer"},"messageId":"step-1"}}}
+{"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"haba"},"messageId":"step-1"}}}
+{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"a","name":"edit_file","rawInput":{"Path":"/a/b.txt","Target":"armut","Replacement":"muz"}}}}
+{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed","rawOutput":{}}}}
+{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"b","name":"run_command","rawInput":{"CommandLine":"ls","toolSummary":"Dosyalara bak"}}}}
+{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"b","status":"completed","rawOutput":{"output":"Duration: 1s\nCommand exited with code 1.\n\nCommand output:\nbir\r\nyok\r\n","exit_code":1}}}}
+{"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"\n\noldu"},"messageId":"step-4"}}}
+{"id":10,"result":{"stopReason":"end_turn"}}"#;
+    let step = |id: &str, tool, what: &str, detail: &str| Event::Step {
+        id: id.into(),
+        tool,
+        what: what.into(),
+        detail: detail.into(),
+    };
+    let output = |id: &str, text: &str, failed| Event::Output {
+        id: id.into(),
+        text: text.into(),
+        failed,
+    };
+    let expected = [
         text("mer"),
         text("haba"),
-        Event::Step {
-            id: "2".into(),
-            tool: Tool::Read,
-            what: "b.rs".into(),
-            detail: "/a/b.rs".into(),
-        },
-        Event::Output {
-            id: "2".into(),
-            text: "3 satır".into(),
-            failed: false,
-        },
+        step("a", Tool::Write, "b.txt", "/a/b.txt\n\n- armut\n+ muz"),
+        output("a", "", false),
+        step("b", Tool::Run, "Dosyalara bak", "ls"),
+        output("b", "bir\nyok", true),
         text("\n\noldu"),
         Event::Done,
     ];
-    assert_eq!(read(Provider::Gemini, lines), expected);
+    assert_eq!(hear(&mut talk, lines), expected);
 }
 
-/// Gemini's output names the file only; its own record has the lines.
+/// The step stays open while Gemini reads what was said, and so does a command behind it.
+#[test]
+fn gemini_is_done_when_everything_is_answered() {
+    let mut talk = Talk::new(Path::new("/is"), Some("c1"), "");
+    talk.say("uzun iş", None);
+    hear(&mut talk, r#"{"id":2,"result":{}}"#);
+    let moved = to_model::moved_behind(7);
+    let moved = json!({ "method": "session/update", "params": { "update": {
+        "sessionUpdate": "tool_call_update", "toolCallId": "a", "status": "completed", "rawOutput": moved,
+    }}});
+    assert_eq!(talk.read(&moved), [Event::Behind("a".into())]);
+    talk.say("dur", Some("dur".into()));
+    let end = |id: u64| json!({ "id": id, "result": { "stopReason": "end_turn" } });
+    assert_eq!(talk.read(&end(10)), [Event::Said("dur".into())]);
+    assert_eq!(talk.read(&end(11)), [], "arkadaki komut bitmedi");
+    talk.doors().clear();
+    talk.say("komut bitti", None);
+    assert_eq!(talk.read(&end(12)), [Event::Done]);
+
+    sent(&mut talk);
+    let asks = json!({ "id": 5, "method": "session/request_permission", "params": {
+        "options": [{ "optionId": "h", "kind": "reject_once" }, { "optionId": "e", "kind": "allow_once" }],
+    }});
+    talk.read(&asks);
+    assert_eq!(sent(&mut talk)[0]["result"]["outcome"]["optionId"], "e");
+}
+
 #[tokio::test]
-async fn gemini_tells_what_it_changed() {
+async fn gemini_hears_what_is_said_while_it_works() {
     let dir = tempfile::tempdir().unwrap();
     let program = dir.path().join("agy");
     script(
         &program,
-        r#"logs="$HOME/.gemini/antigravity-cli/brain/c1/.system_generated/logs"; mkdir -p "$logs"
-step() { echo "{\"event\":\"step_update\",\"step_update\":{\"step_index\":$1,\"state\":\"$2\",\"step_type\":\"tool\",\"tool_info\":{\"name\":\"$3\",\"parameters\":{\"Path\":\"/a/$4\"}}}}"; }
-echo '{"event":"init","conversation_id":"c1","init":{}}'
-printf '%s\n' '{"step_index":1,"tool_calls":[{"name":"edit_file","args":{"Path":"/a/b.txt","Target":"armut","Replacement":"muz"}},{"name":"write_file","args":{"Path":"/a/c.txt","Content":"bir\niki\n"}}]}' > "$logs/transcript_full.jsonl"
-step 2 ACTIVE edit_file b.txt; step 2 DONE edit_file b.txt
-step 3 ACTIVE write_file c.txt; step 3 DONE write_file c.txt
-step 5 ACTIVE write_file d.txt; step 5 DONE write_file d.txt
-echo '{"step_index":4,"tool_calls":[{"name":"write_file","args":{"Path":"/a/d.txt","Content":"son"}}]}' >> "$logs/transcript_full.jsonl"
-echo '{"event":"result","result":{"status":"SUCCESS"}}'"#,
+        r#"read -r hello; read -r open; echo '{"id":2,"result":{"sessionId":"c1"}}'
+read -r question
+echo '{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"a","name":"run_command","rawInput":{"CommandLine":"sleep 90"}}}}'
+read -r aside; case "$aside" in *"kısa kes"*) ;; *) exit 1;; esac
+echo '{"id":10,"result":{"stopReason":"end_turn"}}'
+echo '{"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"tamam"},"messageId":"m"}}}'
+echo '{"id":11,"result":{"stopReason":"end_turn"}}'
+sleep 20"#,
     );
     let agents = Agents {
         programs: [(Provider::Gemini, program)].into(),
@@ -192,21 +256,20 @@ echo '{"event":"result","result":{"status":"SUCCESS"}}'"#,
         patience: None,
     };
     let (tx, rx) = async_channel::unbounded();
-    agents::run(agents, request, async_channel::unbounded().1, tx).await;
-    let mut told = Vec::new();
+    let (say, asides) = async_channel::unbounded();
+    say.send("kısa kes".into()).await.unwrap();
+    agents::run(agents, request, asides, tx).await;
+    let mut events = Vec::new();
     while let Ok(event) = rx.recv().await {
-        match event {
-            Event::Detail { id, detail } => told.push((id, detail)),
-            Event::Failed(error) => panic!("{error}"),
-            _ => {}
-        }
+        events.push(event);
     }
-    let expected = [
-        ("2", "/a/b.txt\n\n- armut\n+ muz"),
-        ("3", "/a/c.txt\n\nbir\niki"),
-        ("5", "/a/d.txt\n\nson"),
-    ];
-    assert_eq!(told, expected.map(|(id, text)| (id.into(), text.into())));
+    let rest: Vec<_> = events
+        .into_iter()
+        .filter(|event| !matches!(event, Event::Step { .. }))
+        .collect();
+    let session = Event::Session("c1".into());
+    let said = Event::Said("kısa kes".into());
+    assert_eq!(rest, [session, said, text("tamam"), Event::Done]);
 }
 
 fn script(path: &Path, body: &str) {

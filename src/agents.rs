@@ -1,5 +1,6 @@
 use crate::attach::{self, Picture};
 use crate::behind::{self, Outcome};
+use crate::gemini::Talk;
 use crate::limits;
 use crate::model::{Provider, Tool};
 use crate::permits::Permits;
@@ -18,8 +19,9 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::Command,
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines},
+    process::{ChildStdin, ChildStdout, Command},
+    task::JoinHandle,
 };
 
 const CODEX: &str = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex";
@@ -43,11 +45,6 @@ pub enum Event {
         id: String,
         tool: Tool,
         what: String,
-        detail: String,
-    },
-    /// What a step is about, when the agent told it only later.
-    Detail {
-        id: String,
         detail: String,
     },
     /// What came out of a step.
@@ -367,26 +364,14 @@ impl Agents {
         for tool in NETWORK_TOOLS {
             profile.push_str(&format!("(deny process-exec (literal {tool:?}))"));
         }
-        let prompt = match request.session {
-            Some(_) => request.prompt.clone(),
-            None => format!("{}\n\n{}", request.system, request.prompt),
-        };
         let mut command = Command::new("/usr/bin/sandbox-exec");
         command
             .args(["-p", &profile])
             .arg(program)
-            .args(["--no-server", "--disable-slash-commands"])
-            .args(["--output-format", "stream-json"])
+            .arg("acp")
             .env("HOME", &home)
             // That home has no keychain, and macOS would offer to reset the user's own.
             .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
-        if !request.model.is_empty() {
-            command.args(["--model", &request.model]);
-        }
-        if let Some(session) = &request.session {
-            command.args(["--conversation", session]);
-        }
-        command.args(["-p", &prompt]);
         Ok(command)
     }
 }
@@ -408,7 +393,7 @@ impl Drop for Group {
     }
 }
 
-/// `asides` is what the user says meanwhile; only Claude can hear it.
+/// `asides` is what the user says meanwhile; ChatGPT cannot hear it.
 pub async fn run(
     agents: Agents,
     request: Request,
@@ -476,10 +461,7 @@ async fn stream(
             drop(stdin);
             None
         }
-        Provider::Gemini => {
-            drop(stdin);
-            None
-        }
+        Provider::Gemini => Some(stdin),
     };
     let mut stderr = child.stderr.take().context(to_user::NO_ERROR_OUTPUT)?;
     let complaint = tokio::spawn(async move {
@@ -488,8 +470,13 @@ async fn stream(
         String::from_utf8_lossy(&text).trim().to_string()
     });
     let mut lines = BufReader::new(child.stdout.take().context(to_user::NO_OUTPUT)?).lines();
+    if let (Provider::Gemini, Some(stdin)) = (request.provider, &mut hears) {
+        if talk(agents, request, stdin, &mut lines, asides, events).await? {
+            return Ok(());
+        }
+        bail!(closed_early(request.provider, complaint).await);
+    }
     let mut reader = Reader::new(request.provider);
-    reader.home = agents.gemini_home(&request.job);
     let mut unread: Vec<String> = Vec::new();
     // What Claude is told about commands that finished behind it, until it has read it.
     let mut told: Vec<String> = Vec::new();
@@ -564,10 +551,84 @@ async fn stream(
             }
         }
     }
+    bail!(closed_early(request.provider, complaint).await)
+}
+
+async fn closed_early(provider: Provider, complaint: JoinHandle<String>) -> String {
     let complaint = complaint.await.unwrap_or_default();
     let tail: Vec<char> = complaint.chars().rev().take(400).collect();
     let tail: String = tail.into_iter().rev().collect();
-    bail!(to_user::agent_closed_early(request.provider, &tail))
+    to_user::agent_closed_early(provider, &tail)
+}
+
+/// Gemini answers while the user may go on speaking; false when it closed before its end.
+async fn talk(
+    agents: &Agents,
+    request: &Request,
+    stdin: &mut ChildStdin,
+    lines: &mut Lines<BufReader<ChildStdout>>,
+    asides: &Receiver<String>,
+    events: &Sender<Event>,
+) -> Result<bool> {
+    let mut talk = Talk::new(&request.folder, request.session.as_deref(), &request.model);
+    let prompt = match request.session {
+        Some(_) => request.prompt.clone(),
+        None => format!("{}\n\n{}", request.system, request.prompt),
+    };
+    talk.say(&prompt, None);
+    let mut look = tokio::time::interval(LOOK);
+    loop {
+        for line in std::mem::take(&mut talk.outbox) {
+            stdin.write_all(line.as_bytes()).await?;
+        }
+        stdin.flush().await?;
+        let line = tokio::select! {
+            line = lines.next_line() => line?,
+            _ = look.tick(), if !talk.doors().is_empty() => {
+                let ids: Vec<u64> = talk.doors().keys().copied().collect();
+                for id in ids {
+                    let Some(outcome) = behind::take(&agents.root, id) else {
+                        continue;
+                    };
+                    talk.say(&to_model::finished_behind(id, &outcome.text), None);
+                    if let Some(step) = talk.doors().remove(&id) {
+                        let text = clip(&outcome.text);
+                        let output = Event::Output { id: step, text, failed: outcome.failed };
+                        events.send(output).await.ok();
+                    }
+                }
+                continue;
+            }
+            Ok(aside) = asides.recv() => {
+                behind::make_way(&agents.root, &request.job).ok();
+                talk.say(&aside, Some(aside.clone()));
+                continue;
+            }
+        };
+        let Some(line) = line else {
+            return Ok(false);
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        for event in talk.read(&value) {
+            let event = match event {
+                Event::Failed(error) if limits::ran_out(&error) => Event::Limited {
+                    error,
+                    resets: None,
+                },
+                event => event,
+            };
+            let last = event.is_last();
+            events
+                .send(event)
+                .await
+                .map_err(|_| anyhow!(to_user::WINDOW_CLOSED))?;
+            if last {
+                return Ok(true);
+            }
+        }
+    }
 }
 
 /// Turns one agent's output lines into events.
@@ -588,10 +649,6 @@ pub struct Reader {
     news: bool,
     /// The answer has ended, but Claude may still speak about the news.
     owes: bool,
-    /// Where Gemini keeps its own record. Its output names a file but not what changed in it.
-    home: PathBuf,
-    record: PathBuf,
-    untold: Vec<u64>,
 }
 
 impl Reader {
@@ -607,9 +664,6 @@ impl Reader {
             limited: None,
             news: false,
             owes: false,
-            home: PathBuf::new(),
-            record: PathBuf::new(),
-            untold: Vec::new(),
         }
     }
 
@@ -638,7 +692,7 @@ impl Reader {
         match self.provider {
             Provider::Claude => self.claude(line),
             Provider::Chatgpt => self.codex(line),
-            Provider::Gemini => self.agy(line),
+            Provider::Gemini => vec![],
         }
     }
 
@@ -813,115 +867,6 @@ impl Reader {
             _ => vec![],
         }
     }
-
-    fn agy(&mut self, line: &Value) -> Vec<Event> {
-        let step = &line["step_update"];
-        match line["event"].as_str() {
-            Some("init") => {
-                let id = line["conversation_id"].as_str().unwrap_or_default();
-                let brain = self.home.join(".gemini/antigravity-cli/brain").join(id);
-                self.record = brain.join(".system_generated/logs/transcript_full.jsonl");
-                session(&line["conversation_id"])
-            }
-            Some("step_update") if step["step_type"] == "agent_response" => {
-                let index = step["step_index"].as_i64();
-                let text = step["text_delta"].as_str().unwrap_or_default();
-                let new_part = !text.is_empty() && self.step != index;
-                if new_part {
-                    self.step = index;
-                }
-                self.text(text, new_part)
-            }
-            Some("step_update") => {
-                let id = step["step_index"].to_string();
-                let mut events = match step["state"].as_str() {
-                    Some("ACTIVE") if self.step != step["step_index"].as_i64() => {
-                        self.step = step["step_index"].as_i64();
-                        let writes = ["write_file", "edit_file"].map(Value::from);
-                        if writes.contains(&step["tool_info"]["name"]) {
-                            self.untold.extend(step["step_index"].as_u64());
-                        }
-                        vec![gemini_step(&id, step)]
-                    }
-                    Some("DONE") if step["step_type"] != "user_input" => vec![Event::Output {
-                        id,
-                        text: clip(step["tool_info"]["output"].as_str().unwrap_or_default()),
-                        failed: false,
-                    }],
-                    _ => vec![],
-                };
-                events.extend(self.tell_changes());
-                events
-            }
-            Some("result") if line["result"]["status"] == "SUCCESS" => {
-                let mut events = self.tell_changes();
-                events.push(Event::Done);
-                events
-            }
-            Some("result") => {
-                let text = line["result"]["error"].as_str();
-                vec![Event::Failed(text.unwrap_or(to_user::GEMINI_FAILED).into())]
-            }
-            _ => vec![],
-        }
-    }
-}
-
-impl Reader {
-    /// What the files Gemini wrote have become, as far as its record tells by now.
-    fn tell_changes(&mut self) -> Vec<Event> {
-        if self.untold.is_empty() {
-            return vec![];
-        }
-        let record = fs::read_to_string(&self.record).unwrap_or_default();
-        let mut told = Vec::new();
-        self.untold.retain(|index| {
-            let Some(Event::Step { id, detail, .. }) = recorded(&record, *index) else {
-                return true;
-            };
-            told.push(Event::Detail { id, detail });
-            false
-        });
-        told
-    }
-}
-
-/// Gemini plans its calls in one line of the record; they are the steps right after it.
-fn recorded(record: &str, index: u64) -> Option<Event> {
-    let plans = record.lines().rev();
-    let plans = plans.filter(|line| line.contains("\"tool_calls\""));
-    let mut plans = plans.filter_map(|line| serde_json::from_str::<Value>(line).ok());
-    let plan = plans.find(|plan| plan["step_index"].as_u64().is_some_and(|at| at < index))?;
-    let nth = index - plan["step_index"].as_u64()? - 1;
-    let call = plan["tool_calls"].get(nth as usize)?;
-    let info = json!({ "name": call["name"], "parameters": call["args"] });
-    let writes = ["write_file", "edit_file"].map(Value::from);
-    let event = gemini_step(&index.to_string(), &json!({ "tool_info": info }));
-    writes.contains(&call["name"]).then_some(event)
-}
-
-/// Gemini has its own names for the same tools.
-fn gemini_step(id: &str, done: &Value) -> Event {
-    let info = &done["tool_info"];
-    let input = &info["parameters"];
-    let path = json!({
-        "file_path": input["Path"],
-        "content": input["Content"],
-        "old_string": input["Target"],
-        "new_string": input["Replacement"],
-    });
-    match info["name"].as_str() {
-        Some("read_file") => step(id, "Read", &path),
-        Some("write_file") => step(id, "Write", &path),
-        Some("edit_file") => step(id, "Edit", &path),
-        Some("run_command") => step(id, "Bash", &json!({ "command": input["CommandLine"] })),
-        Some("call_mcp_tool") => {
-            let tool = input["ToolName"].as_str().unwrap_or("call_mcp_tool");
-            step(id, tool, &input["Arguments"])
-        }
-        Some(name) => step(id, name, input),
-        None => step(id, done["step_type"].as_str().unwrap_or_default(), done),
-    }
 }
 
 fn session(id: &Value) -> Vec<Event> {
@@ -939,7 +884,7 @@ const CLOSED: &str = "kapali";
 /// Longest input or output kept for each step.
 const KEPT: usize = 4000;
 
-fn clip(text: &str) -> String {
+pub(crate) fn clip(text: &str) -> String {
     let text = text.trim_end();
     if text.len() <= KEPT {
         return text.into();
@@ -995,7 +940,7 @@ fn door_of(program: Option<PathBuf>) -> PathBuf {
     program.filter(is_masa).unwrap_or_else(|| "masa".into())
 }
 
-fn step(id: &str, tool: &str, input: &Value) -> Event {
+pub(crate) fn step(id: &str, tool: &str, input: &Value) -> Event {
     let text = |name: &str| input[name].as_str().unwrap_or_default().trim();
     let file = |name: &str| {
         let file = Path::new(text(name)).file_name();
