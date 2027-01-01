@@ -1,7 +1,11 @@
 //! A chain of shell commands told step by step: which ran, how long it took and what it gave.
 //! The chain still runs in one shell; every step only leaves a line behind it.
 use crate::texts::to_model;
-use std::ops::Range;
+use std::{
+    collections::HashMap,
+    ops::Range,
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Join {
@@ -88,6 +92,8 @@ pub enum Ink {
     Name,
     /// `for`, `do`, `if`…
     Word,
+    /// A variable set for what follows.
+    Set,
     /// Between quotes.
     Text,
     Remark,
@@ -400,6 +406,8 @@ impl Splitter {
                 self.paint(from, Ink::Word);
             } else if !word.contains(['=', '$', '\\']) {
                 self.paint(from, Ink::Name);
+            } else if is_set(&word) {
+                self.paint(from, Ink::Set);
             }
         }
         let starts = names && ["then", "else", "do"].contains(&word.as_str())
@@ -483,6 +491,161 @@ impl Splitter {
 /// Longer than this and it is told line by line.
 const SHORT: usize = 72;
 const WIDE: usize = 92;
+/// Where a single long command is broken.
+const FOLD: usize = 80;
+
+/// Words as the shell sees them: what is quoted or inside `$( )` stays together.
+pub fn words(text: &str) -> Vec<&str> {
+    let mut words = Vec::new();
+    let (mut from, mut depth, mut quote) = (None, 0usize, None);
+    let mut chars = text.char_indices();
+    while let Some((at, c)) = chars.next() {
+        if quote.is_none() && depth == 0 && c.is_whitespace() {
+            words.extend(from.take().map(|from| &text[from..at]));
+            continue;
+        }
+        from.get_or_insert(at);
+        match (quote, c) {
+            (None | Some('"'), '\\') => drop(chars.next()),
+            (None, '"' | '\'' | '`') => quote = Some(c),
+            (Some(open), _) if open == c => quote = None,
+            (None, '(') => depth += 1,
+            (None, ')') => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    words.extend(from.map(|from| &text[from..]));
+    words
+}
+
+/// A word without its quotes, as the program receives it.
+pub fn unquoted(word: &str) -> String {
+    let (mut told, mut quote) = (String::new(), None);
+    let mut chars = word.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(open), _) if open == c => quote = None,
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '\\') => told.extend(chars.next()),
+            (Some('"'), '\\') if chars.peek().is_some_and(|c| "$`\"\\".contains(*c)) => {
+                told.extend(chars.next());
+            }
+            _ => told.push(c),
+        }
+    }
+    told
+}
+
+/// Whether a word gives a variable its value.
+pub fn is_set(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty()
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// One long command on several lines: its variables first, an option never away from its value.
+fn fold(piece: &str, indent: usize) -> String {
+    if piece.chars().count() <= FOLD || piece.contains(['\n', '#']) {
+        return piece.into();
+    }
+    let words = words(piece);
+    let sets = words.iter().take_while(|word| is_set(word)).count();
+    if words.len() < 3 || sets == words.len() {
+        return piece.into();
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut fill = |groups: Vec<String>, pad: &str| {
+        let mut line = String::new();
+        for group in groups {
+            let wide = line.chars().count() + group.chars().count() + indent;
+            if !line.is_empty() && wide >= FOLD {
+                lines.push(std::mem::replace(&mut line, pad.into()));
+            }
+            if !line.trim().is_empty() {
+                line.push(' ');
+            }
+            line.push_str(&group);
+        }
+        lines.push(line);
+    };
+    if sets > 0 {
+        fill(
+            words[..sets].iter().map(|word| word.to_string()).collect(),
+            "",
+        );
+    }
+    let mut groups: Vec<String> = Vec::new();
+    for word in &words[sets..] {
+        let option = groups.last().is_some_and(|last| {
+            last.starts_with('-') && !last.contains([' ', '=']) || last.ends_with('>')
+        });
+        match groups.last_mut() {
+            Some(last) if option && !word.starts_with(['-', '|', '>']) => {
+                last.push(' ');
+                last.push_str(word);
+            }
+            _ => groups.push(word.to_string()),
+        }
+    }
+    fill(groups, "  ");
+    lines.join(&format!(" \\\n{}", " ".repeat(indent)))
+}
+
+/// The files a command sends what it prints to, as far as the command itself tells.
+pub fn writes_to(command: &str, folder: &Path) -> Vec<PathBuf> {
+    let mut known: HashMap<String, String> = HashMap::new();
+    let mut folder = folder.to_path_buf();
+    let mut files = Vec::new();
+    let value = |word: &str, known: &HashMap<String, String>| {
+        let mut told = word
+            .trim_end_matches([';', '&', ')'])
+            .replace(['"', '\''], "");
+        for (name, value) in known {
+            told = told.replace(&format!("${{{name}}}"), value);
+            told = told.replace(&format!("${name}"), value);
+        }
+        if let (Some(rest), Some(home)) = (told.strip_prefix("~/"), dirs::home_dir()) {
+            told = home.join(rest).display().to_string();
+        }
+        (!told.is_empty() && !told.contains(['$', '*', '`', '('])).then_some(told)
+    };
+    let mut before = "";
+    for word in words(command) {
+        if is_set(word) {
+            let (name, told) = word.split_once('=').unwrap_or_default();
+            if let Some(told) = value(told, &known) {
+                known.insert(name.into(), told);
+            }
+        }
+        let arrow = |word: &str| {
+            let rest = word.trim_start_matches(['1', '2', '&']);
+            rest.starts_with('>')
+                .then(|| rest.trim_start_matches(['>', '|']).len())
+        };
+        let file = match arrow(word) {
+            Some(0) => None,
+            Some(rest) => Some(&word[word.len() - rest..]),
+            None if arrow(before) == Some(0) || before == "tee" && !word.starts_with('-') => {
+                Some(word)
+            }
+            None => None,
+        };
+        let file = file.filter(|file| !file.starts_with('&') && !file.starts_with("/dev/"));
+        files.extend(
+            file.and_then(|file| value(file, &known))
+                .map(|file| folder.join(file)),
+        );
+        if before == "cd" {
+            folder.extend(value(word, &known));
+        }
+        if !(before == "tee" && word.starts_with('-')) {
+            before = word;
+        }
+    }
+    files
+}
 
 /// The same command as a person would write it into a file: a step a line, what is inside a loop
 /// further in. Unchanged when it is short or unclear.
@@ -508,7 +671,7 @@ pub fn tidy(command: &str) -> String {
             continue;
         }
         let piece: String = read.text[from..at.end].iter().collect();
-        let piece = piece.trim().to_string();
+        let piece = fold(piece.trim(), depth * 2);
         from = at.next;
         if !piece.is_empty() {
             stages.push(piece);
@@ -768,6 +931,27 @@ done"#;
         assert_eq!(tidy(command), told);
         assert_eq!(tidy(told), told);
         assert_eq!(tidy("cd x && ls; pwd"), "cd x && ls; pwd");
+        let word = r#""echo \$i 'a b'"' "c" \n'"#;
+        assert_eq!(words(word), [word]);
+        assert_eq!(unquoted(word), r#"echo $i 'a b' "c" \n"#);
+        let train = "R=runs/a && DATA=/veri/kaynak/secilen HOME_DIR=/onbellek/model OFFLINE=1 .venv/bin/python -u scripts/egit.py --resume $R/s1.npz --steps 500 --save $R/s0.npz > $R/s0.log 2>&1";
+        let told = r#"R=runs/a &&
+DATA=/veri/kaynak/secilen HOME_DIR=/onbellek/model OFFLINE=1 \
+.venv/bin/python -u scripts/egit.py --resume $R/s1.npz --steps 500 \
+  --save $R/s0.npz > $R/s0.log 2>&1"#;
+        assert_eq!(tidy(train), told);
+        assert_eq!(tidy(told), told);
+        assert_eq!(
+            writes_to(train, Path::new("/is")),
+            [Path::new("/is/runs/a/s0.log")]
+        );
+        assert_eq!(
+            writes_to(
+                "cd alt && ls 2>/dev/null | tee -a \"b c.txt\"; x 2> y; z >$(w)",
+                Path::new("/is")
+            ),
+            [Path::new("/is/alt/b c.txt"), Path::new("/is/alt/y")]
+        );
         let fed = format!(
             "cat <<'E' | sed 's/a/b/' && {}\na; b\nE\npwd",
             "ls ".repeat(40)

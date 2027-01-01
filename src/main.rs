@@ -2,9 +2,9 @@ use anyhow::Result;
 use gpui_kit::*;
 use masa::{
     agents::{self, Agents},
-    beyin,
+    beyin, bridge,
     door::Door,
-    scan,
+    live, scan,
     store::{Settings, Store},
     texts::to_user,
     trace,
@@ -19,7 +19,7 @@ fn system_reduces_motion() -> bool {
         .is_ok_and(|out| out.stdout.trim_ascii() == b"1")
 }
 
-/// Stands before Claude's shell and lets every step of a chain tell how it went.
+/// Stands before the shell of every agent and lets each step of a chain tell how it went.
 fn become_shell(root: &Path, line: &str) -> std::io::Error {
     let command = trace::claude_command(line).map(|(_, command, _)| command);
     let folder = std::env::current_dir().unwrap_or_default();
@@ -31,8 +31,22 @@ fn become_shell(root: &Path, line: &str) -> std::io::Error {
     if line.contains("/snapshot-bash-") {
         return Command::new("/bin/bash").args(["-c", line]).exec();
     }
-    let line = trace::wrap_claude(line).unwrap_or_else(|| line.into());
-    Command::new("/bin/zsh").args(trace::ZSH).arg(line).exec()
+    let traced = match &command {
+        Some(_) => trace::wrap_claude(line),
+        None => trace::wrap(line),
+    };
+    let told = command.as_deref().unwrap_or(line);
+    let line = live::tell(traced.as_deref().unwrap_or(line), told);
+    let mut shell = Command::new("/bin/zsh");
+    if std::env::var_os(agents::LOGIN).is_some() {
+        shell.arg("-l");
+    }
+    shell
+        .env_remove(agents::LOGIN)
+        .env_remove("ZDOTDIR")
+        .args(trace::ZSH)
+        .arg(line)
+        .exec()
 }
 
 fn main() -> Result<()> {
@@ -43,7 +57,10 @@ fn main() -> Result<()> {
     }
     let runtime = tokio::runtime::Runtime::new()?;
     if std::env::args().nth(1).as_deref() == Some("kapi") {
-        let served = runtime.block_on(Door::from_env()?.serve());
+        let served = match std::env::var_os(bridge::WAY) {
+            Some(socket) => runtime.block_on(bridge::cross(Path::new(&socket))),
+            None => runtime.block_on(Door::from_env()?.serve()),
+        };
         // A read of the input that is still waiting would hold up an ordinary end.
         runtime.shutdown_background();
         return served;

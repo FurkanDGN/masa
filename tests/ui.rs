@@ -42,6 +42,7 @@ fn open<'a>(
                 .collect(),
             root: dir.path().into(),
             door: "masa".into(),
+            run: 0,
         },
         runtime: runtime.handle().clone(),
         installed_vault: None,
@@ -997,6 +998,22 @@ fn stopping_sends_what_was_waiting(cx: &mut TestAppContext) {
         assert!(job.is_running());
         w.stop("Esc", cx);
     });
+}
+
+#[gpui_kit::test]
+fn a_long_waiting_message_leaves_room_for_the_rest(cx: &mut TestAppContext) {
+    let (_world, workspace, cx) = open(cx, HANGS, &[Provider::Chatgpt]);
+    workspace.update(cx, |w, cx| {
+        assert!(w.send("ilk".into(), vec![Provider::Chatgpt], cx));
+        for _ in 0..4 {
+            assert!(w.send("uzun bir söz ".repeat(400), vec![Provider::Chatgpt], cx));
+        }
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let waiting = cx.debug_bounds("waiting").unwrap();
+    assert!(waiting.size.height <= px(240.), "{waiting:?}");
+    workspace.update(cx, |w, cx| w.stop("Esc", cx));
 }
 
 #[gpui_kit::test]

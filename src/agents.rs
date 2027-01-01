@@ -1,10 +1,13 @@
 use crate::attach::{self, Picture};
 use crate::behind::{self, Outcome};
+use crate::bridge::{self, Bridge};
 use crate::gemini::Talk;
 use crate::limits;
+use crate::live::{self, Live};
 use crate::model::{Provider, Tool};
 use crate::permits::Permits;
 use crate::texts::{to_model, to_user};
+use crate::trace;
 use anyhow::{Context, Result, anyhow, bail};
 use async_channel::{Receiver, Sender};
 use base64::{Engine as _, prelude::BASE64_STANDARD};
@@ -53,6 +56,11 @@ pub enum Event {
         text: String,
         failed: bool,
     },
+    /// What a step has printed by now.
+    Progress {
+        id: String,
+        text: String,
+    },
     /// A step went on in the background; the agent no longer waits for it.
     Behind(String),
     /// The agent has read what the user said while it worked.
@@ -79,6 +87,7 @@ impl Event {
 const LAST_WORD: Duration = Duration::from_secs(8);
 /// How often the door's commands in the background are looked at.
 const LOOK: Duration = Duration::from_millis(500);
+const PEEK: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug)]
 pub struct Request {
@@ -105,6 +114,8 @@ pub struct Agents {
     pub root: PathBuf,
     /// This program; agents start it again as their door.
     pub door: PathBuf,
+    /// A number of its own for every answer: the next may begin before the last is cleared away.
+    pub run: u64,
 }
 
 impl Agents {
@@ -124,6 +135,7 @@ impl Agents {
             programs,
             root,
             door: door_of(std::env::current_exe().ok()),
+            run: 0,
         }
     }
 
@@ -143,6 +155,29 @@ impl Agents {
             std::fs::rename(&fresh, &link)?;
         }
         Ok(link)
+    }
+
+    /// zsh reads this file first, so an agent that starts zsh by itself comes to Masa's shell.
+    fn lead_to_shell(&self, folder: &Path) -> Result<()> {
+        let shell = self.shell()?.display().to_string().replace('\'', "'\\''");
+        let script = format!(
+            r#"if [[ -n $ZSH_EXECUTION_STRING && -z $MASA_KABUK && -x '{shell}' \
+  && $ZSH_EXECUTION_STRING != *(shell_snapshots|__codex_snapshot)* ]]; then
+  export MASA_KABUK=1
+  [[ -o login ]] && export {LOGIN}=1
+  exec '{shell}' "$ZSH_EXECUTION_STRING"
+fi
+"#
+        );
+        let path = folder.join(".zshenv");
+        if fs::read_to_string(&path).is_ok_and(|now| now == script) {
+            return Ok(());
+        }
+        fs::create_dir_all(folder)?;
+        let mut new = tempfile::NamedTempFile::new_in(folder)?;
+        new.write_all(script.as_bytes())?;
+        new.persist(&path)?;
+        Ok(())
     }
 
     /// Found before the real ones, these tell the agent where its command does run. A bare
@@ -171,8 +206,22 @@ impl Agents {
         self.root.join("gemini").join(job)
     }
 
+    /// Where every shell of this agent can write, whatever else is closed to it.
+    fn printed(&self, request: &Request) -> PathBuf {
+        let temp = std::env::temp_dir();
+        let temp = temp.canonicalize().unwrap_or(temp);
+        temp.join("masa-canli")
+            .join(format!("{}-{}", self.run, request.provider.name()))
+    }
+
+    /// Short, since the name of a socket may not be long.
+    fn way_out(&self) -> PathBuf {
+        behind::folder(&self.root).join(format!("{}.sock", self.run))
+    }
+
     fn door_env(&self, request: &Request) -> Value {
         json!({
+            live::FOLDER: self.printed(request),
             "MASA_HOME": self.root,
             "MASA_JOB": request.job,
             "MASA_AGENT": request.provider.name(),
@@ -189,7 +238,18 @@ impl Agents {
             .with_context(|| to_user::not_on_this_mac(request.provider.name()))?;
         let mut command = match request.provider {
             Provider::Claude => self.claude(program, request),
-            Provider::Chatgpt => self.codex(program, request, pictures),
+            Provider::Chatgpt => {
+                let folder = self.root.join(LEAD);
+                self.lead_to_shell(&folder)?;
+                // ChatGPT first takes a picture of the user's shell, which lies elsewhere.
+                for name in [".zprofile", ".zshrc"] {
+                    let own = format!("[[ -r ~/{name} ]] && . ~/{name}\n");
+                    fs::write(folder.join(name), own)?;
+                }
+                let mut command = self.codex(program, request, pictures);
+                command.env("ZDOTDIR", folder);
+                command
+            }
             Provider::Gemini => self.agy(program, request)?,
         };
         let path = match request.provider {
@@ -198,6 +258,7 @@ impl Agents {
         };
         command
             .current_dir(&request.folder)
+            .env_remove("MASA_KABUK")
             .env("PATH", path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -238,7 +299,7 @@ impl Agents {
                 "enabled": true,
                 "autoAllowBashIfSandboxed": true,
                 "allowUnsandboxedCommands": false,
-                "filesystem": { "denyWrite": locked },
+                "filesystem": { "denyWrite": locked, "allowWrite": [self.printed(request)] },
                 // Without this Claude asks on a line nobody answers and the command hangs.
                 "network": { "allowedDomains": permits.sites(), "strictAllowlist": true },
             },
@@ -296,6 +357,10 @@ impl Agents {
         let env: Vec<_> = env.map(|(k, v)| format!("{k} = {v}")).collect();
         for setting in [
             format!("sandbox_mode={}", json!(sandbox)),
+            format!(
+                "sandbox_workspace_write.writable_roots={}",
+                json!([self.printed(request)])
+            ),
             "approval_policy=\"never\"".into(),
             "project_doc_max_bytes=0".into(),
             format!("developer_instructions={}", json!(request.system)),
@@ -327,6 +392,7 @@ impl Agents {
         let config = home.join(".gemini/config");
         fs::create_dir_all(&own)?;
         fs::create_dir_all(&config)?;
+        self.lead_to_shell(&home)?;
         let real = dirs::home_dir()
             .context(to_user::HOME_NOT_FOUND)?
             .join(".gemini/antigravity-cli/antigravity-oauth-token");
@@ -343,7 +409,7 @@ impl Agents {
         let door = json!({ "mcpServers": { "masa": {
             "command": self.door,
             "args": ["kapi"],
-            "env": self.door_env(request),
+            "env": { bridge::WAY: self.way_out() },
         }}});
         fs::write(config.join("mcp_config.json"), door.to_string())?;
 
@@ -373,6 +439,15 @@ impl Agents {
             // That home has no keychain, and macOS would offer to reset the user's own.
             .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
         Ok(command)
+    }
+}
+
+/// Takes what the commands printed away with the agent.
+struct Emptied(PathBuf);
+
+impl Drop for Emptied {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).ok();
     }
 }
 
@@ -440,11 +515,29 @@ async fn stream(
     asides: &Receiver<String>,
     events: &Sender<Event>,
 ) -> Result<()> {
+    let agents = &Agents {
+        run: crate::door::stamp(),
+        ..agents.clone()
+    };
     fs::create_dir_all(&request.folder)
         .with_context(|| to_user::folder_not_opened(&request.folder))?;
     let pictures = attach::pictures(&agents.root, &request.files).await;
-    let mut child = crate::start(&mut agents.command(request, &pictures)?)
-        .with_context(|| to_user::agent_not_started(request.provider))?;
+    let printed = agents.printed(request);
+    fs::create_dir_all(&printed)?;
+    let _emptied = Emptied(printed.clone());
+    let _bridge = match request.provider {
+        Provider::Gemini => Some(Bridge::open(
+            agents.way_out(),
+            agents.door.clone(),
+            agents.door_env(request),
+            request.folder.clone(),
+        )?),
+        _ => None,
+    };
+    let mut command = agents.command(request, &pictures)?;
+    command.env(live::FOLDER, &printed);
+    let mut child =
+        crate::start(&mut command).with_context(|| to_user::agent_not_started(request.provider))?;
     let _group = child.id().map(|id| Group(id as i32));
     let mut stdin = child.stdin.take().context(to_user::NO_INPUT)?;
     let mut hears = match request.provider {
@@ -477,6 +570,8 @@ async fn stream(
         bail!(closed_early(request.provider, complaint).await);
     }
     let mut reader = Reader::new(request.provider);
+    let mut live = Live::new(&request.folder, agents.printed(request));
+    let mut peek = tokio::time::interval(PEEK);
     let mut unread: Vec<String> = Vec::new();
     // What Claude is told about commands that finished behind it, until it has read it.
     let mut told: Vec<String> = Vec::new();
@@ -488,6 +583,12 @@ async fn stream(
             _ = tokio::time::sleep(LAST_WORD), if reader.owes && unread.is_empty() && told.is_empty() => {
                 events.send(Event::Done).await.ok();
                 return Ok(());
+            }
+            _ = peek.tick(), if !live.is_idle() => {
+                for event in live.look() {
+                    events.send(event).await.ok();
+                }
+                continue;
             }
             _ = look.tick(), if !reader.doors.is_empty() => {
                 for (id, outcome) in reader.finished(&agents.root) {
@@ -525,6 +626,7 @@ async fn stream(
             continue;
         };
         for event in reader.read(&value) {
+            live.hear(&event);
             if let Event::Said(text) = &event {
                 if let Some(ix) = told.iter().position(|news| news.trim() == text.trim()) {
                     told.remove(ix);
@@ -576,6 +678,8 @@ async fn talk(
         None => format!("{}\n\n{}", request.system, request.prompt),
     };
     talk.say(&prompt, None);
+    let mut live = Live::new(&request.folder, agents.printed(request));
+    let mut peek = tokio::time::interval(PEEK);
     let mut look = tokio::time::interval(LOOK);
     loop {
         for line in std::mem::take(&mut talk.outbox) {
@@ -584,6 +688,12 @@ async fn talk(
         stdin.flush().await?;
         let line = tokio::select! {
             line = lines.next_line() => line?,
+            _ = peek.tick(), if !live.is_idle() => {
+                for event in live.look() {
+                    events.send(event).await.ok();
+                }
+                continue;
+            }
             _ = look.tick(), if !talk.doors().is_empty() => {
                 let ids: Vec<u64> = talk.doors().keys().copied().collect();
                 for id in ids {
@@ -612,6 +722,13 @@ async fn talk(
             continue;
         };
         for event in talk.read(&value) {
+            live.hear(&event);
+            if let Event::Session(session) = &event {
+                let brain = agents
+                    .gemini_home(&request.job)
+                    .join(".gemini/antigravity-cli/brain");
+                live.keeps_logs_in(brain.join(session).join(".system_generated/tasks"));
+            }
             let event = match event {
                 Event::Failed(error) if limits::ran_out(&error) => Event::Limited {
                     error,
@@ -878,6 +995,9 @@ fn session(id: &Value) -> Vec<Event> {
 
 /// Name of the link through which Masa is started as Claude's shell.
 pub const SHELL: &str = "kabuk";
+/// Set when the agent asked for a login shell.
+pub const LOGIN: &str = "MASA_GIRIS";
+const LEAD: &str = "kabuk-yolu";
 
 const CLOSED: &str = "kapali";
 
@@ -910,22 +1030,25 @@ fn bare_command(command: &str) -> String {
         .iter()
         .find_map(|shell| command.strip_prefix(shell));
     let inner = inner.unwrap_or(command);
-    let bare = ['\'', '"']
-        .iter()
-        .find_map(|quote| inner.strip_prefix(*quote)?.strip_suffix(*quote));
-    bare.unwrap_or(inner).into()
+    match trace::words(inner)[..] {
+        [word] => trace::unquoted(word),
+        _ => inner.into(),
+    }
 }
 
 /// The command without the `cd` and the variables in front of it.
 fn main_part(command: &str) -> &str {
     let mut rest = command.trim();
-    while let Some((head, tail)) = rest.split_once(['\n', ';', '&']) {
-        let word = head.split_whitespace().next().unwrap_or_default();
-        let sets = word.split_once('=').is_some_and(|(name, _)| {
-            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        });
+    while let Some(word) = trace::words(rest).first().copied() {
+        let tail = match word {
+            "cd" => rest
+                .split_once(['\n', ';', '&'])
+                .map_or("", |(_, tail)| tail),
+            word if trace::is_set(word) => &rest[word.len()..],
+            _ => break,
+        };
         let tail = tail.trim_start_matches(['&', ';', ' ', '\n']);
-        if !(word == "cd" || sets && !head.contains("$(")) || tail.is_empty() {
+        if tail.is_empty() {
             break;
         }
         rest = tail;
@@ -1055,6 +1178,7 @@ mod tests {
             programs: BTreeMap::new(),
             root: root.path().join("kök klasör"),
             door: "masa".into(),
+            run: 0,
         };
         let closed = agents.closed_tools().unwrap();
         let path = format!("{}:/usr/bin:/bin", closed.display());

@@ -52,7 +52,7 @@ Ajanın ne okuduğunu, hangi komutu çalıştırdığını cevabın içinde gör
 
 ### Komutun nerede takıldığını gör
 
-Ajan beş komutu arka arkaya çalıştırınca tek bir yığın yazı görmezsin. Her adımın sonucu, süresi ve çıktısı ayrı durur; hata veren adım kırmızıdır.
+Ajan beş komutu arka arkaya çalıştırınca tek bir yığın yazı görmezsin. Her adımın sonucu, süresi ve çıktısı ayrı durur; hata veren adım kırmızıdır. Komut sürerken son yazdığı satır altında akar; Claude, ChatGPT ve Gemini'de aynıdır.
 
 ![Beş adımlı bir komut: dördü geçmiş, yayına alma adımı hata vermiş](docs/gorseller/adimlar.webp)
 
@@ -101,7 +101,7 @@ Listelerin ne kadar bekleyince açılacağını Ayarlar'dan seçersin. Satıra s
 - **Devretme:** Biri çalışırken başka ajanı seçip yaz. Çalışan durur, seçtiğin konuşmayı okuyup devam eder.
 - **Uzun komut:** Claude'un 15 saniyeyi geçen komutu arka plana geçer. Süreyi değiştirebilir ya da kapatabilirsin.
 - **Soru soran komut:** Kurulum gibi soru soran komutları ajan kendisi cevaplar.
-- **Büyük tarama engeli:** Bütün diski ya da bütün bir tabloyu okuyacak komut başlamadan durur. Sınırı Ayarlar'dan seçersin. ChatGPT ve Gemini'nin kendi çalıştırdığı komutlar durdurulmaz, onlara yalnız yapmamaları söylenir.
+- **Büyük tarama engeli:** Bütün diski ya da bütün bir tabloyu okuyacak komut başlamadan durur. Sınırı Ayarlar'dan seçersin.
 - **Skill ve MCP:** Hepsi üç ajana da açıktır. Ajan baştan hepsini yüklenmez, gerekeni arayıp açar.
 - **Ortak hafıza:** Notların [Beyin](https://github.com/avenoxai/avenoxbeyin)'den gelir, üç ajan da aynı notları görür.
 - **Sunucu alarmları:** Alertmanager'daki alarmı haber verir, nedenini yalnız okuyarak araştırır.
