@@ -7,6 +7,7 @@ use crate::{
     shelf::{Project, Shelf},
     texts::to_user,
 };
+use std::cmp::Reverse;
 
 const GAP: f32 = 20.;
 
@@ -184,7 +185,7 @@ impl Workspace {
         projects.retain(|(project, jobs)| !project.loose || !jobs.is_empty());
         projects.sort_by_cached_key(|(p, _)| (p.loose, !p.pinned, by_name(&p.name)));
         for (_, jobs) in &mut projects {
-            jobs.sort_by_cached_key(|job| by_name(&job.title));
+            jobs.sort_by_key(|job| Reverse(job.updated_at));
         }
         Listing { pinned, projects }
     }
