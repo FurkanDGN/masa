@@ -22,6 +22,8 @@ use gpui_kit::{
 };
 use std::{rc::Rc, time::Duration};
 
+/// The width of the button that starts a chat in a project.
+const NEW_HERE: f32 = 30.;
 const NARROW: f32 = 930.;
 const ENTER: Duration = Duration::from_millis(180);
 const RAIL: f32 = 68.;
@@ -1076,25 +1078,17 @@ impl Workspace {
                 Row::Project(id) => {
                     let shelf = &masa.read(cx).shelf;
                     let pinned = shelf.project(id).is_some_and(|p| p.pinned);
-                    menu.item(act(to_user::NEW_JOB_HERE, |this, row, window, cx| {
-                        if let Row::Project(id) = row {
-                            this.new_job_in(id, window, cx)
-                        }
-                    }))
-                    .item(pin(pinned))
-                    .item(act(to_user::RENAME, |this, row, window, cx| {
-                        if let Row::Project(id) = row {
-                            this.rename(Naming::Project(id.clone()), window, cx)
-                        }
-                    }))
-                    .item(act(
-                        to_user::REMOVE_PROJECT,
-                        |this, row, _, cx| {
+                    menu.item(pin(pinned))
+                        .item(act(to_user::RENAME, |this, row, window, cx| {
+                            if let Row::Project(id) = row {
+                                this.rename(Naming::Project(id.clone()), window, cx)
+                            }
+                        }))
+                        .item(act(to_user::REMOVE_PROJECT, |this, row, _, cx| {
                             if let Row::Project(id) = row {
                                 this.remove_project(id, cx)
                             }
-                        },
-                    ))
+                        }))
                 }
                 Row::Job(id) => {
                     let this = masa.read(cx);
@@ -1129,12 +1123,18 @@ impl Workspace {
         })
     }
 
-    fn row_button(&self, group: &'static str, menu: RowMenu, cx: &App) -> impl IntoElement + use<> {
+    fn row_button(
+        &self,
+        group: &'static str,
+        right: f32,
+        menu: RowMenu,
+        cx: &App,
+    ) -> impl IntoElement + use<> {
         let holds = div().id("more").on_click(|_, _, cx| cx.stop_propagation());
         let holds = holds
             .opacity(0.)
             .group_hover(group, |this| this.opacity(1.));
-        let holds = holds.absolute().right_0().top_0().h_full().px_1();
+        let holds = holds.absolute().right(px(right)).top_0().h_full().px_1();
         let holds = holds.flex().items_center().rounded(cx.theme().radius);
         holds.bg(cx.theme().sidebar_accent).child(
             Button::new("more")
@@ -1233,6 +1233,7 @@ impl Workspace {
             name: project.name.clone().into(),
         };
         let (target, clicked) = (id.to_string(), id.to_string());
+        let (here, new_in) = (id.to_string(), id.to_string());
         let menu = self.row_menu(&Row::Project(id.into()), cx);
         let pinned = project.pinned;
         row.role(Role::Button)
@@ -1251,10 +1252,31 @@ impl Workspace {
             .when(pinned, |this| this.child(pin_mark(muted).pr_1()))
             .child(
                 div()
-                    .pr_2()
+                    .pr_1()
                     .child(Icon::new(folded).xsmall().text_color(muted)),
             )
-            .child(self.row_button("project", menu.clone(), cx))
+            .child(self.row_button("project", NEW_HERE, menu.clone(), cx))
+            .child(
+                h_flex()
+                    .id("new-here")
+                    .debug_selector(move || format!("new-in-{new_in}"))
+                    .flex_shrink_0()
+                    .w(px(NEW_HERE))
+                    .h_full()
+                    .justify_center()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        Button::new("new")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Plus)
+                            .tooltip(to_user::NEW_JOB_HERE)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.new_job_in(&here, window, cx)
+                            })),
+                    ),
+            )
             .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
             .drag_over::<RowDrag>(move |this, _, _, _| this.bg(accent.opacity(0.35)))
             .on_drop(cx.listener(move |this, drag: &RowDrag, _, cx| {
@@ -1372,7 +1394,7 @@ impl Workspace {
                     )
             })
             .when(open && days_left.is_none(), |this| {
-                this.child(self.row_button("job", menu.clone(), cx))
+                this.child(self.row_button("job", 0., menu.clone(), cx))
             })
             .when(days_left.is_none(), |this| {
                 this.on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
@@ -1593,8 +1615,82 @@ impl Workspace {
         )
     }
 
+    fn notes_used(&self, turn: &Turn, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        if turn.notes.is_empty() {
+            return None;
+        }
+        let muted = cx.theme().muted_foreground;
+        let shown = self.shown_note.as_ref();
+        let names = turn.notes.iter().enumerate().map(|(ix, note)| {
+            let path = std::path::Path::new(&note.source);
+            let name = path.file_stem().unwrap_or(path.as_os_str());
+            let open = shown.is_some_and(|(shown, _)| shown == note);
+            let note = note.clone();
+            let button = Button::new(("note-used", ix))
+                .ghost()
+                .xsmall()
+                .label(name.to_string_lossy().into_owned())
+                .icon(match open {
+                    true => IconName::ChevronDown,
+                    false => IconName::ChevronRight,
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.shown_note = (!open).then(|| {
+                        let text = cx.new(|cx| TextViewState::markdown(&note.text, cx));
+                        (note.clone(), text)
+                    });
+                    cx.notify();
+                }));
+            div()
+                .debug_selector(move || format!("note-used-{ix}"))
+                .child(button)
+        });
+        let names: Vec<_> = names.collect();
+        let note = shown.filter(|(note, _)| turn.notes.contains(note));
+        let file =
+            note.and_then(|(note, _)| Some(self.settings.vault.as_ref()?.join(&note.source)));
+        let file = file.filter(|file| file.is_file()).map(|file| {
+            let open = Button::new("open-note").ghost().xsmall();
+            open.label(to_user::OPEN_FILE)
+                .on_click(cx.listener(move |this, _, _, _| {
+                    this.backend.runtime.spawn(link::open(file.clone()));
+                }))
+        });
+        let text = note.map(|(_, text)| {
+            v_flex()
+                .p_3()
+                .gap_2()
+                .rounded(cx.theme().radius)
+                .border_1()
+                .border_color(cx.theme().border)
+                .text_sm()
+                .child(
+                    div()
+                        .id("note-text")
+                        .debug_selector(|| "note-text".into())
+                        .max_h(px(260.))
+                        .overflow_y_scroll()
+                        .child(TextView::new(text).selectable(true)),
+                )
+                .child(h_flex().children(file))
+        });
+        Some(
+            v_flex()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(to_user::FROM_YOUR_NOTES)
+                        .children(names),
+                )
+                .children(text),
+        )
+    }
+
     fn prompt(&self, turn: &Turn, cx: &mut Context<Self>) -> impl IntoElement {
-        let sources: Vec<_> = turn.notes.iter().map(|n| n.source.clone()).collect();
         let heading = turn.heading();
         let (whole, files) = attach::split(&turn.prompt);
         let hidden = heading != whole;
@@ -1633,14 +1729,7 @@ impl Workspace {
                 }))))
             })
             .children(attachments("question", &files, cx))
-            .when(!sources.is_empty(), |this| {
-                this.child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(to_user::from_your_notes(&sources.join(", "))),
-                )
-            })
+            .children(self.notes_used(turn, cx))
     }
 
     fn steps_view(
@@ -2815,7 +2904,7 @@ impl Workspace {
             .id(match menu {
                 Menu::Folders => "folder-place",
                 Menu::Files => "attach-place",
-                Menu::Agents | Menu::Engine => "agents-place",
+                Menu::Engine => "agents-place",
             })
             .relative()
             .on_hover(
@@ -2837,13 +2926,13 @@ impl Workspace {
                 let names = folders.map(|folder| folder_name(folder));
                 (names.collect(), self.file_tab)
             }
-            Menu::Agents | Menu::Engine => (vec![], 0),
+            Menu::Engine => (vec![], 0),
         };
         let chosen = chosen.min(names.len().saturating_sub(1));
         let (rows, note) = match menu {
             Menu::Folders => self.folder_rows(chosen, cx),
             Menu::Files => self.file_rows(chosen, cx),
-            Menu::Agents | Menu::Engine => (vec![], None),
+            Menu::Engine => (vec![], None),
         };
         let tabs = names.into_iter().enumerate().map(|(ix, name)| {
             div()
@@ -2867,7 +2956,7 @@ impl Workspace {
                     match menu {
                         Menu::Folders => this.folder_tab = ix,
                         Menu::Files => this.file_tab = ix,
-                        Menu::Agents | Menu::Engine => {}
+                        Menu::Engine => {}
                     }
                     cx.notify();
                 }))
@@ -2893,12 +2982,12 @@ impl Workspace {
                         cx.listener(|this, _, window, cx| this.change_file_folders(window, cx)),
                     ),
             ],
-            Menu::Agents | Menu::Engine => vec![],
+            Menu::Engine => vec![],
         };
         let (list_id, motion) = match menu {
             Menu::Folders => ("folder-rows", "folder-menu"),
             Menu::Files => ("file-rows", "file-menu"),
-            Menu::Agents | Menu::Engine => ("agent-rows", "agent-menu"),
+            Menu::Engine => ("agent-rows", "agent-menu"),
         };
         let list = v_flex()
             .id("menu")
@@ -3281,8 +3370,7 @@ impl Workspace {
                                         )
                                     })
                                     .when(busy, |this| this.child(stop))
-                                    .child(self.agents_button(busy, cx))
-                                    .child(self.engine_button(cx))
+                                    .child(self.engine_button(busy, cx))
                                     .child(
                                         div()
                                             .debug_selector(|| "send".into())
@@ -3290,10 +3378,7 @@ impl Workspace {
                                             .w(px(112.))
                                             .child(send),
                                     ),
-                            )
-                            .when(self.menu() == Some(Menu::Agents), |this| {
-                                this.child(self.agents_menu(cx))
-                            }),
+                            ),
                     ),
             )
     }

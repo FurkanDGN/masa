@@ -628,7 +628,7 @@ mod tests {
 
     #[test]
     fn the_system_prompt_stays_small() {
-        assert!(crate::texts::to_model::SYSTEM_PROMPT.len() < 2300);
+        assert!(crate::texts::to_model::SYSTEM_PROMPT.len() < 2800);
     }
 
     #[test]

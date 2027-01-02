@@ -35,7 +35,7 @@ Uygulama `~/Applications/Masa.app` olarak kurulur ve oturum açılınca başlar.
 
 ### Birden çok ajan
 
-Mesaj kutusundaki ajan düğmesinden cevaplayan ajan ve modeli seçilir. İkinci bir ajan eklenirse iki seçenek vardır:
+Mesaj kutusundaki düğmeden cevaplayan ajan, modeli ve effort seviyesi seçilir. İkinci bir ajan eklenirse iki seçenek vardır:
 
 | Seçenek | Ne yapar |
 | --- | --- |

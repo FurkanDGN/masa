@@ -475,13 +475,13 @@ fn the_agents_stay_open_on_the_way_to_them(cx: &mut TestAppContext) {
         cx.run_until_parked();
         workspace.read_with(cx, |w, _| w.menu())
     };
-    workspace.update(cx, |w, cx| w.point_at_button(Menu::Agents, true, cx));
-    assert_eq!(rest(cx), Some(Menu::Agents));
+    workspace.update(cx, |w, cx| w.point_at_button(Menu::Engine, true, cx));
+    assert_eq!(rest(cx), Some(Menu::Engine));
     workspace.update(cx, |w, cx| {
         w.point_at_menu(true, cx);
-        w.point_at_button(Menu::Agents, false, cx);
+        w.point_at_button(Menu::Engine, false, cx);
     });
-    assert_eq!(rest(cx), Some(Menu::Agents));
+    assert_eq!(rest(cx), Some(Menu::Engine));
     workspace.update(cx, |w, cx| w.point_at_menu(false, cx));
     assert_eq!(rest(cx), None);
 }
@@ -933,7 +933,7 @@ fn nothing_moves_under_the_pointer_when_agents_are_picked(cx: &mut TestAppContex
         ["agent-Claude", "agent-ChatGPT", "agent-Gemini", "send"]
             .map(|name| cx.debug_bounds(name).unwrap())
     };
-    workspace.update(cx, |w, cx| w.open_menu(Menu::Agents, cx));
+    workspace.update(cx, |w, cx| w.open_menu(Menu::Engine, cx));
     let before = places(cx);
     for step in 0..5 {
         workspace.update(cx, |w, cx| match step {
@@ -1729,7 +1729,7 @@ fn a_right_click_throws_a_job_away(cx: &mut TestAppContext) {
     assert_eq!(thrown(cx), 1);
     glide(cx, row(20., 0));
     right_click(cx, row(100., 0));
-    cx.simulate_click(row(130., 0) + point(px(0.), px(98.)), Modifiers::none());
+    cx.simulate_click(row(130., 0) + point(px(0.), px(70.)), Modifiers::none());
     let projects = |cx: &mut VisualTestContext| {
         workspace.read_with(cx, |w, _| w.shelf().current().projects.len())
     };
@@ -1765,6 +1765,25 @@ fn a_new_job_starts_inside_the_chosen_project(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("enter");
     settle(&workspace, cx);
     assert_eq!(place(&workspace, 0, cx)[1], "Klasörü yok");
+
+    let id = workspace.read_with(cx, |w, _| {
+        let projects = &w.shelf().current().projects;
+        let here = projects.iter().find(|p| p.name == "deneyler").unwrap();
+        here.id.clone()
+    });
+    let name: &'static str = format!("new-in-{id}").leak();
+    for x in [20., 20., 20., 100.] {
+        cx.simulate_mouse_move(point(px(x), px(166.)), None, Modifiers::none());
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
+    }
+    let plus = cx.debug_bounds(name).unwrap().center();
+    cx.simulate_click(plus, Modifiers::none());
+    workspace.read_with(cx, |w, _| assert_eq!(w.selected(), None));
+    cx.simulate_input("artıyla");
+    cx.simulate_keystrokes("enter");
+    settle(&workspace, cx);
+    assert_eq!(place(&workspace, 0, cx)[1], "deneyler");
 }
 
 #[gpui_kit::test]
@@ -1848,6 +1867,30 @@ fn a_job_gets_a_title_that_says_what_it_is_about(cx: &mut TestAppContext) {
         (job.title.as_str(), job.named),
         ("Kahve menüsü sayfası", true)
     );
+}
+
+#[gpui_kit::test]
+fn a_note_that_was_used_can_be_read(cx: &mut TestAppContext) {
+    let side = tempfile::tempdir().unwrap();
+    let script = r##"print('{"records":[{"source":"a/Bos.md","text":"# Bos"},{"source":"a/Dolu.md","text":"# Dolu\\nsu iç"}]}')"##;
+    fs::write(side.path().join("beyin.py"), script).unwrap();
+    let (_world, workspace, cx) = open(cx, ANSWERS, &[Provider::Chatgpt]);
+    workspace.update(cx, |w, cx| {
+        w.settings.vault = Some(side.path().into());
+        assert!(w.send("bir".into(), vec![Provider::Chatgpt], cx));
+    });
+    settle(&workspace, cx);
+    workspace.read_with(cx, |w, _| {
+        let notes = &w.jobs()[0].turns[0].notes;
+        assert_eq!(notes.len(), 1, "boş not eklenmez");
+    });
+    assert!(cx.debug_bounds("note-text").is_none());
+    // The open rail covers the rest of the name.
+    let name = cx.debug_bounds("note-used-0").unwrap();
+    let end = point(name.right() - px(3.), name.center().y);
+    cx.simulate_click(end, Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("note-text").is_some());
 }
 
 #[gpui_kit::test]

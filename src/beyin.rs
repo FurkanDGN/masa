@@ -80,7 +80,14 @@ pub async fn context(vault: &Path, query: &str) -> Result<Vec<Note>> {
     .map(String::from);
     let reply: ContextReply =
         serde_json::from_slice(&run(vault, &args).await?).context(to_user::NOTES_UNREADABLE)?;
-    Ok(reply.records)
+    let records = reply.records.into_iter();
+    Ok(records.filter(|note| says_something(&note.text)).collect())
+}
+
+/// A note with nothing but headings only takes up room.
+fn says_something(text: &str) -> bool {
+    let mut lines = text.lines().map(str::trim);
+    lines.any(|line| !line.is_empty() && !line.starts_with('#') && line != "---")
 }
 
 pub async fn save(vault: &Path, event_id: &str, summary: &str, notes: &[Note]) -> Result<()> {
@@ -273,6 +280,8 @@ mod tests {
             "Kilitli"
         );
         assert_eq!(reason("bozuk"), "bozuk");
+        assert!(!says_something("# Başlık\n\n## Alt\n"));
+        assert!(says_something("# Başlık\nsöz"));
     }
     use std::fs;
 
