@@ -10,6 +10,7 @@ pub mod bridge;
 pub mod catalog;
 pub mod door;
 pub mod figure;
+pub mod find;
 pub mod follow;
 pub mod gemini;
 pub mod guard;

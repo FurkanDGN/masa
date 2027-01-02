@@ -2,10 +2,10 @@ use super::scroll::{page_scrolls, scroll_box};
 use super::*;
 use crate::attach;
 use crate::model::Tool;
+use crate::shelf::Sort;
 use crate::shown::{self, Lines, Side};
 use crate::texts::to_user;
 use crate::trace::{self, End, Ink, Ran};
-use crate::{catalog::fold, shelf::Sort};
 use gpui_kit::{
     base::SelectableText,
     component::{
@@ -27,8 +27,9 @@ const RAIL: f32 = 68.;
 const RAIL_BUTTON: f32 = 46.;
 const RAIL_OPEN: f32 = 290.;
 const ROW: f32 = 32.;
-const INDENT: f32 = 28.;
-const OUTDENT: f32 = 16.;
+const INDENT: f32 = 42.;
+const OUTDENT: f32 = 18.;
+const INSET: f32 = 8.;
 const FADE: f32 = 56.;
 const NARROW: f32 = 930.;
 pub(super) const AT_END: f32 = 12.;
@@ -38,11 +39,11 @@ const BREATH: Duration = Duration::from_millis(1800);
 const BREATH_STEP: Duration = Duration::from_millis(100);
 
 pub(super) fn rail_order<'a>(jobs: &'a [Job], query: &str, trash: bool) -> Vec<&'a Job> {
-    let query = fold(query.trim());
+    let query = Query::new(query);
     let mut order: Vec<_> = jobs
         .iter()
         .filter(|j| j.trashed_at.is_some() == trash)
-        .filter(|j| query.is_empty() || fold(&j.title).contains(&query))
+        .filter(|j| query.is_in(&j.title))
         .collect();
     order.sort_by_key(|j| match (j.waiting(), j.is_parked()) {
         (Some(waiting), _) => (0, Some(waiting)),
@@ -439,6 +440,18 @@ fn menu_row(id: impl Into<ElementId>, name: &str, cx: &App) -> Stateful<Div> {
         .hover(|this| this.bg(cx.theme().foreground.opacity(0.08)))
 }
 
+fn section(name: &'static str, cx: &App) -> AnyElement {
+    h_flex()
+        .size_full()
+        .items_end()
+        .pb_1()
+        .pl(px(OUTDENT))
+        .text_xs()
+        .text_color(cx.theme().muted_foreground.opacity(0.7))
+        .child(name)
+        .into_any_element()
+}
+
 fn folder_name(path: &std::path::Path) -> String {
     path.file_name()
         .unwrap_or(path.as_os_str())
@@ -561,10 +574,10 @@ type RowMenu = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> Pop
 
 impl Workspace {
     fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let open = self.rail_open || self.searching || self.navigating;
+        let open = self.rail_open || self.navigating;
         let on_stage = !self.page_is_open() && self.viewed_turn().is_none();
         let trash = self.show_trash;
-        let count = self.rows(open, cx).len();
+        let count = self.rows(open).len();
         let naming = self.naming.is_some();
         let danger = cx.theme().danger;
         v_flex()
@@ -596,21 +609,13 @@ impl Workspace {
                 .on_click(cx.listener(|this, _, window, cx| this.select(None, window, cx))),
             )
             .child(
-                h_flex()
-                    .id("search")
-                    .key_context("RailSearch")
-                    .w(px(RAIL_OPEN))
-                    .h(px(RAIL_BUTTON))
-                    .flex_shrink_0()
-                    .cursor_pointer()
-                    .child(self.rail_icon(IconName::Search, to_user::FIND, cx))
-                    .child(
-                        div()
-                            .flex_1()
-                            .pr_3()
-                            .child(Input::new(&self.search).small()),
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| this.find_job(window, cx))),
+                self.rail_button(
+                    "search",
+                    IconName::Search,
+                    (to_user::FIND, to_user::FIND),
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.find_job(window, cx))),
             )
             .child(
                 h_flex()
@@ -669,7 +674,7 @@ impl Workspace {
                             "jobs",
                             count,
                             cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
-                                let rows = this.rows(open, cx);
+                                let rows = this.rows(open);
                                 let rows = rows.into_iter().skip(range.start).take(range.len());
                                 rows.map(|row| this.rail_item(row, open, window, cx))
                                     .collect::<Vec<_>>()
@@ -687,7 +692,7 @@ impl Workspace {
                         this.scroll_while_dragging(event, cx)
                     }))
                     .on_drop(cx.listener(|this, drag: &RowDrag, _, cx| {
-                        if !this.is_filtered(cx) {
+                        if !this.show_trash {
                             this.drop_on(drag.row.clone(), None, cx)
                         }
                     })),
@@ -849,7 +854,7 @@ impl Workspace {
     }
 
     fn rail_icon(&self, icon: impl Into<Icon>, short: &'static str, cx: &App) -> Div {
-        let open = self.rail_open || self.searching || self.navigating;
+        let open = self.rail_open || self.navigating;
         v_flex()
             .w(px(RAIL))
             .flex_shrink_0()
@@ -928,6 +933,7 @@ impl Workspace {
                 .child(area.name.clone())
                 .when(!here && waiting.contains(&ix), |this| {
                     this.child(dot(cx.theme().warning))
+                        .tooltip(|window, cx| Tooltip::new(to_user::UNREAD_HERE).build(window, cx))
                 })
                 .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
                 .drag_over::<RowDrag>(move |this, _, _, _| this.bg(accent.opacity(0.35)))
@@ -986,24 +992,8 @@ impl Workspace {
                 .child(label)
         };
         let item = match &row {
-            Row::Pins => Some(
-                h_flex()
-                    .size_full()
-                    .pl(px(OUTDENT))
-                    .gap_1p5()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(pin_icon().xsmall())
-                    .child(to_user::PINNED)
-                    .into_any_element(),
-            ),
-            Row::Line => Some(
-                h_flex()
-                    .size_full()
-                    .px(px(OUTDENT))
-                    .child(div().w_full().h_px().bg(cx.theme().border))
-                    .into_any_element(),
-            ),
+            Row::Pins => Some(section(to_user::PINNED, cx)),
+            Row::Projects => Some(section(to_user::PROJECTS, cx)),
             Row::Job(id) => self.job(id).map(|job| self.rail_row(job, open, cx)),
             Row::Project(id) => Some(self.project_row(id, cx)),
             Row::Rest(id, left_out) => {
@@ -1048,19 +1038,21 @@ impl Workspace {
             .w(px(RAIL_OPEN))
             .h(px(ROW))
             .when(held, |this| this.opacity(0.45))
-            .when(reached, |this| this.bg(accent.opacity(0.22)))
-            .children(item)
             .when(reached, |this| {
                 this.child(
                     div()
                         .absolute()
-                        .left_0()
+                        .left(px(INSET))
+                        .right(px(INSET))
                         .top_0()
-                        .w(px(3.))
                         .h_full()
-                        .bg(accent),
+                        .rounded(cx.theme().radius)
+                        .border_1()
+                        .border_color(accent.opacity(0.5))
+                        .bg(accent.opacity(0.14)),
                 )
             })
+            .children(item)
             .into_any_element()
     }
 
@@ -1139,12 +1131,14 @@ impl Workspace {
         })
     }
 
-    fn row_button(&self, group: &'static str, menu: RowMenu) -> impl IntoElement + use<> {
+    fn row_button(&self, group: &'static str, menu: RowMenu, cx: &App) -> impl IntoElement + use<> {
         let holds = div().id("more").on_click(|_, _, cx| cx.stop_propagation());
         let holds = holds
             .opacity(0.)
             .group_hover(group, |this| this.opacity(1.));
-        holds.flex_shrink_0().pr_1().child(
+        let holds = holds.absolute().right_0().top_0().h_full().px_1();
+        let holds = holds.flex().items_center().rounded(cx.theme().radius);
+        holds.bg(cx.theme().sidebar_accent).child(
             Button::new("more")
                 .ghost()
                 .xsmall()
@@ -1161,8 +1155,8 @@ impl Workspace {
         Button::new("sort")
             .ghost()
             .xsmall()
-            .icon(IconName::Ellipsis)
-            .tooltip(to_user::LIST_OPTIONS)
+            .label(to_user::LIST_OPTIONS)
+            .dropdown_caret(true)
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
                 let orders = [Sort::Manual, Sort::Recent, Sort::Name];
                 let menu = orders.into_iter().fold(menu, |menu, sort| {
@@ -1213,17 +1207,24 @@ impl Workspace {
         let waiting = !project.open && jobs.iter().any(|j| j.waiting().is_some());
         let running = !project.open && jobs.iter().any(|j| j.is_running());
         let (accent, muted) = (cx.theme().primary, cx.theme().muted_foreground);
-        let arrow = match project.open {
+        let folded = match project.open {
             true => IconName::ChevronDown,
             false => IconName::ChevronRight,
+        };
+        let arrow = match project.open {
+            true => IconName::FolderOpen,
+            false => IconName::Folder,
         };
         let row = h_flex()
             .relative()
             .id(SharedString::from(format!("project-{id}")))
             .group("project")
-            .w(px(RAIL_OPEN))
-            .h(px(ROW))
-            .pl(px(OUTDENT))
+            .w(px(RAIL_OPEN - 2. * INSET))
+            .h_full()
+            .ml(px(INSET))
+            .rounded(cx.theme().radius)
+            .pl(px(OUTDENT - INSET))
+            .gap_2()
             .text_sm();
         if self.naming == Some(Naming::Project(id.into())) {
             let name = div().flex_1().pr_3().child(Input::new(&self.name).small());
@@ -1240,28 +1241,22 @@ impl Workspace {
             .aria_label(project.name.clone())
             .cursor_pointer()
             .hover(|this| this.bg(cx.theme().sidebar_accent))
-            .child(
-                div()
-                    .pr_1()
-                    .child(Icon::new(arrow).xsmall().text_color(muted)),
-            )
-            .child(
-                whole_name("name", project.name.clone(), project.name.clone(), 0.)
-                    .flex_1()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(muted),
-            )
-            .when(waiting, |this| this.child(dot(cx.theme().warning)))
+            .child(Icon::new(arrow).small().text_color(muted))
+            .child(whole_name("name", project.name.clone(), project.name.clone(), 0.).flex_1())
+            .when(waiting, |this| {
+                let unread = div().flex_shrink_0().text_xs().child(to_user::UNREAD_HERE);
+                this.child(unread.text_color(cx.theme().warning))
+            })
             .when(running && !waiting, |this| {
                 this.child(breathing_dot("project-running", accent))
             })
-            .when(!project.open && !jobs.is_empty(), |this| {
-                let count = div().pl_2().pr_1().text_xs().text_color(muted);
-                this.child(count.child(jobs.len().to_string()))
-            })
             .when(pinned, |this| this.child(pin_mark(muted).pr_1()))
-            .child(self.row_button("project", menu.clone()))
+            .child(
+                div()
+                    .pr_2()
+                    .child(Icon::new(folded).xsmall().text_color(muted)),
+            )
+            .child(self.row_button("project", menu.clone(), cx))
             .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
             .drag_over::<RowDrag>(move |this, _, _, _| this.bg(accent.opacity(0.35)))
             .on_drop(cx.listener(move |this, drag: &RowDrag, _, cx| {
@@ -1300,7 +1295,7 @@ impl Workspace {
             row: Row::Job(id.clone()),
             name: job.title.clone().into(),
         };
-        let target = (!self.is_filtered(cx)).then(|| job.id.clone());
+        let target = (!self.show_trash).then(|| job.id.clone());
         let pinned = self.shelf.is_pinned(&job.id);
         let menu = self.row_menu(&Row::Job(job.id.clone()), cx);
         let accent = cx.theme().primary;
@@ -1333,32 +1328,32 @@ impl Workspace {
             .role(Role::Button)
             .aria_label(job.title.clone())
             .relative()
-            .w(px(RAIL_OPEN))
-            .h(px(ROW))
+            .w(px(RAIL_OPEN - 2. * INSET))
+            .h_full()
+            .ml(px(INSET))
+            .rounded(cx.theme().radius)
             .flex_shrink_0()
             .text_sm()
             .cursor_pointer()
-            .pl(px(INDENT))
-            .when(selected && open, |this| {
-                this.bg(cx.theme().sidebar_accent)
-                    .font_weight(FontWeight::SEMIBOLD)
-            })
+            .pl(px(match pinned || days_left.is_some() {
+                true => OUTDENT - INSET,
+                false => INDENT - INSET,
+            }))
+            .when(selected && open, |this| this.bg(cx.theme().sidebar_accent))
             .hover(|this| this.bg(cx.theme().sidebar_accent))
             .child(
                 whole_name("name", job.title.clone(), job.whole_title(), 0.)
                     .flex_1()
                     .pr_3()
-                    .when(!selected || !open, |this| this.text_color(muted)),
+                    .when(!selected && mark.is_none(), |this| this.text_color(muted)),
             )
-            .when(open && pinned && self.is_filtered(cx), |this| {
-                this.child(pin_mark(muted))
-            })
             .when_some(state, |this, state| {
                 this.child(div().pr_2().text_xs().text_color(muted).child(state))
             })
-            .when_some(mark, |this, color| {
-                this.child(div().pr_4().child(dot(color)))
-            })
+            .when_some(
+                mark.filter(|_| waiting != Some(Waiting::Finished)),
+                |this, color| this.child(div().pr_4().child(dot(color))),
+            )
             .when_some(running.filter(|_| mark.is_none()), |this, provider| {
                 let dot = breathing_dot("running", provider_color(provider));
                 this.child(div().pr_4().child(dot))
@@ -1379,7 +1374,7 @@ impl Workspace {
                     )
             })
             .when(open && days_left.is_none(), |this| {
-                this.child(self.row_button("job", menu.clone()))
+                this.child(self.row_button("job", menu.clone(), cx))
             })
             .when(days_left.is_none(), |this| {
                 this.on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
@@ -3552,7 +3547,7 @@ impl Render for Workspace {
         let writing = self.composer.focus_handle(cx).is_focused(window);
         let resting = self.desk_focus.is_focused(window);
         let listed = self.rail_focus.is_focused(window);
-        if !listed && self.naming.is_none() && !self.searching {
+        if !listed && self.naming.is_none() {
             self.navigating = false;
         }
         if self.stage.is_some() {
@@ -3679,6 +3674,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ToggleList, window, cx| this.toggle_list(window, cx)))
             .on_action(cx.listener(|this, _: &ListUp, _, cx| this.move_cursor(-1, cx)))
             .on_action(cx.listener(|this, _: &ListDown, window, cx| this.cursor_down(window, cx)))
+            .on_action(cx.listener(|this, _: &ResultDown, _, cx| this.step_result(1, cx)))
+            .on_action(cx.listener(|this, _: &ResultUp, _, cx| this.step_result(-1, cx)))
             .on_action(cx.listener(|this, _: &ListIn, _, cx| this.cursor_in(cx)))
             .on_action(cx.listener(|this, _: &ListOut, _, cx| this.cursor_out(cx)))
             .on_action(
@@ -3769,6 +3766,7 @@ impl Render for Workspace {
             .child(div().size_full().child(main))
             .child(self.rail(cx))
             .children(self.stage_view(window, cx))
+            .when(self.searching, |this| this.child(self.search_view(cx)))
             .when(self.show_keys, |this| this.child(self.key_sheet(cx)))
     }
 }

@@ -75,7 +75,7 @@ pub const SHORTCUTS: [(&str, &[(&str, &str)]); 4] = [
 
 pub const NEW_JOB: &str = "Yeni sohbet";
 pub const NEW_JOB_HERE: &str = "Yeni sohbet  ⌘N";
-pub const FIND_JOB: &str = "Sohbet ara";
+pub const FIND_JOB: &str = "Başlıklarda ve mesajlarda ara";
 pub const AREA_WORK: &str = "İş";
 pub const AREA_PERSONAL: &str = "Kişisel";
 pub const NO_FOLDER_PROJECT: &str = "Klasörsüz";
@@ -93,7 +93,6 @@ pub const PROJECT_NOT_EMPTY: &str = "Projede sohbet var. Önce taşı veya çöp
 pub const PIN: &str = "Sabitle  ⌘P";
 pub const PINNED: &str = "Sabitlenenler";
 pub const UNPIN: &str = "Sabitlemeyi kaldır  ⌘P";
-pub const ORDER: &str = "Sırala";
 pub fn order(sort: Sort) -> &'static str {
     match sort {
         Sort::Manual => "Elle",
@@ -110,6 +109,10 @@ pub const KEYS: &str = "Kısayollar";
 pub const TRASH_SHORT: &str = "Çöp";
 pub const BACK: &str = "Geri";
 pub const TRASH_EMPTY: &str = "Çöp kutusu boş. Silinenler 30 gün saklanır.";
+pub const SEARCHING_MESSAGES: &str = "Mesajlarda aranıyor";
+pub const RECENT_CHATS: &str = "Son sohbetler";
+pub const UNREAD_HERE: &str = "okunmamış";
+pub const PROJECTS: &str = "Projeler";
 pub const NOTHING_FOUND: &str = "Sonuç yok";
 pub fn question_of(now: usize, count: usize) -> String {
     format!("Soru {now} / {count}")
@@ -169,7 +172,8 @@ pub const CHAT_IS_GONE: &str = "Bu sohbet silinmiş.";
 pub const GO_TO_CHAT: &str = "Sohbete git";
 pub const OPEN_FILE: &str = "Dosyayı aç";
 pub const OPEN_FOLDER: &str = "Klasörü aç";
-pub const LIST_OPTIONS: &str = "Sırala, alan ekle, çöp kutusu";
+pub const LIST_OPTIONS: &str = "Düzenle";
+pub const SEARCH_KEYS: &str = "↑ ↓ seç     Enter aç     Esc kapat";
 
 pub fn save_to(vault: &Path) -> String {
     let name = vault.file_name().unwrap_or_default().to_string_lossy();

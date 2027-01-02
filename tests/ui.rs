@@ -599,6 +599,40 @@ fn saved_answers_are_listed_and_lead_back_to_their_chat(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
+fn search_also_finds_what_was_said_and_opens_that_question(cx: &mut TestAppContext) {
+    cx.update(ui::bind_keys);
+    let (_world, workspace, cx) = open(cx, ANSWERS, &[Provider::Chatgpt]);
+    for prompt in ["ilk soru", "kahve ısıtıcısı", "son soru"] {
+        workspace.update(cx, |w, cx| {
+            assert!(w.send(prompt.into(), vec![Provider::Chatgpt], cx));
+        });
+        settle(&workspace, cx);
+    }
+    let id = workspace.read_with(cx, |w, _| w.jobs()[0].id.clone());
+    cx.update(|window, cx| workspace.update(cx, |w, cx| w.select(None, window, cx)));
+    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_input("ISITICI");
+    for _ in 0..500 {
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        if !workspace.read_with(cx, |w, _| w.is_searching_messages()) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    workspace.read_with(cx, |w, cx| {
+        let results = w.search_results(cx);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].1.unwrap().text, "kahve ısıtıcısı");
+    });
+    cx.simulate_keystrokes("enter");
+    workspace.read_with(cx, |w, _| {
+        assert_eq!(w.selected(), Some(id.as_str()));
+        assert_eq!(w.viewed_turn(), Some(1));
+    });
+}
+
+#[gpui_kit::test]
 fn the_right_edge_opens_what_was_looked_at_last(cx: &mut TestAppContext) {
     let (world, workspace, cx) = open(cx, ANSWERS, &[Provider::Chatgpt]);
     for prompt in ["bir", "iki", "üç"] {

@@ -4,6 +4,7 @@ mod list;
 mod notes;
 mod recents;
 mod scroll;
+mod search;
 mod settings;
 mod show;
 mod view;
@@ -15,6 +16,7 @@ use crate::{
     alarm::Alarm,
     approval::{self, Pending},
     attach, beyin, figure,
+    find::{self, Found, Query},
     follow::{self, Follow, Offer},
     island::{self, Island, Press},
     limits::{self, Limit},
@@ -47,7 +49,10 @@ use std::{
     collections::{HashMap, HashSet},
     ops::Range,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::{runtime::Handle, task::AbortHandle};
@@ -80,6 +85,8 @@ actions!(
         ToggleList,
         ListUp,
         ListDown,
+        ResultUp,
+        ResultDown,
         ListIn,
         ListOut,
         ListOpen,
@@ -145,7 +152,10 @@ const LIST: Option<&str> = Some("RailList");
 
 pub fn follow_system(window: &mut Window, cx: &mut App) {
     Theme::sync_system_appearance(Some(window), cx);
-    Theme::update(cx, |theme| theme.selection = hsla(0.6, 0.9, 0.6, 0.45));
+    Theme::update(cx, |theme| {
+        theme.selection = hsla(0.6, 0.9, 0.6, 0.45);
+        theme.focus_ring = false;
+    });
 }
 
 pub fn bind_keys(cx: &mut App) {
@@ -162,7 +172,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-alt-n", NewArea, None),
         KeyBinding::new("up", ListUp, LIST),
         KeyBinding::new("down", ListDown, LIST),
-        KeyBinding::new("down", ListDown, Some("RailSearch > Input")),
+        KeyBinding::new("down", ResultDown, Some("Search > Input")),
+        KeyBinding::new("up", ResultUp, Some("Search > Input")),
         KeyBinding::new("right", ListIn, LIST),
         KeyBinding::new("left", ListOut, LIST),
         KeyBinding::new("enter", ListOpen, LIST),
@@ -268,6 +279,14 @@ pub struct Backend {
 
 fn note_id(key: &AnswerKey) -> String {
     format!("masa-{}-{}-{}", key.0, key.1, key.2)
+}
+
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -383,6 +402,11 @@ pub struct Workspace {
     desk_scroll: ScrollHandle,
     search: Entity<InputState>,
     searching: bool,
+    search_cursor: usize,
+    search_scroll: ScrollHandle,
+    /// `None` while the messages are still being read.
+    found: Option<HashMap<String, Found>>,
+    search_waits: Option<(Task<()>, StopOnDrop)>,
     show_trash: bool,
     row_is_dragged: bool,
     stage: Option<DrawingKey>,
@@ -484,8 +508,8 @@ impl Workspace {
                 }
             }),
             cx.subscribe_in(&search, window, |this, _, event, window, cx| match event {
-                InputEvent::Change => cx.notify(),
-                InputEvent::PressEnter { .. } => this.open_first_match(window, cx),
+                InputEvent::Change => this.search_messages(cx),
+                InputEvent::PressEnter { .. } => this.open_result(this.search_cursor, window, cx),
                 _ => {}
             }),
             cx.subscribe_in(
@@ -581,6 +605,10 @@ impl Workspace {
             desk_scroll: ScrollHandle::new(),
             search,
             searching: false,
+            search_cursor: 0,
+            search_scroll: ScrollHandle::new(),
+            found: Some(HashMap::new()),
+            search_waits: None,
             show_trash: false,
             row_is_dragged: false,
             stage: None,
@@ -1745,21 +1773,6 @@ impl Workspace {
         }
     }
 
-    fn find_job(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.searching = true;
-        self.search.update(cx, |state, cx| state.focus(window, cx));
-        cx.notify();
-    }
-
-    fn open_first_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let query = self.search.read(cx).value().to_string();
-        let found = view::rail_order(&self.jobs, &query, self.show_trash);
-        if let Some(id) = found.first().map(|j| j.id.clone()) {
-            self.leave_search(window, cx);
-            self.select(Some(id), window, cx);
-        }
-    }
-
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.reply_box.focus_handle(cx).is_focused(window) {
             self.dismiss_toast(window, cx);
@@ -1794,16 +1807,6 @@ impl Workspace {
         } else if !held && self.selected.is_none() && self.is_talking() {
             self.stop_talking(cx);
         }
-    }
-
-    fn leave_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.searching = false;
-        self.navigating = false;
-        self.search
-            .update(cx, |state, cx| state.set_value("", window, cx));
-        self.composer
-            .update(cx, |state, cx| state.focus(window, cx));
-        cx.notify();
     }
 
     pub fn viewed_turn(&self) -> Option<usize> {
