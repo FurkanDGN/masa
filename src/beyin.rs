@@ -100,6 +100,15 @@ pub async fn save(vault: &Path, event_id: &str, summary: &str, notes: &[Note]) -
     run(vault, &args).await.map(drop)
 }
 
+/// Beyin names receipt files by hash, so the note is found by its event id.
+pub fn saved_note(vault: &Path, event_id: &str) -> Option<PathBuf> {
+    let id = format!("\"event_id\": \"{event_id}\"");
+    let files = std::fs::read_dir(vault.join("receipts")).ok()?;
+    files
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .find(|path| std::fs::read_to_string(path).is_ok_and(|text| text.contains(&id)))
+}
+
 const RELEASES: &str = "https://api.github.com/repos/avenoxai/avenoxbeyin/releases/latest";
 const DOWNLOADS: &str = "https://github.com/avenoxai/avenoxbeyin/releases/download/";
 
@@ -247,6 +256,20 @@ mod tests {
         fs::create_dir(&vault).unwrap();
         fs::write(vault.join("beyin.py"), "").unwrap();
         assert_eq!(newest_vault(&records), Some(vault));
+    }
+
+    #[test]
+    fn a_saved_note_is_found_by_its_event_id() {
+        let vault = tempfile::tempdir().unwrap();
+        let receipts = vault.path().join("receipts");
+        fs::create_dir(&receipts).unwrap();
+        for (file, id) in [("x.md", "masa-a-0-1"), ("y.md", "masa-a-0-10")] {
+            let text = format!("---\n{{\n  \"event_id\": \"{id}\"\n}}\n---\n");
+            fs::write(receipts.join(file), text).unwrap();
+        }
+        let note = |id| saved_note(vault.path(), id);
+        assert_eq!(note("masa-a-0-1"), Some(receipts.join("x.md")));
+        assert_eq!(note("masa-b-0-0"), None);
     }
 
     #[test]

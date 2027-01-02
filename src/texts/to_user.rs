@@ -49,7 +49,7 @@ pub const SHORTCUTS: [(&str, &[(&str, &str)]); 4] = [
             ("⌘D", "Çizimi büyüt, küçült"),
             ("←  →", "Çizimde önceki, sonraki adım"),
             ("⌘B", "Cevapları birleştir"),
-            ("⌘S", "Beyin'e kaydet"),
+            ("⌘S", "Cevabı not olarak kaydet"),
             ("⇧⌘C", "Cevabı kopyala"),
             ("⌘R", "Hatalı cevabı tekrar dene"),
             ("⌘←  ⌘→", "Sorularda geri, ileri"),
@@ -161,8 +161,14 @@ pub const MERGE: &str = "Birleştir";
 pub const RETRY: &str = "Tekrar dene";
 pub const COPY: &str = "Kopyala";
 pub const COPIED: &str = "Kopyalandı.";
-pub const SAVED_TO_NOTES: &str = "Beyin'e kaydedildi";
-pub const SAVE_TO_NOTES: &str = "Beyin'e kaydet";
+pub const SAVED_TO_NOTES: &str = "Kaydedildi, notu aç";
+pub const NOTE_GONE: &str = "Kaydedilen not bulunamadı.";
+
+pub fn save_to(vault: &Path) -> String {
+    let name = vault.file_name().unwrap_or_default().to_string_lossy();
+    format!("{name} klasörüne kaydet")
+}
+
 pub const SHOULD_CHECK: &str = "ile kontrol et";
 pub const NOTES: &str = "Beyin";
 pub const KEEP: &str = "sakla";
@@ -209,7 +215,8 @@ pub const CONNECTED: &str = "Bağlı";
 pub const SIGN_IN_NEEDED: &str = "Giriş gerekiyor";
 pub const SIGN_IN_AGAIN: &str = "Yeniden giriş";
 pub const SIGN_IN: &str = "Giriş yap";
-pub const ABOUT_NOTES: &str = "Mesajınla ilgili notlar modele gönderilir.";
+pub const ABOUT_NOTES: &str =
+    "Mesajınla ilgili notlar modele gönderilir. Kaydettiğin cevaplar receipts klasörüne yazılır.";
 pub const NO_NOTES_HERE: &str = "Bu klasörde Beyin kurulu değil.";
 pub const INSTALLING_NOTES: &str = "~/Beynim klasörüne kuruluyor";
 pub const NOTES_OFF: &str = "Kapalı";
