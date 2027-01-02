@@ -57,7 +57,7 @@ pub(super) struct Talk {
     pub(super) scroll: ScrollHandle,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Group {
     Waiting,
     Running,
@@ -112,6 +112,28 @@ impl Workspace {
             }
         }
         cx.notify();
+    }
+
+    pub(super) fn talk_now(&self) -> (Vec<(bool, String)>, Vec<Offer>) {
+        let lines = self.talk.lines.iter().filter(|line| !line.text.is_empty());
+        let lines = lines.map(|line| (line.mine, line.text.clone()));
+        (lines.collect(), self.talk.offers.clone())
+    }
+
+    pub(super) fn remember_talk(
+        &mut self,
+        lines: Vec<(bool, String)>,
+        offers: Vec<Offer>,
+        cx: &mut Context<Self>,
+    ) {
+        self.talk.forgot = !lines.is_empty();
+        let lines = lines.into_iter().map(|(mine, text)| {
+            let view = cx.new(|cx| TextViewState::markdown(&text, cx));
+            Line { mine, text, view }
+        });
+        self.talk.lines = lines.collect();
+        self.talk.offers = offers;
+        self.talk.scroll.scroll_to_bottom();
     }
 
     pub(super) fn submit_talk(&mut self, window: &mut Window, cx: &mut Context<Self>) {

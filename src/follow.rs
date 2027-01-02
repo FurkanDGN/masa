@@ -352,7 +352,7 @@ fn tail(text: &str, limit: usize) -> String {
         .collect()
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Offer {
     #[serde(rename = "ad")]
     pub label: String,

@@ -259,6 +259,9 @@ pub struct Answer {
     pub stopped_by: Option<String>,
     #[serde(default)]
     pub steps: Vec<Step>,
+    /// It was running when the app was closed.
+    #[serde(skip)]
+    pub cut: bool,
 }
 
 impl Answer {
@@ -277,6 +280,7 @@ impl Answer {
             drawings: Vec::new(),
             stopped_by: None,
             steps: Vec::new(),
+            cut: false,
         }
     }
 
@@ -563,6 +567,29 @@ impl Job {
 
     pub fn is_parked(&self) -> bool {
         self.turns.is_empty() && !self.archived && self.swarm.is_none()
+    }
+
+    pub fn was_cut(&self) -> bool {
+        !self.cut_agents().is_empty()
+    }
+
+    /// The agents of the last turn that were at work when the app was closed.
+    pub fn cut_agents(&self) -> Vec<Provider> {
+        let answers = self.turns.last().into_iter().flat_map(|t| &t.answers);
+        let cut: Vec<_> = answers.filter(|a| a.cut).collect();
+        // An agent that only checks is started when the others are done.
+        let writes = cut.iter().any(|a| !a.reads);
+        let cut = cut.into_iter().filter(|a| !(writes && a.has_not_begun()));
+        cut.map(|a| a.provider).collect()
+    }
+
+    /// What was not sent yet goes back into the message box.
+    pub fn take_back_queue(&mut self) {
+        if !self.queue.is_empty() {
+            let unsent = self.queue.drain(..).chain([self.draft.clone()]);
+            let unsent: Vec<_> = unsent.filter(|text| !text.is_empty()).collect();
+            self.draft = crate::attach::merge(&unsent);
+        }
     }
 
     pub fn is_listed(&self) -> bool {

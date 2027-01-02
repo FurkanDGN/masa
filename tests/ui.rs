@@ -32,15 +32,34 @@ fn open<'a>(
     cx.update(gpui_kit::init);
     let dir = tempfile::tempdir().unwrap();
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let store = Store::open(dir.path().into()).unwrap();
+    let (store, workspace, cx) = start(cx, dir.path(), &runtime, script, installed);
+    (
+        World {
+            _dir: dir,
+            _runtime: runtime,
+            store,
+        },
+        workspace,
+        cx,
+    )
+}
+
+fn start<'a>(
+    cx: &'a mut TestAppContext,
+    root: &Path,
+    runtime: &tokio::runtime::Runtime,
+    script: &str,
+    installed: &[Provider],
+) -> (Store, Entity<Workspace>, &'a mut VisualTestContext) {
+    let store = Store::open(root.into()).unwrap();
     let backend = Backend {
         store: store.clone(),
         agents: Agents {
             programs: installed
                 .iter()
-                .map(|p| (*p, program(dir.path(), script)))
+                .map(|p| (*p, program(root, script)))
                 .collect(),
-            root: dir.path().into(),
+            root: root.into(),
             door: "masa".into(),
             run: 0,
         },
@@ -56,20 +75,12 @@ fn open<'a>(
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
     for _ in 0..200 {
-        if dir.path().join("kapi.sock").exists() {
+        if root.join("kapi.sock").exists() {
             break;
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    (
-        World {
-            _dir: dir,
-            _runtime: runtime,
-            store,
-        },
-        workspace.unwrap(),
-        cx,
-    )
+    (store, workspace.unwrap(), cx)
 }
 
 fn settle(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
@@ -753,7 +764,11 @@ fn saved_answers_are_listed_and_lead_back_to_their_chat(cx: &mut TestAppContext)
     cx.update(|window, cx| {
         workspace.update(cx, |w, cx| {
             w.settings.vault = Some(vault.path().into());
-            w.open_notes(Some(&key), window, cx);
+            w.open_notes(
+                Some(format!("masa-{}-{}-{}", key.0, key.1, key.2)),
+                window,
+                cx,
+            );
             assert!(w.page_is_open());
         })
     });
@@ -2732,5 +2747,94 @@ echo '{"type":"turn.completed"}'"#;
     workspace.read_with(cx, |w, _| {
         assert_ne!(w.selected(), Some(chat.as_str()));
         assert_eq!(w.jobs().iter().filter(|j| j.swarm.is_some()).count(), 1);
+    });
+}
+
+#[gpui_kit::test]
+fn the_next_start_shows_the_same_screen(cx: &mut TestAppContext) {
+    let (world, workspace, first) = open(cx, ANSWERS, &[Provider::Chatgpt]);
+    workspace.update(first, |w, cx| {
+        assert!(w.send("soru".into(), vec![Provider::Chatgpt], cx));
+    });
+    settle(&workspace, first);
+    first.simulate_input("sohbette yarım");
+    first.update(|window, cx| workspace.update(cx, |w, cx| w.toggle_split(window, cx)));
+    redraw(&workspace, first);
+    let see = |w: &Workspace, cx: &gpui_kit::App| {
+        let shown: Vec<_> = w.shown().into_iter().map(String::from).collect();
+        let text = w.composer().read(cx).value().to_string();
+        (w.is_split(), w.is_on_the_right(), shown, text)
+    };
+    click(first, "half-1");
+    first.simulate_input("sağda yarım");
+    let before = workspace.read_with(first, see);
+    first.update(|window, cx| {
+        workspace.update(cx, |w, cx| {
+            w.open_settings(window, cx);
+            w.leave(Some(window), cx)
+        })
+    });
+
+    let (_store, again, cx) = start(
+        cx,
+        world._dir.path(),
+        &world._runtime,
+        ANSWERS,
+        &[Provider::Chatgpt],
+    );
+    cx.update(|window, cx| again.update(cx, |w, cx| w.come_back(window, cx)));
+    cx.run_until_parked();
+    assert_eq!(again.read_with(cx, see), before);
+    assert!(again.read_with(cx, |w, _| w.page_is_open()));
+    cx.update(|window, cx| {
+        again.update(cx, |w, cx| {
+            let here = w.selected().map(String::from);
+            w.select(here, window, cx)
+        })
+    });
+    redraw(&again, cx);
+    click(cx, "half-0");
+    let left = again.read_with(cx, see);
+    assert_eq!(left.3, "sohbette yarım");
+}
+
+#[gpui_kit::test]
+fn work_cut_by_closing_goes_on_but_not_twice(cx: &mut TestAppContext) {
+    let (world, workspace, first) = open(cx, HANGS, &[Provider::Chatgpt]);
+    workspace.update(first, |w, cx| {
+        assert!(w.send("uzun iş".into(), vec![Provider::Chatgpt], cx));
+        assert!(w.send("bunu da yap".into(), vec![Provider::Chatgpt], cx));
+        w.leave(None, cx);
+    });
+    let root = world._dir.path();
+    let (runtime, agents) = (&world._runtime, &[Provider::Chatgpt]);
+    let (store, again, second) = start(cx, root, runtime, ANSWERS, agents);
+    second.update(|window, cx| again.update(cx, |w, cx| w.come_back(window, cx)));
+    again.read_with(second, |w, _| assert!(w.jobs()[0].is_running()));
+    settle(&again, second);
+    again.read_with(second, |w, _| {
+        let job = &w.jobs()[0];
+        let answer = &job.turns[0].answers[0];
+        assert_eq!((job.turns.len(), job.queue.len()), (1, 0));
+        assert_eq!(answer.status, AnswerStatus::Done);
+        assert!(answer.text.ends_with("merhaba"));
+        assert!(answer.steps.iter().any(|step| step.what == "bunu da yap"));
+    });
+
+    // The app broke down right after it took the work up.
+    let mut job = store.jobs().unwrap().0.remove(0);
+    job.turns[0].answers[0].status = AnswerStatus::Running;
+    job.queue.push("söylenmeyen".into());
+    store.save_job(&job).unwrap();
+    second.update(|window, cx| again.update(cx, |w, cx| w.keep_screen(Some(window), cx)));
+    let (_, third, cx) = start(cx, root, runtime, ANSWERS, agents);
+    cx.update(|window, cx| third.update(cx, |w, cx| w.come_back(window, cx)));
+    third.read_with(cx, |w, cx| {
+        assert!(!w.jobs()[0].is_running());
+        assert_eq!(
+            w.jobs()[0].turns[0].answers[0].status,
+            AnswerStatus::Stopped
+        );
+        assert!(w.composer().read(cx).value().contains("söylenmeyen"));
     });
 }

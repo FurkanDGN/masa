@@ -9,6 +9,7 @@ mod halves;
 mod list;
 mod notes;
 mod recents;
+mod screen;
 mod scroll;
 mod search;
 mod settings;
@@ -52,6 +53,7 @@ use gpui_kit::{
 };
 use list::{Naming, Row};
 use notes::{NotesEvent, NotesPage};
+pub use screen::Screen;
 use settings::{SettingsEvent, SettingsPage};
 use show::Show;
 use std::{
@@ -278,11 +280,14 @@ struct Place {
     closed: Option<Instant>,
     size: Option<usize>,
     changed: Option<Instant>,
+    /// Where it was scrolled to when the app was closed, until its text has its final height.
+    back: Option<(Pixels, Option<Instant>)>,
 }
 
 impl Place {
     fn go_to_end(&mut self) {
         (self.loose, self.moved, self.size) = (false, false, Some(0));
+        self.back = None;
     }
 }
 
@@ -481,6 +486,10 @@ pub struct Workspace {
     refocus: bool,
     /// Of the half being drawn.
     wide: f32,
+    /// As it was written to the disk last.
+    screen: Screen,
+    /// Chats that went on by themselves after this start.
+    taken_up: Vec<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -691,6 +700,8 @@ impl Workspace {
             in_use: true,
             refocus: false,
             wide: 0.,
+            screen: Screen::default(),
+            taken_up: Vec::new(),
             _subscriptions: subscriptions,
         };
         workspace.split_as_before(window, cx);
@@ -1743,26 +1754,8 @@ impl Workspace {
         self.talk_open = false;
         (self.writes_to, self.answers_post) = (None, None);
         self.desk_tab.take();
-        if let Some(stub) = id
-            .as_deref()
-            .and_then(|id| self.job(id))
-            .filter(|j| j.archived)
-        {
-            match self.backend.store.archived_job(&stub.id) {
-                Ok(whole) => {
-                    if let Some(job) = self.job_mut(&whole.id) {
-                        let trashed_at = job.trashed_at;
-                        *job = Job {
-                            trashed_at,
-                            ..whole
-                        };
-                    }
-                }
-                Err(error) => {
-                    self.show_notice(to_user::old_job_not_opened(&error), cx);
-                    return;
-                }
-            }
+        if id.as_deref().is_some_and(|id| !self.fetch_archived(id, cx)) {
+            return;
         }
         if let Some(id) = id.as_deref().filter(|_| !self.show_trash) {
             self.show_place(id, cx);
@@ -1790,6 +1783,29 @@ impl Workspace {
             state.focus(window, cx)
         });
         cx.notify();
+    }
+
+    /// Reads the whole chat if only its name is known; false if that is not possible.
+    fn fetch_archived(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        let Some(stub) = self.job(id).filter(|j| j.archived) else {
+            return true;
+        };
+        match self.backend.store.archived_job(&stub.id) {
+            Ok(whole) => {
+                if let Some(job) = self.job_mut(&whole.id) {
+                    let trashed_at = job.trashed_at;
+                    *job = Job {
+                        trashed_at,
+                        ..whole
+                    };
+                }
+                true
+            }
+            Err(error) => {
+                self.show_notice(to_user::old_job_not_opened(&error), cx);
+                false
+            }
+        }
     }
 
     fn show_latest(&mut self) {
@@ -3308,7 +3324,7 @@ impl Workspace {
 
     pub fn open_notes(
         &mut self,
-        wanted: Option<&AnswerKey>,
+        wanted: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3316,7 +3332,7 @@ impl Workspace {
             return;
         };
         self.close_menu();
-        let page = cx.new(|_| NotesPage::new(vault.join("receipts"), wanted.map(note_id)));
+        let page = cx.new(|_| NotesPage::new(vault.join("receipts"), wanted));
         let subscription =
             cx.subscribe_in(&page, window, |this, _, event, window, cx| match event {
                 NotesEvent::Chat(id) if this.job(id).is_none() => {
