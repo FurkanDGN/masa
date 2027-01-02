@@ -4,6 +4,7 @@ use super::{
     *,
 };
 use crate::{
+    agents::SUGGESTION,
     approval::Sent,
     attach,
     board::{self, Board, Entry, MASA, Post, USER},
@@ -12,7 +13,7 @@ use crate::{
 use gpui_kit::{
     assets::IconName as Lucide,
     component::{
-        ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _,
+        ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         h_flex,
         menu::{DropdownMenu as _, PopupMenuItem},
@@ -51,6 +52,66 @@ impl Crew {
     fn size(&self) -> usize {
         self.counts.iter().sum()
     }
+
+    /// Only agents that are installed, and neither too few nor too many.
+    fn fit(mut self, here: [bool; 3]) -> Self {
+        for (count, here) in self.counts.iter_mut().zip(here) {
+            *count = if here { *count } else { 0 };
+        }
+        while self.size() > MOST {
+            if let Some(most) = self.counts.iter_mut().max() {
+                *most -= 1;
+            }
+        }
+        while self.size() < LEAST && here.contains(&true) {
+            let fewest = self.counts.iter_mut().zip(here).filter(|(_, here)| *here);
+            if let Some((count, _)) = fewest.min_by_key(|(count, _)| **count) {
+                *count += 1;
+            }
+        }
+        self.minutes = self.minutes.clamp(SHORTEST, LONGEST);
+        self
+    }
+}
+
+pub(super) struct Suggestion {
+    goal: String,
+    crew: Crew,
+}
+
+pub(super) fn suggestion(step: &Step) -> Option<Suggestion> {
+    let input = step.detail.strip_prefix(SUGGESTION)?;
+    let input: serde_json::Value = serde_json::from_str(input).ok()?;
+    let goal = input["hedef"].as_str()?.trim();
+    // Models send numbers both as numbers and as text.
+    let number = |name: &str| {
+        let text = input[name]
+            .as_str()
+            .and_then(|text| text.trim().parse().ok());
+        input[name].as_u64().or(text)
+    };
+    let count = |name| number(name).unwrap_or(0).min(MOST as u64) as usize;
+    (!goal.is_empty()).then(|| Suggestion {
+        goal: goal.into(),
+        crew: Crew {
+            counts: ["claude", "chatgpt", "gemini"].map(count),
+            minutes: number("dakika").unwrap_or(60),
+        },
+    })
+}
+
+fn team_box(title: &'static str, cx: &App) -> Div {
+    let muted = cx.theme().muted_foreground;
+    v_flex()
+        .w_full()
+        .flex_shrink_0()
+        .text_sm()
+        .text_color(muted)
+        .my_1()
+        .p_1()
+        .rounded(cx.theme().radius * 1.5)
+        .bg(cx.theme().foreground.opacity(0.05))
+        .child(div().px_2().py_1().text_xs().child(title))
 }
 
 #[derive(Default)]
@@ -208,7 +269,15 @@ impl Workspace {
     }
 
     pub fn crew(&self) -> Option<Crew> {
-        self.crew.filter(|_| self.selected.is_none())
+        self.crew.filter(|_| self.may_start_swarm())
+    }
+
+    /// An agent at work in the chat would write into the same folder.
+    fn may_start_swarm(&self) -> bool {
+        self.selected_job().is_none_or(|job| {
+            let idle = !job.is_running() && job.trashed_at.is_none();
+            idle && job.swarm.is_none() && job.under.is_none()
+        })
     }
 
     pub fn toggle_crew(&mut self, cx: &mut Context<Self>) {
@@ -248,7 +317,13 @@ impl Workspace {
         cx.notify();
     }
 
-    pub fn start_swarm(&mut self, goal: String, crew: Crew, cx: &mut Context<Self>) -> bool {
+    pub fn start_swarm(
+        &mut self,
+        goal: String,
+        crew: Crew,
+        from: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if crew.size() < 2 {
             self.show_notice(to_user::SWARM_NEEDS_TWO, cx);
             return false;
@@ -258,17 +333,37 @@ impl Workspace {
             names.extend((1..=count).map(|nth| (provider, format!("{} {nth}", provider.name()))));
         }
         let mut job = Job::new(&goal);
-        job.folder = self.new_folder.clone();
+        let from = from.and_then(|id| self.job(&id));
+        job.folder = match from {
+            Some(from) => Some(self.folder_of(from)),
+            None => self.new_folder.clone(),
+        };
+        let from = from.map(|from| Under {
+            job: from.id.clone(),
+            turn: from.turns.len().saturating_sub(1),
+        });
         job.swarm = Some(Swarm {
             goal: goal.clone(),
             minutes: crew.minutes,
             ends_at: now_millis() + crew.minutes * MINUTE,
+            from: from.clone(),
         });
         job.busy = true;
         let id = job.id.clone();
         self.notice = None;
         self.jobs.insert(0, job);
         self.add_to_shelf(&id, cx);
+        if let Some(from) = from {
+            let project = self.project_of(&from.job);
+            if let Some(project) = project.filter(|p| self.project_of(&id).as_ref() != Some(p)) {
+                self.shelf.move_job(&id, &project);
+                self.save_shelf(cx);
+            }
+            if let Some(job) = self.job_mut(&from.job) {
+                job.draft.clear();
+            }
+            self.save_job(&from.job, cx);
+        }
         self.new_in = None;
         self.show_place(&id, cx);
         self.has_looked(&id);
@@ -278,11 +373,186 @@ impl Workspace {
         for (provider, name) in &names {
             let others = names.iter().map(|(_, name)| name.as_str());
             let others: Vec<_> = others.filter(|other| other != name).collect();
-            let prompt = to_model::swarm(&goal, name, &others.join(", "), crew.minutes);
+            let told = self.goal_told(&id);
+            let prompt = to_model::swarm(&told, name, &others.join(", "), crew.minutes);
             self.join_swarm(&id, name, (goal.clone(), prompt), *provider, cx);
         }
         self.tend_swarm(&id, cx);
         true
+    }
+
+    /// The goal, with the chat it came from.
+    fn goal_told(&self, id: &str) -> String {
+        let Some(swarm) = self.job(id).and_then(|job| job.swarm.as_ref()) else {
+            return String::new();
+        };
+        let from = swarm.from.as_ref().and_then(|from| self.job(&from.job));
+        match from.map(Job::whole_story).filter(|story| !story.is_empty()) {
+            Some(story) => to_model::goal_from_chat(&swarm.goal, &story),
+            None => swarm.goal.clone(),
+        }
+    }
+
+    /// The chat a swarm was started from hears how it went with its next message.
+    fn report_to_chat(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(swarm) = self.job(id).and_then(|job| job.swarm.clone()) else {
+            return;
+        };
+        let Some(from) = swarm.from else {
+            return;
+        };
+        let team = self.team_of(id).into_iter();
+        let reports = team.map(|job| to_model::sub_agent_answer(&job.title, &said(job)));
+        let reports = reports.collect::<Vec<_>>().join("\n\n");
+        if let Some(job) = self.job_mut(&from.job) {
+            job.untold
+                .push(to_model::swarm_ended(&swarm.goal, &reports));
+            self.save_job(&from.job, cx);
+        }
+    }
+
+    fn swarms_of(&self, key: &AnswerKey) -> Vec<(&Job, &str)> {
+        let jobs = self.jobs.iter().filter(|job| job.trashed_at.is_none());
+        let swarms = jobs.filter_map(|job| {
+            let swarm = job.swarm.as_ref()?;
+            let from = swarm.from.as_ref()?;
+            (from.job == key.0 && from.turn == key.1).then_some((job, swarm.goal.as_str()))
+        });
+        swarms.collect()
+    }
+
+    /// Swarms started from this turn that no suggestion in it shows.
+    pub(super) fn swarms_from(
+        &self,
+        key: &AnswerKey,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let swarms = self.swarms_of(key);
+        if key.2 > 0 || swarms.is_empty() {
+            return None;
+        }
+        let answers = &self.job(&key.0)?.turns.get(key.1)?.answers;
+        let steps = answers.iter().flat_map(|answer| &answer.steps);
+        let suggested: Vec<_> = steps.filter_map(suggestion).map(|s| s.goal).collect();
+        let others = swarms.into_iter();
+        let others = others.filter(|(_, goal)| !suggested.iter().any(|known| known == goal));
+        let rows: Vec<_> = others
+            .map(|(job, goal)| self.swarm_row(job, goal, cx))
+            .collect();
+        (!rows.is_empty()).then(|| {
+            let list = team_box(to_user::SWARM_STARTED, cx);
+            list.children(rows).into_any_element()
+        })
+    }
+
+    fn swarm_row(&self, job: &Job, goal: &str, cx: &mut Context<Self>) -> Stateful<Div> {
+        let id = job.id.clone();
+        h_flex()
+            .id(SharedString::from(format!("swarm-of-{id}")))
+            .debug_selector(|| "swarm-from-here".into())
+            .role(Role::Button)
+            .aria_label(to_user::OPEN_SWARM)
+            .w_full()
+            .h(px(32.))
+            .px_2()
+            .gap_2()
+            .rounded(cx.theme().radius)
+            .cursor_pointer()
+            .hover(|this| this.bg(cx.theme().foreground.opacity(0.06)))
+            .child(Icon::new(Lucide::Network).small())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(cx.theme().foreground)
+                    .child(goal.lines().next().unwrap_or_default().to_string()),
+            )
+            .child(match job.busy {
+                true => to_user::WORKING,
+                false => to_user::FINISHED,
+            })
+            .child(Icon::new(IconName::ChevronRight).xsmall())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.select(Some(id.clone()), window, cx)
+            }))
+    }
+
+    /// What the user starts with one click when an agent suggests a swarm.
+    pub(super) fn suggestion_view(
+        &self,
+        key: &AnswerKey,
+        step: &Step,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let Suggestion { goal, crew } = suggestion(step)?;
+        let known = self.swarms_of(key);
+        let started = known.iter().find(|(_, known)| *known == goal);
+        let started = started.map(|(job, _)| job.id.clone());
+        let here = Provider::ALL.map(|provider| self.has_agent(provider));
+        let crew = crew.fit(here);
+        let counts = Provider::ALL.into_iter().zip(crew.counts);
+        let counts = counts
+            .filter(|(_, count)| *count > 0)
+            .map(|(provider, count)| {
+                h_flex()
+                    .gap_1p5()
+                    .child(dot(provider_color(provider)))
+                    .child(format!("{} {count}", provider.name()))
+            });
+        let counts: Vec<_> = counts.collect();
+        let from = key.0.clone();
+        let running = self.job(&key.0).is_some_and(Job::is_running);
+        let button = match started {
+            Some(id) => Button::new("open-swarm")
+                .outline()
+                .small()
+                .label(to_user::OPEN_SWARM)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.select(Some(id.clone()), window, cx)
+                })),
+            None => Button::new("start-suggested")
+                .primary()
+                .small()
+                .label(to_user::START_SWARM)
+                .disabled(running || step.failed)
+                .on_click(cx.listener({
+                    let goal = goal.clone();
+                    move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        if this.start_swarm(goal.clone(), crew, Some(from.clone()), cx) {
+                            let swarm = this.selected.clone();
+                            this.select(swarm, window, cx);
+                        }
+                    }
+                })),
+        };
+        let card = team_box(to_user::SWARM_SUGGESTION, cx)
+            .child(
+                div()
+                    .px_2()
+                    .text_color(cx.theme().foreground)
+                    .child(words(format!("goal-{}-{}", key.0, step.at), goal)),
+            )
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .px_2()
+                    .pt_2()
+                    .pb_1()
+                    .gap_4()
+                    .children(counts)
+                    .child(to_user::minutes(crew.minutes))
+                    .child(
+                        div()
+                            .ml_auto()
+                            .debug_selector(|| "start-suggested".into())
+                            .child(button),
+                    ),
+            );
+        Some(card.into_any_element())
     }
 
     fn join_swarm(
@@ -313,7 +583,7 @@ impl Workspace {
             return;
         };
         let left = swarm.ends_at.saturating_sub(now_millis()).div_ceil(MINUTE);
-        let prompt = to_model::swarm(&swarm.goal, &name, &others.join(", "), left);
+        let prompt = to_model::swarm(&self.goal_told(id), &name, &others.join(", "), left);
         self.tell_board(id, &to_user::joined(&name), cx);
         self.join_swarm(id, &name, (swarm.goal, prompt), provider, cx);
         self.tend_swarm(id, cx);
@@ -454,6 +724,7 @@ impl Workspace {
             self.add_toast(id, cx);
             self.show_happy(cx);
             self.save_job(id, cx);
+            self.report_to_chat(id, cx);
             if self.is_shown(id) {
                 self.mark_seen(cx);
             }
@@ -545,24 +816,8 @@ impl Workspace {
         if rows.is_empty() {
             return None;
         }
-        let list = v_flex()
+        let list = team_box(to_user::SUB_AGENTS, cx)
             .debug_selector(|| "sub-agents".into())
-            .w_full()
-            .flex_shrink_0()
-            .text_sm()
-            .text_color(cx.theme().muted_foreground)
-            .my_1()
-            .p_1()
-            .rounded(cx.theme().radius * 1.5)
-            .bg(cx.theme().foreground.opacity(0.05))
-            .child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(to_user::SUB_AGENTS),
-            )
             .children(rows);
         Some(list.into_any_element())
     }
@@ -600,7 +855,9 @@ impl Workspace {
 
     /// Leads back from the chat of an agent to the chat or swarm it works for.
     pub(super) fn back_to_head(&self, cx: &mut Context<Self>) -> Option<Button> {
-        let under = self.selected_job()?.under.as_ref()?;
+        let job = self.selected_job()?;
+        let from = job.swarm.as_ref().and_then(|swarm| swarm.from.as_ref());
+        let under = job.under.as_ref().or(from)?;
         let head = self.job(&under.job)?;
         let id = head.id.clone();
         let back = Button::new("back-to-head")
@@ -615,7 +872,7 @@ impl Workspace {
     }
 
     pub(super) fn crew_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.selected.is_some() {
+        if !self.may_start_swarm() {
             return None;
         }
         let button = Button::new("swarm")

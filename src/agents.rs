@@ -1049,6 +1049,8 @@ const LEAD: &str = "kabuk-yolu";
 const CLOSED: &str = "kapali";
 
 const KEPT: usize = 4000;
+/// Begins the detail of a step that suggests a swarm; its input follows.
+pub const SUGGESTION: &str = "masa/swarm_oner\n";
 
 pub(crate) fn clip(text: &str) -> String {
     let text = text.trim_end();
@@ -1243,6 +1245,11 @@ pub(crate) fn step(id: &str, tool: &str, input: &Value) -> Event {
             let what = to_user::sub_agents(&names.join(", "));
             (Tool::Other, what, format!("masa/ajan\n{input:#}"))
         }
+        "swarm_oner" => (
+            Tool::Other,
+            to_user::SWARM_SUGGESTION.into(),
+            format!("{SUGGESTION}{input:#}"),
+        ),
         "pano_yaz" => (
             Tool::Board,
             to_user::posted(&short(text("metin"))),

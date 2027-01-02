@@ -1651,7 +1651,7 @@ impl Workspace {
         self.searching = false;
         self.navigating = false;
         self.held = None;
-        self.new_in = None;
+        (self.new_in, self.crew) = (None, None);
         self.stage = None;
         (self.whole_prompt, self.shown_note) = (false, None);
         self.talk_open = false;
@@ -2388,7 +2388,7 @@ impl Workspace {
         let swarm = self.selected_job().filter(|job| job.swarm.is_some());
         let sent = match (swarm.map(|job| job.id.clone()), self.crew()) {
             (Some(id), _) => self.write_on_board(&id, prompt, cx),
-            (None, Some(crew)) => self.start_swarm(prompt, crew, cx),
+            (None, Some(crew)) => self.start_swarm(prompt, crew, self.selected.clone(), cx),
             (None, None) => self.send(prompt, self.settings.targets.clone(), cx),
         };
         if sent {
@@ -2625,6 +2625,10 @@ impl Workspace {
         };
         let prompt = with_alarms(prompt, &alarm::known(self.backend.store.root()));
         let system = to_model::system(provider, self.settings.stop_disk_scans);
+        let system = match alone {
+            true => system,
+            false => to_model::leading(&system),
+        };
         let system = match crate::store::rules(self.backend.store.root()) {
             Some(rules) => to_model::with_rules(&rules, &system),
             None => system,

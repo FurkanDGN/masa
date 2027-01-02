@@ -541,6 +541,7 @@ pub fn begun(tool: &str) -> Option<&'static str> {
         "pano_yaz" => Some("Panoya yazıyor"),
         "gorev" => Some("Görev listesini güncelliyor"),
         "ajan" => Some("Alt ajanlara iş veriyor"),
+        "swarm_oner" => Some("Swarm öneriyor"),
         _ => None,
     }
 }
@@ -988,6 +989,9 @@ pub const SWARM: &str = "Swarm";
 pub const SWARM_TIP: &str = "Birkaç ajan aynı hedefte birlikte çalışır";
 pub const SWARM_TIME: &str = "Süre";
 pub const START_SWARM: &str = "Swarm başlat";
+pub const SWARM_SUGGESTION: &str = "Swarm önerisi";
+pub const OPEN_SWARM: &str = "Swarm'ı aç";
+pub const SWARM_STARTED: &str = "Başlattığın swarm";
 pub const SWARM_NEEDS_TWO: &str = "Swarm için en az iki ajan seç.";
 pub const SWARM_IS_FULL: &str = "Bir swarm'da en fazla sekiz ajan olur.";
 pub const SWARM_TIME_IS_UP: &str = "Süre doldu";

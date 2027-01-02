@@ -40,6 +40,14 @@ pub fn system(provider: Provider, stop_disk_scans: bool) -> String {
     format!("{SYSTEM_PROMPT}{told}")
 }
 
+/// Some agents only see a tool after searching for it by name.
+pub fn leading(system: &str) -> String {
+    format!(
+        "{system}\n\nKullanıcı swarm isterse masa'nın swarm_oner aracını, alt ajan isterse ajan aracını çağır; \
+planı yazıyla anlatmak yetmez. Araç listende yoksa önce adıyla ara."
+    )
+}
+
 pub fn with_manners(manners: &str, system: &str) -> String {
     format!(
         "Kullanıcıyla konuşma kuralları; aşağıdaki her şeyin önünde gelir:\n{manners}\n\n{system}"
@@ -544,6 +552,29 @@ pub const SUB_AGENT_WHO: &str = "boşsa senin modelin";
 pub const SUB_AGENTS_HOW: &str = "isler bir liste olmalı; her birinde ad ve gorev dolu olmalı";
 pub const SUB_AGENTS_MANY: &str = "Aynı anda en fazla altı alt ajan çalışır.";
 pub const SUB_AGENTS_NOT_HERE: &str = "Burada alt ajan başlatılamıyor.";
+
+pub const SUGGEST_SWARM: &str = "Kullanıcıya swarm önerir: birkaç ajan aynı hedefte, aralarında konuşup işi bölüşerek çalışır. \
+Kullanıcı isterse ya da iş birkaç ajanın birlikte uğraşacağı kadar büyükse kullan. Sen başlatamazsın; kullanıcı düğmeye basar. \
+Ajanlar bu sohbeti okur. Önerdikten sonra cevabını bitir.";
+pub const SWARM_GOAL: &str =
+    "ajanlara verilecek hedef: ne yapılacak, ne zaman bitmiş sayılır; en fazla birkaç cümle";
+pub const SWARM_COUNT: &str = "bundan kaç ajan; toplam 2-8";
+pub const SWARM_MINUTES: &str = "süre, 15-480; boşsa 60";
+pub const SWARM_NEEDS_GOAL: &str = "hedef boş olamaz";
+pub const SWARM_GOAL_LONG: &str = "hedef çok uzun; birkaç cümleyle yaz";
+pub const SWARM_SUGGESTED: &str = "Öneri kullanıcıya gösterildi, swarm henüz başlamadı. Kullanıcı başlatırsa sonucu sonraki mesajında görürsün. Cevabını bitir.";
+
+pub fn goal_from_chat(goal: &str, story: &str) -> String {
+    format!(
+        "{goal}\n\nBU HEDEFİN ÇIKTIĞI SOHBET (bilgi için; yapacağın iş yukarıdaki hedeftir):\n<sohbet>\n{story}\n</sohbet>"
+    )
+}
+
+pub fn swarm_ended(goal: &str, reports: &str) -> String {
+    format!(
+        "Kullanıcının bu sohbetten başlattığı swarm durdu. Hedefi: {goal}\nAjanların son sözleri:\n{reports}"
+    )
+}
 
 pub fn sub_agents_started(id: u64) -> String {
     format!(
