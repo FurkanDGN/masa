@@ -382,7 +382,7 @@ pub fn let_go_on(stops: &[Provider], goes_on: &[Provider]) -> String {
     format!("{} durur, {} devam eder", names(stops), names(goes_on))
 }
 
-pub const OWN_MODEL: &str = "Varsayılan";
+pub const NO_MODEL: &str = "Model seç";
 pub const HAND_OVER: &str = "Devret";
 pub const NO_SECOND: &str = "Bu Mac'te kurulu ikinci bir ajan yok";
 
@@ -821,13 +821,6 @@ pub fn lasting(millis: u64) -> String {
 
 pub const NO_MODELS: &str = "Model listesi alınamadı.";
 pub const ASKING_MODELS: &str = "Yükleniyor…";
-
-pub fn own_choice(name: Option<&str>) -> String {
-    match name {
-        Some(name) => format!("Varsayılan ({name})"),
-        None => OWN_MODEL.into(),
-    }
-}
 
 pub fn no_such_file(path: &str) -> String {
     format!("Dosya yerinde yok: {path}")

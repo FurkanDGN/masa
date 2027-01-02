@@ -60,6 +60,8 @@ pub enum Event {
     Behind(String),
     Said(String),
     Session(String),
+    /// The model that is really answering.
+    Model(String),
     Done,
     Failed(String),
     Limited {
@@ -818,7 +820,12 @@ impl Reader {
             (self.news, self.owes) = (false, false);
         }
         match line["type"].as_str() {
-            Some("system") if line["subtype"] == "init" => session(&line["session_id"]),
+            Some("system") if line["subtype"] == "init" => {
+                let model = line["model"].as_str().map(|id| Event::Model(id.into()));
+                let mut events = session(&line["session_id"]);
+                events.extend(model);
+                events
+            }
             Some("system") => self.task(line),
             Some("rate_limit_event") => {
                 let info = &line["rate_limit_info"];

@@ -93,7 +93,12 @@ impl Settings {
     }
 
     pub fn model(&self, provider: Provider) -> String {
-        self.models.get(&provider).cloned().unwrap_or_default()
+        let chosen = self.models.get(&provider).cloned();
+        // Left to itself, Claude Code may start an older model than it recommends.
+        chosen.unwrap_or_else(|| match provider {
+            Provider::Claude => "opus".into(),
+            _ => String::new(),
+        })
     }
 
     pub fn patience(&self) -> Option<u32> {
