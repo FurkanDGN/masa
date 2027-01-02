@@ -188,6 +188,128 @@ pub fn closed(json: &str) -> String {
     whole
 }
 
+const KEYS: [&str; 2] = ["key", "number"];
+const TITLES: [&str; 14] = [
+    "subject",
+    "title",
+    "summary",
+    "displayName",
+    "display_name",
+    "name",
+    "message",
+    "error",
+    "msg",
+    "text",
+    "description",
+    "body_md",
+    "body",
+    "raw",
+];
+const PEOPLE: [&str; 5] = ["from", "sender", "author", "user", "assignee"];
+const STATES: [&str; 3] = ["status", "state", "result"];
+/// Objects that only hold the real fields.
+const HOLDERS: [&str; 3] = ["fields", "payload", "data"];
+/// What only programs need.
+const PLUMBING: [&str; 10] = [
+    "id",
+    "uuid",
+    "self",
+    "expand",
+    "links",
+    "avatarUrls",
+    "iconUrl",
+    "isLast",
+    "nextPageToken",
+    "pagelen",
+];
+/// An object with no more fields than this is shown nearly whole.
+const FEW_FIELDS: usize = 6;
+
+pub fn is_empty(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(text) => text.trim().is_empty(),
+        Value::Array(items) => items.is_empty(),
+        Value::Object(fields) => fields.is_empty(),
+        _ => false,
+    }
+}
+
+fn is_list(value: &Value) -> bool {
+    let many = value.as_array().into_iter().flatten();
+    many.clone().any(Value::is_object)
+}
+
+/// A short text for a value: itself, or the name of what it holds.
+fn called(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) if !is_empty(value) => {
+            Some(text.split_whitespace().collect::<Vec<_>>().join(" "))
+        }
+        Value::Number(number) => Some(number.to_string()),
+        Value::Object(fields) => TITLES
+            .iter()
+            .find_map(|name| fields.get(*name).filter(|v| v.is_string()).and_then(called)),
+        _ => None,
+    }
+}
+
+/// One line that says what an object is about.
+pub fn headline(value: &Value) -> String {
+    let Some(fields) = value.as_object() else {
+        return called(value).unwrap_or_default();
+    };
+    let held = HOLDERS
+        .iter()
+        .filter_map(|name| fields.get(*name)?.as_object());
+    let all: Vec<_> = std::iter::once(fields).chain(held).collect();
+    let find = |names: &[&str]| {
+        let mut found = names
+            .iter()
+            .flat_map(|name| all.iter().filter_map(move |fields| fields.get(*name)));
+        found.find_map(called)
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for part in [&KEYS[..], &TITLES, &PEOPLE, &STATES].map(find) {
+        parts.extend(part.filter(|part| !parts.contains(part)));
+    }
+    if parts.is_empty() {
+        let plain = fields.iter().filter(|(_, v)| !v.is_object());
+        let plain = plain.filter_map(|(name, v)| Some(format!("{name} {}", called(v)?)));
+        parts.extend(plain.take(3));
+    }
+    parts.join(" · ")
+}
+
+type Named<'a> = Vec<(&'a String, &'a Value)>;
+
+/// The fields that tell the most, and the others.
+pub fn telling(fields: &serde_json::Map<String, Value>) -> (Named<'_>, Named<'_>) {
+    if fields.len() <= FEW_FIELDS {
+        let (rest, told): (Named, Named) = fields
+            .iter()
+            .partition(|(name, value)| is_empty(value) || PLUMBING.contains(&name.as_str()));
+        return match told.is_empty() || rest.len() < 2 {
+            true => (fields.iter().collect(), Vec::new()),
+            false => (told, rest),
+        };
+    }
+    let ranks = [&KEYS[..], &TITLES, &PEOPLE, &STATES, &HOLDERS];
+    let known = |name: &str| ranks.iter().any(|names| names.contains(&name));
+    let (mut told, mut rest): (Named, Named) = fields
+        .iter()
+        .partition(|(name, value)| !is_empty(value) && (known(name) || is_list(value)));
+    if told.is_empty() {
+        let mut left = FEW_FIELDS;
+        (told, rest) = rest.into_iter().partition(|(_, value)| {
+            let taken = left > 0 && !is_empty(value) && !value.is_object();
+            left -= usize::from(taken);
+            taken
+        });
+    }
+    (told, rest)
+}
+
 /// What a tool was sent or gave back, in pieces people can read.
 #[derive(Debug, PartialEq)]
 pub enum Told {
@@ -424,6 +546,7 @@ pub fn marked(text: &str) -> (String, Vec<(Range<usize>, Mark)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn a_change_is_told_by_its_lines() {
@@ -539,5 +662,28 @@ mod tests {
             ("a*b", Mark::Code),
         ];
         assert_eq!(told, all);
+    }
+
+    #[test]
+    fn a_record_is_told_in_one_line() {
+        let mail =
+            json!({"id": 3, "subject": "Menü  sırası\ndeğişti", "from": "web", "body_md": "uzun"});
+        assert_eq!(headline(&mail), "Menü sırası değişti · web");
+        let issue = json!({"id": "9", "key": "KHV-1", "fields": {
+            "summary": "Sepet", "assignee": {"displayName": "Deniz"}, "status": {"name": "Sürüyor"}}});
+        assert_eq!(headline(&issue), "KHV-1 · Sepet · Deniz · Sürüyor");
+        assert_eq!(headline(&json!({"port": 80, "open": null})), "port 80");
+    }
+
+    #[test]
+    fn no_field_is_lost_when_few_are_shown() {
+        let page = json!({"expand": "x", "issues": [{"key": "A"}], "isLast": true, "next": null});
+        let many = json!({"a": 1, "b": 2, "c": 3, "d": 4, "e": 5, "f": 6, "g": 7, "h": null});
+        for (value, shown) in [(&page, 1), (&many, 6)] {
+            let fields = value.as_object().unwrap();
+            let (told, rest) = telling(fields);
+            assert_eq!(told.len(), shown);
+            assert_eq!(told.len() + rest.len(), fields.len());
+        }
     }
 }
