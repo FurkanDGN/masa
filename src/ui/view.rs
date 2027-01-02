@@ -1490,7 +1490,9 @@ impl Workspace {
         };
         let turn = &job.turns[turn_ix];
         let count = turn.answers.len();
-        let open = self.open_card.filter(|ix| *ix < count);
+        let (left_out, drawn): (Vec<_>, Vec<_>) =
+            (0..count).partition(|ix| turn.answers[*ix].has_not_begun());
+        let open = self.open_card.filter(|ix| drawn.contains(ix));
         let can_ask = turn_ix + 1 == job.turns.len() && !job.is_running();
         let answered = turn.answers.iter().filter(|a| a.is_shareable()).count();
         let by = self.focused_answer().map(|(_, answer)| answer.provider);
@@ -1504,11 +1506,14 @@ impl Workspace {
                 .on_click(cx.listener(|this, _, _, cx| this.merge_focused(cx)));
             h_flex().flex_shrink_0().justify_center().child(all)
         });
-        let cards: Vec<_> = (0..count)
+        let unchecked = self.unchecked(&job, turn_ix, &left_out, can_ask, cx);
+        let single = drawn.len() == 1;
+        let cards: Vec<_> = drawn
+            .into_iter()
             .map(|ix| {
                 let state = CardState {
-                    single: count == 1,
-                    open: count == 1 || open == Some(ix),
+                    single,
+                    open: single || open == Some(ix),
                     narrow: open.is_some_and(|o| o != ix),
                     can_ask,
                 };
@@ -1539,9 +1544,53 @@ impl Workspace {
                             .justify_center()
                             .children(cards),
                     )
+                    .children(unchecked)
                     .children(merge),
             )
             .into_any_element()
+    }
+
+    fn unchecked(
+        &self,
+        job: &Job,
+        turn_ix: usize,
+        left_out: &[usize],
+        can_ask: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let answers = &job.turns[turn_ix].answers;
+        let writer = answers.iter().find(|a| !a.reads)?;
+        let checkers: Vec<_> = left_out.iter().map(|ix| answers[*ix].provider).collect();
+        if checkers.is_empty() {
+            return None;
+        }
+        let done = writer.status == AnswerStatus::Done;
+        let asked = !crate::figure::choices(&writer.text).is_empty();
+        let why = to_user::not_checked(writer.provider, done, asked, &checkers);
+        let keys: Vec<_> = left_out
+            .iter()
+            .map(|ix| (job.id.clone(), turn_ix, *ix))
+            .collect();
+        Some(
+            h_flex()
+                .flex_shrink_0()
+                .flex_wrap()
+                .justify_center()
+                .gap_2()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(why)
+                .when(done && can_ask, |this| {
+                    let check = Button::new("check-anyway").outline().small();
+                    this.child(check.label(to_user::CHECK_ANYWAY).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            for key in &keys {
+                                this.retry(key.clone(), cx);
+                            }
+                        },
+                    )))
+                }),
+        )
     }
 
     fn prompt(&self, turn: &Turn, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2226,7 +2275,6 @@ impl Workspace {
                 Some(to_user::WAITS_FOR_COMMAND.into())
             }
             AnswerStatus::Running => Some(to_user::WRITING.into()),
-            AnswerStatus::Stopped if answer.has_not_begun() => Some(to_user::NOT_CHECKED.into()),
             AnswerStatus::Stopped => Some(match &answer.stopped_by {
                 Some(by) => to_user::stopped_by(by),
                 None => to_user::STOPPED.into(),
@@ -2478,7 +2526,8 @@ impl Workspace {
             .into_iter()
             .filter(|p| *p != author && self.has_agent(*p))
             .filter(|p| {
-                let done = |a: &Answer| a.checks && a.status == AnswerStatus::Done;
+                let done =
+                    |a: &Answer| a.checks && (a.status == AnswerStatus::Done || a.has_not_begun());
                 let mut others = turn.answers.iter().filter(|a| a.provider == *p);
                 answer.reads || !others.any(done)
             })

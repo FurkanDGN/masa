@@ -840,7 +840,17 @@ pub fn could_not_open(path: &str) -> String {
 pub const ONLY_READ: &str = "dosya değiştirmedi";
 pub const CHECKED: &str = "kontrol etti";
 pub const CHECKING: &str = "kontrol ediyor";
-pub const NOT_CHECKED: &str = "kontrol edilmedi";
+pub const CHECK_ANYWAY: &str = "Yine de kontrol etsin";
+
+pub fn not_checked(writer: Provider, done: bool, asked: bool, checkers: &[Provider]) -> String {
+    let names: Vec<_> = checkers.iter().map(|p| p.name()).collect();
+    let skipped = format!("{} kontrol etmedi", names.join(" ve "));
+    match (done, asked) {
+        (true, true) => format!("{} sana soru sordu, {skipped}", writer.name()),
+        (true, false) => skipped,
+        (false, _) => format!("{} cevabı bitirmedi, {skipped}", writer.name()),
+    }
+}
 
 pub fn step_output(output: &str) -> String {
     if let Some(rest) = super::to_model::after_watch_set(output) {
