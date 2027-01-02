@@ -14,6 +14,8 @@ pub const SHORTCUTS: [(&str, &[(&str, &str)]); 4] = [
         "Sohbetler",
         &[
             ("⌘N", "Yeni sohbet"),
+            ("⌘E", "Ekranı böl, birleştir"),
+            ("⌃Tab", "Öbür yarıya geç"),
             ("⌘K", "Mesajı ertele"),
             ("⌘J", "Okunmamışa geç"),
             ("⇧⌘←  ⇧⌘→", "Sohbetlerde geri, ileri (⌘Ğ  ⌘Ü)"),
@@ -74,6 +76,11 @@ pub const SHORTCUTS: [(&str, &[(&str, &str)]); 4] = [
 ];
 
 pub const NEW_JOB: &str = "Yeni sohbet";
+pub const SPLIT_SHORT: &str = "Böl";
+pub const SPLIT: &str = "Ekranı ikiye böl";
+pub const UNSPLIT_SHORT: &str = "Birleştir";
+pub const UNSPLIT: &str = "Tek ekrana dön";
+pub const CLOSE_HALF: &str = "Bu yarıyı kapat";
 pub const NEW_JOB_HERE: &str = "Yeni sohbet  ⌘N";
 pub const FIND_JOB: &str = "Başlıklarda ve mesajlarda ara";
 pub const AREA_WORK: &str = "İş";

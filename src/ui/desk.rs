@@ -18,6 +18,7 @@ const ROW: f32 = 40.;
 /// The cut row at the end shows that the list goes on.
 const LIST: f32 = 5.8 * ROW;
 const TAB: f32 = 32.;
+pub(super) const HELPER: f32 = 112.;
 const SLIDE: Duration = Duration::from_millis(260);
 
 const GROUPS: [Group; 7] = [
@@ -311,6 +312,9 @@ impl Workspace {
 
     fn jobs_of(&self, group: Group) -> Vec<&Job> {
         let order = view::rail_order(&self.jobs, "", false).into_iter();
+        let places = self.shelf.places();
+        let here = |job: &&Job| places.of(job).is_some_and(|spot| spot.0 == self.shelf.area);
+        let order = order.filter(|job| !self.is_split() || here(job));
         let mut jobs: Vec<_> = order
             .filter(|job| match group {
                 Group::Waiting => job.waiting().is_some(),
@@ -343,7 +347,10 @@ impl Workspace {
                     .pb_4()
                     .gap_8()
                     .justify_center()
-                    .child(self.helper_stage(cx))
+                    .map(|this| match self.has_helper() {
+                        true => this.child(self.helper_stage(cx)),
+                        false => this.child(self.half_summary()),
+                    })
                     .children(
                         self.new_in
                             .is_none()
@@ -365,7 +372,7 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn summary(&self) -> String {
+    pub(super) fn summary(&self) -> String {
         if let Some(id) = &self.new_in {
             let name = self.shelf.project(id).map(|p| p.name.as_str());
             return to_user::new_job_in(name.unwrap_or_default());
@@ -373,7 +380,11 @@ impl Workspace {
         to_user::summary(
             self.jobs_of(Group::Waiting).len(),
             self.jobs_of(Group::Running).len(),
-            self.alarms.len(),
+            if self.has_helper() {
+                self.alarms.len()
+            } else {
+                0
+            },
         )
     }
 
@@ -454,7 +465,7 @@ impl Workspace {
                     .role(Role::Button)
                     .aria_label(to_user::WHAT_DID_I_FORGET)
                     .cursor_pointer()
-                    .child(self.helper("helper-big", 112.))
+                    .child(self.helper("helper-big", HELPER))
                     .on_click(cx.listener(|this, _, _, cx| this.look_around(true, cx))),
             )
             .child(bubble)
@@ -585,6 +596,7 @@ impl Workspace {
 
     fn group_size(&self, group: Group) -> usize {
         match group {
+            Group::Watching | Group::Alarms | Group::Limits if !self.has_helper() => 0,
             Group::Watching => self.watches.len(),
             Group::Alarms => self.alarms.len(),
             Group::Limits => self.limits.values().filter(|known| known.is_ok()).count(),
@@ -751,7 +763,9 @@ impl Workspace {
             .when_some(place, |this, place| {
                 let name = div().flex_shrink_0().max_w(px(110.)).truncate();
                 this.child(name.text_xs().text_color(muted).child(place.project))
-                    .child(div().text_xs().text_color(muted).child(place.area))
+                    .when(!self.is_split(), |this| {
+                        this.child(div().text_xs().text_color(muted).child(place.area))
+                    })
             })
             .when(group != Group::Recent, |this| {
                 this.child(

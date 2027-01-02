@@ -2,6 +2,7 @@ mod aside;
 pub mod desk;
 mod engine;
 mod glide;
+mod halves;
 mod list;
 mod notes;
 mod recents;
@@ -66,6 +67,8 @@ actions!(
     masa,
     [
         NewJob,
+        ToggleSplit,
+        OtherHalf,
         ParkThought,
         PreviousTurn,
         NextTurn,
@@ -167,6 +170,8 @@ pub fn follow_system(window: &mut Window, cx: &mut App) {
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-n", NewJob, None),
+        KeyBinding::new("cmd-e", ToggleSplit, None),
+        KeyBinding::new("ctrl-tab", OtherHalf, None),
         KeyBinding::new("cmd-enter", AllowAction, None),
         KeyBinding::new("cmd-f", FindJob, None),
         KeyBinding::new("escape", Escape, None),
@@ -463,6 +468,14 @@ pub struct Workspace {
     new_draft: String,
     installing_vault: bool,
     window_active: bool,
+    other: Option<halves::Half>,
+    right: bool,
+    over_right: bool,
+    /// Whether the half being drawn is the one in use.
+    in_use: bool,
+    refocus: bool,
+    /// Of the half being drawn.
+    wide: f32,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -491,12 +504,7 @@ impl Workspace {
         if !unreadable.is_empty() {
             problems.push(to_user::job_files_unreadable(unreadable.len()));
         }
-        let composer = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(1, 8)
-                .submit_on_enter(true)
-                .placeholder(to_user::PROMPT)
-        });
+        let (composer, writes) = halves::message_box(window, cx);
         composer.update(cx, |state, cx| state.focus(window, cx));
         let talk_box =
             cx.new(|cx| InputState::new(window, cx).placeholder(to_user::TALK_TO_HELPER));
@@ -544,15 +552,7 @@ impl Workspace {
                 InputEvent::PressEnter { .. } => this.open_result(this.search_cursor, window, cx),
                 _ => {}
             }),
-            cx.subscribe_in(
-                &composer,
-                window,
-                |this, _, event, window, cx| match event {
-                    InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
-                    InputEvent::Change => cx.notify(),
-                    _ => {}
-                },
-            ),
+            writes,
             cx.observe_keystrokes(|this, event, _, _| {
                 // GPUI reports a lone ⌘ press as a key named "platform".
                 if event.keystroke.key != "platform" {
@@ -572,7 +572,7 @@ impl Workspace {
         follow.drop_stale(&jobs);
         let permits = Permits::load(backend.store.root());
         let new_folder = shelf.new_folder(&jobs);
-        Self {
+        let mut workspace = Self {
             recents: recents::Recents::load(&backend.store),
             backend,
             settings,
@@ -681,8 +681,16 @@ impl Workspace {
             new_draft: String::new(),
             installing_vault: false,
             window_active: window.is_window_active(),
+            other: None,
+            right: false,
+            over_right: false,
+            in_use: true,
+            refocus: false,
+            wide: 0.,
             _subscriptions: subscriptions,
-        }
+        };
+        workspace.split_as_before(window, cx);
+        workspace
     }
 
     pub fn jobs(&self) -> &[Job] {
@@ -1200,6 +1208,9 @@ impl Workspace {
                 let open = this.menu.filter(|_| this.over_menu);
                 let open = this.over_button.or(open);
                 if this.menu != open {
+                    if open.is_some() && this.mouse_is_over_other() {
+                        this.turn_to_other(cx);
+                    }
                     match open {
                         Some(menu) => this.open_menu(menu, cx),
                         None => this.close_menu(),
@@ -1637,19 +1648,22 @@ impl Workspace {
         if !self.window_active || self.page_is_open() {
             return;
         }
-        let Some(id) = self.selected.clone() else {
-            return;
-        };
-        if self.job(&id).is_some_and(|j| j.unread && !j.is_running()) {
-            if let Some(job) = self.job_mut(&id) {
-                job.unread = false;
+        let shown: Vec<String> = self.shown().into_iter().map(String::from).collect();
+        for id in shown {
+            if self.job(&id).is_some_and(|j| j.unread && !j.is_running()) {
+                if let Some(job) = self.job_mut(&id) {
+                    job.unread = false;
+                }
+                self.save_job(&id, cx);
+                cx.notify();
             }
-            self.save_job(&id, cx);
-            cx.notify();
         }
     }
 
     pub fn select(&mut self, id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = &id {
+            self.turn_to_half_of(id, cx);
+        }
         self.stash_draft(cx);
         self.searching = false;
         self.navigating = false;
@@ -1709,7 +1723,14 @@ impl Workspace {
     }
 
     fn show_latest(&mut self) {
-        self.places.clear();
+        let other = self
+            .other
+            .is_some()
+            .then(|| self.shown().pop().map(String::from));
+        let other = other
+            .flatten()
+            .filter(|id| self.selected.as_ref() != Some(id));
+        self.places.retain(|key, _| other.as_ref() == Some(&key.0));
         self.viewing = None;
         self.open_card = None;
         self.previous_card = None;
@@ -1765,6 +1786,9 @@ impl Workspace {
         }
         if self.selected.as_deref() == Some(id) {
             self.select(None, window, cx);
+        } else if self.is_shown(id) {
+            self.in_other(|this| this.select(None, window, cx));
+            self.refocus = true;
         }
         self.set_trashed(id, Some(now_millis()), cx);
     }
@@ -2151,6 +2175,7 @@ impl Workspace {
     }
 
     fn ask_helper(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.turn_to(false, cx);
         self.select(None, window, cx);
         self.talk_open = true;
         self.talk_box
@@ -2906,7 +2931,7 @@ impl Workspace {
         }
         self.save_job(&key.0, cx);
         self.name_job(&key.0, cx);
-        if self.selected.as_ref() == Some(&key.0) {
+        if self.is_shown(&key.0) {
             self.mark_seen(cx);
         }
     }
@@ -3447,7 +3472,10 @@ impl Workspace {
             cx.propagate();
             return;
         }
-        self.places.values_mut().for_each(Place::go_to_end);
+        let here = self.selected.clone();
+        let places = self.places.iter_mut();
+        let places = places.filter(|(key, _)| here.as_ref() == Some(&key.0));
+        places.for_each(|(_, place)| place.go_to_end());
         cx.notify();
     }
 

@@ -42,7 +42,7 @@ impl Workspace {
     }
 
     pub(super) fn add_toast(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.selected.as_deref() == Some(id) && !self.page_is_open() {
+        if self.is_shown(id) && !self.page_is_open() {
             return;
         }
         let Some(job) = self.job(id) else {
@@ -88,11 +88,10 @@ impl Workspace {
 
     pub(super) fn tidy_toasts(&mut self) {
         let on_screen = !self.page_is_open();
-        let open = self.selected.clone().filter(|_| on_screen);
         let mut toasts = std::mem::take(&mut self.toasts);
         toasts.retain(|toast| {
             let waits = self.job(&toast.job).is_some_and(|j| j.waiting().is_some());
-            waits && open.as_ref() != Some(&toast.job)
+            waits && !(on_screen && self.is_shown(&toast.job))
         });
         self.toasts = toasts;
     }

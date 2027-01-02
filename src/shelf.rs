@@ -70,6 +70,9 @@ pub struct Shelf {
     pub sort: Sort,
     #[serde(rename = "igneli", default)]
     pub pinned: Vec<String>,
+    /// The areas of the two halves while the window is split.
+    #[serde(rename = "yarilar", default, skip_serializing_if = "Option::is_none")]
+    pub halves: Option<[String; 2]>,
 }
 
 pub struct Places<'a> {
@@ -135,6 +138,7 @@ impl Default for Shelf {
             moved: BTreeMap::new(),
             sort: Sort::default(),
             pinned: Vec::new(),
+            halves: None,
         }
     }
 }

@@ -6,6 +6,7 @@ use crate::shelf::Sort;
 use crate::shown::{self, Lines, Side};
 use crate::texts::to_user;
 use crate::trace::{self, End, Ink, Ran};
+use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::{
     base::SelectableText,
     component::{
@@ -601,7 +602,7 @@ type RowMenu = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> Pop
 impl Workspace {
     fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let open = self.rail_open || self.navigating;
-        let on_stage = !self.page_is_open() && self.viewed_turn().is_none();
+        let on_stage = !self.page_is_open() && self.helper_is_seen();
         let trash = self.show_trash;
         let count = self.rows(open).len();
         let naming = self.naming.is_some();
@@ -803,6 +804,16 @@ impl Workspace {
                     )
                     .on_click(cx.listener(|this, _, window, cx| this.open_notes(None, window, cx))),
                 )
+            })
+            .child({
+                let (icon, names) = match self.is_split() {
+                    true => (Lucide::Square, (to_user::UNSPLIT_SHORT, to_user::UNSPLIT)),
+                    false => (Lucide::Columns2, (to_user::SPLIT_SHORT, to_user::SPLIT)),
+                };
+                let split = self.rail_button("split", icon, names, cx);
+                split
+                    .debug_selector(|| "split".into())
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_split(window, cx)))
             })
             .child(
                 self.rail_button(
@@ -1494,17 +1505,21 @@ impl Workspace {
                     last,
                     cx,
                 ))
-                .child(div().text_xs().opacity(0.6).child("⌘←  ⌘→"))
+                .when(!self.is_split(), |this| {
+                    this.child(div().text_xs().opacity(0.6).child("⌘←  ⌘→"))
+                })
         });
+        let split = self.is_split();
         h_flex()
             .w_full()
             .h(px(52.))
             .flex_shrink_0()
             .px_6()
             .gap_4()
+            .children(self.half_tabs(cx))
             .children(self.back_to_head(cx))
             .child(h_flex().flex_1().min_w_0().children(turns))
-            .when(self.selected.is_some(), |this| {
+            .when(self.selected.is_some() && !split, |this| {
                 this.child(
                     Button::new("recents-open")
                         .ghost()
@@ -1515,6 +1530,7 @@ impl Workspace {
                         .on_click(cx.listener(|this, _, window, cx| this.open_recents(window, cx))),
                 )
             })
+            .children(self.close_half_button(cx))
     }
 
     pub(super) fn helper(&self, id: &'static str, size: f32) -> impl IntoElement {
@@ -1529,9 +1545,10 @@ impl Workspace {
     }
 
     fn desk(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let viewed = self.selected.clone().zip(self.viewed_turn());
+        let viewed = |this: &mut Self| this.selected.clone().zip(this.viewed_turn());
+        let viewed = [viewed(self), self.in_other(viewed).flatten()];
         for (((job, turn, _), _), show) in &self.shows {
-            let here = viewed.as_ref().is_some_and(|(j, t)| (j, t) == (job, turn));
+            let here = viewed.iter().flatten().any(|(j, t)| (j, t) == (job, turn));
             if !here && show.read(cx).playing {
                 show.update(cx, |show, _| show.put_off());
             }
@@ -3419,6 +3436,9 @@ impl Workspace {
             (true, false) => (to_user::SAY_AFTER, to_user::ENTER_SAYS_AFTER.into()),
             (false, false) => (to_user::SEND, "Enter".into()),
         };
+        let engine = !board && self.crew().is_none();
+        let narrow = self.wide < super::halves::NARROW;
+        let tight = self.wide < 420. && engine && !busy;
         let hint = (busy && !empty && !board).then(|| SharedString::from(tip.clone()));
         let send = Button::new("send")
             .primary()
@@ -3493,7 +3513,10 @@ impl Workspace {
                     .gap_2()
                     .rounded(cx.theme().radius * 2.)
                     .border_1()
-                    .border_color(cx.theme().border)
+                    .border_color(match self.is_split() && self.in_use {
+                        true => cx.theme().foreground.opacity(0.35),
+                        false => cx.theme().border,
+                    })
                     .children(self.crew_view(cx))
                     .children(self.board_target(cx))
                     .when(!attached.is_empty(), |this| {
@@ -3517,6 +3540,11 @@ impl Workspace {
                                 h_flex()
                                     .ml_auto()
                                     .gap_1()
+                                    .when(narrow, |this| this.w_full().flex_wrap().justify_end())
+                                    .when(narrow && engine, |this| {
+                                        let engine = self.engine_button(busy, cx);
+                                        this.child(div().mr_auto().child(engine))
+                                    })
                                     .when(!empty, |this| {
                                         this.child(
                                             Button::new("park")
@@ -3530,19 +3558,63 @@ impl Workspace {
                                         )
                                     })
                                     .when(busy, |this| this.child(stop))
-                                    .when(!board && self.crew().is_none(), |this| {
+                                    .when(!narrow && engine, |this| {
                                         this.child(self.engine_button(busy, cx))
                                     })
                                     .child(
                                         div()
                                             .debug_selector(|| "send".into())
                                             .flex_shrink_0()
-                                            .w(px(112.))
+                                            .w(px(if tight { 96. } else { 112. }))
                                             .child(send),
                                     ),
                             ),
                     ),
             )
+    }
+}
+
+impl Workspace {
+    pub(super) fn chat_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let tray = self
+            .dragging
+            .clone()
+            .filter(|_| self.in_use)
+            .and_then(|drag| self.drop_tray(&drag, cx));
+        let prompt = match self.crew() {
+            Some(_) => to_user::SWARM_GOAL,
+            None => to_user::PROMPT,
+        };
+        if self.prompt_shown != prompt {
+            self.prompt_shown = prompt;
+            self.composer.update(cx, |state, cx| {
+                state.set_placeholder(prompt, window, cx);
+            });
+        }
+        let beside = !self.is_split() && self.pill(cx).is_some();
+        // Once is enough.
+        let toast = match self.in_use {
+            true => self.toast_view(cx),
+            false => None,
+        };
+        v_flex()
+            .size_full()
+            .relative()
+            .child(self.top_bar(beside, cx))
+            .child(
+                v_flex()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(self.desk(window, cx))
+                    .children(toast),
+            )
+            .child(match (tray, self.question().cloned()) {
+                (Some(tray), _) => tray,
+                (None, Some(question)) => self.question_card(&question, cx).into_any_element(),
+                (None, None) => self.composer_bar(cx).into_any_element(),
+            })
     }
 }
 
@@ -3564,30 +3636,23 @@ impl Render for Workspace {
             if staged || writing {
                 self.desk_focus.focus(window, cx);
             }
-        } else if staged || resting || (listed && !self.navigating) {
+        } else if staged
+            || resting
+            || self.refocus
+            || self.writes_elsewhere(window, cx)
+            || (listed && !self.navigating)
+        {
             self.composer
                 .update(cx, |state, cx| state.focus(window, cx));
         }
+        self.refocus = false;
         if !cx.has_active_drag() {
             self.dragging = None;
             self.row_is_dragged = false;
         }
-        let tray = self
-            .dragging
-            .clone()
-            .and_then(|drag| self.drop_tray(&drag, cx));
         self.tidy_toasts();
-        let prompt = match self.crew() {
-            Some(_) => to_user::SWARM_GOAL,
-            None => to_user::PROMPT,
-        };
-        if self.prompt_shown != prompt {
-            self.prompt_shown = prompt;
-            self.composer.update(cx, |state, cx| {
-                state.set_placeholder(prompt, window, cx);
-            });
-        }
-        let pill = self.pill(cx);
+        let full = f32::from(window.viewport_size().width) - RAIL;
+        self.wide = if self.is_split() { full / 2. } else { full };
         let settings = self.settings_page.as_ref();
         let settings = settings.map(|(page, _)| page.clone().into_any_element());
         let notes = self.notes_page.as_ref();
@@ -3599,27 +3664,23 @@ impl Render for Workspace {
                 .child(page)
                 .children(self.toast_view(cx))
                 .into_any_element(),
-            None => v_flex()
-                .size_full()
-                .relative()
-                .child(self.top_bar(pill.is_some(), cx))
-                .child(
-                    v_flex()
-                        .relative()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .child(self.desk(window, cx))
-                        .children(self.toast_view(cx)),
-                )
-                .child(match (tray, self.question().cloned()) {
-                    (Some(tray), _) => tray,
-                    (None, Some(question)) => self.question_card(&question, cx).into_any_element(),
-                    (None, None) => self.composer_bar(cx).into_any_element(),
-                })
-                .children(pill)
-                .child(self.recents_view(cx))
-                .into_any_element(),
+            None => {
+                let chats = match self.is_split() {
+                    true => self.halves_view(window, cx),
+                    false => self.chat_view(window, cx),
+                };
+                let pill = match self.is_split() {
+                    true => None,
+                    false => self.pill(cx),
+                };
+                div()
+                    .relative()
+                    .size_full()
+                    .child(chats)
+                    .children(pill)
+                    .child(self.recents_view(cx))
+                    .into_any_element()
+            }
         };
         div()
             .track_focus(&self.desk_focus)
@@ -3656,6 +3717,14 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &NewJob, window, cx| this.select(None, window, cx)))
             .on_action(
+                cx.listener(|this, _: &ToggleSplit, window, cx| this.toggle_split(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &OtherHalf, _, cx| {
+                if !this.page_is_open() {
+                    this.turn_to_other(cx)
+                }
+            }))
+            .on_action(
                 cx.listener(|this, _: &NextWaiting, window, cx| this.next_waiting(window, cx)),
             )
             .on_action(cx.listener(|this, _: &PreviousJob, window, cx| this.step(-1, window, cx)))
@@ -3678,9 +3747,11 @@ impl Render for Workspace {
                 }),
             )
             .drag_over::<ExternalPaths>(|this, _, _, cx| this.bg(cx.theme().secondary))
-            .on_drop(
-                cx.listener(|this, paths: &ExternalPaths, _, cx| this.take_in(paths.paths(), cx)),
-            )
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                let middle = (window.viewport_size().width + px(RAIL)) / 2.;
+                this.turn_to(window.mouse_position().x >= middle, cx);
+                this.take_in(paths.paths(), cx)
+            }))
             .on_action(cx.listener(|this, _: &ToggleLimits, _, cx| this.toggle_limits(cx)))
             .on_action(cx.listener(|this, _: &ToTheEnd, _, cx| this.go_to_end(cx)))
             .on_action(cx.listener(|this, _: &PickFiles, _, cx| this.pick_files(cx)))
