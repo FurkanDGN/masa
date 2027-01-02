@@ -2,6 +2,7 @@ mod aside;
 pub mod desk;
 mod engine;
 mod fields;
+mod folds;
 mod gauge;
 mod glide;
 mod halves;
@@ -39,6 +40,7 @@ use crate::{
     store::{Settings, Store},
     watch::{self, Watch},
 };
+use folds::Folds;
 use gpui_kit::{
     component::{
         Theme,
@@ -112,7 +114,6 @@ actions!(
         ListTrash,
         ListNew,
         ListPin,
-        ListSort,
         RenameArea,
         NewProject,
         NewArea,
@@ -201,7 +202,6 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-right", ListAreaRight, LIST),
         KeyBinding::new("cmd-n", ListNew, LIST),
         KeyBinding::new("cmd-p", ListPin, LIST),
-        KeyBinding::new("cmd-shift-s", ListSort, LIST),
         KeyBinding::new("cmd-r", ListRename, LIST),
         KeyBinding::new("cmd-alt-r", RenameArea, LIST),
         KeyBinding::new("cmd-shift-backspace", ListTrash, LIST),
@@ -421,7 +421,6 @@ pub struct Workspace {
     open_card: Option<usize>,
     previous_card: Option<usize>,
     rail_open: bool,
-    whole: HashSet<String>,
     rail_waits: Option<Task<()>>,
     shelf: Shelf,
     navigating: bool,
@@ -430,7 +429,7 @@ pub struct Workspace {
     naming: Option<Naming>,
     name: Entity<InputState>,
     rail_focus: FocusHandle,
-    rail_scroll: UniformListScrollHandle,
+    rail_folds: Folds,
     desk_scroll: ScrollHandle,
     search: Entity<InputState>,
     searching: bool,
@@ -440,7 +439,6 @@ pub struct Workspace {
     found: Option<HashMap<String, Found>>,
     search_waits: Option<(Task<()>, StopOnDrop)>,
     show_trash: bool,
-    row_is_dragged: bool,
     stage: Option<DrawingKey>,
     stage_focus: FocusHandle,
     desk_focus: FocusHandle,
@@ -632,7 +630,6 @@ impl Workspace {
             open_card: None,
             previous_card: None,
             rail_open: false,
-            whole: HashSet::new(),
             rail_waits: None,
             shelf,
             navigating: false,
@@ -641,7 +638,7 @@ impl Workspace {
             naming: None,
             name,
             rail_focus: cx.focus_handle(),
-            rail_scroll: UniformListScrollHandle::new(),
+            rail_folds: Folds::default(),
             desk_scroll: ScrollHandle::new(),
             search,
             searching: false,
@@ -650,7 +647,6 @@ impl Workspace {
             found: Some(HashMap::new()),
             search_waits: None,
             show_trash: false,
-            row_is_dragged: false,
             stage: None,
             whole_prompt: false,
             shown_note: None,

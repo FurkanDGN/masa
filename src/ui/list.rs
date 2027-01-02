@@ -1,11 +1,14 @@
-use super::*;
+use super::{
+    folds::{Folds, Part, Side},
+    *,
+};
 use crate::{
     catalog::fold,
-    shelf::{Project, Shelf, Sort, put_at},
+    shelf::{Project, Shelf},
     texts::to_user,
 };
 
-const SHOWN: usize = 5;
+const GAP: f32 = 20.;
 
 struct Listing<'a> {
     pinned: Vec<&'a Job>,
@@ -16,28 +19,40 @@ impl Listing<'_> {
     fn project_ids(&self) -> Vec<String> {
         self.projects.iter().map(|(p, _)| p.id.clone()).collect()
     }
+}
 
-    fn job_ids(&self, project: &str) -> Vec<String> {
-        let found = self.projects.iter().find(|(p, _)| p.id == project);
-        let jobs = found.map(|(_, jobs)| jobs.as_slice()).unwrap_or_default();
-        jobs.iter().map(|j| j.id.clone()).collect()
+/// Sorts "2" before "10".
+fn by_name(name: &str) -> String {
+    let mut key = String::new();
+    let mut number = String::new();
+    for letter in fold(name).chars().chain(['\0']) {
+        if letter.is_ascii_digit() {
+            number.push(letter);
+            continue;
+        }
+        if !number.is_empty() {
+            key.push_str(&format!("{:0>20}", number.trim_start_matches('0')));
+            number.clear();
+        }
+        key.push(letter);
     }
+    key
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Row {
-    Pins,
-    Projects,
+    Section(&'static str),
+    /// Sets the chats without a folder apart from the projects.
+    Gap,
     Project(String),
     Job(String),
-    Rest(String, usize),
     NewProject,
     DropArea,
 }
 
 impl Row {
     fn is_usable(&self) -> bool {
-        !matches!(self, Row::Pins | Row::Projects)
+        !matches!(self, Row::Section(_) | Row::Gap)
     }
 }
 
@@ -99,52 +114,57 @@ impl Workspace {
         }
     }
 
-    pub(super) fn rows(&self, open: bool) -> Vec<Row> {
+    /// The rows that can be walked through; those of closed groups are left out.
+    pub(super) fn rows(&self) -> Vec<Row> {
+        let parts = self.rail_parts(&self.rail_folds).into_iter();
+        let rows = parts.flat_map(|part| {
+            let open = matches!(&part.row, Row::Project(id) if self.rail_folds.is_open(id));
+            let inside = part.inside.into_iter().filter(move |_| open);
+            [part.row].into_iter().chain(inside)
+        });
+        rows.collect()
+    }
+
+    pub(super) fn rail_parts(&self, folds: &Folds) -> Vec<Part> {
         let row = |job: &Job| Row::Job(job.id.clone());
-        if !open {
+        if !self.rail_is_out() {
             return Vec::new();
         }
         if self.show_trash {
             let order = view::rail_order(&self.jobs, "", true);
-            return order.into_iter().map(row).collect();
+            return order.into_iter().map(|job| row(job).into()).collect();
         }
         let listing = self.listing();
         let mut empty = listing.pinned.is_empty();
-        let mut rows = Vec::new();
+        let mut parts: Vec<Part> = Vec::new();
         if !empty {
-            rows.push(Row::Pins);
-            rows.extend(listing.pinned.into_iter().map(row));
-            rows.push(Row::Projects);
+            parts.push(Row::Section(to_user::PINNED).into());
+            parts.extend(listing.pinned.into_iter().map(|job| row(job).into()));
+            parts.push(Row::Section(to_user::PROJECTS).into());
         }
-        for (project, jobs) in listing.projects {
-            empty &= jobs.is_empty();
-            rows.push(Row::Project(project.id.clone()));
-            if !project.open {
-                continue;
+        let group = |(project, jobs): (&Project, Vec<&Job>)| {
+            let seen = jobs.into_iter().filter(|_| folds.is_seen(&project.id));
+            Part {
+                inside: seen.map(row).collect(),
+                ..Row::Project(project.id.clone()).into()
             }
-            if jobs.len() <= SHOWN + 1 {
-                rows.extend(jobs.into_iter().map(row));
-                continue;
-            }
-            let whole = self.whole.contains(&project.id);
-            let mut left_out = 0;
-            for (ix, job) in jobs.into_iter().enumerate() {
-                let shown = ix < SHOWN
-                    || self.selected.as_ref() == Some(&job.id)
-                    || job.waiting().is_some()
-                    || job.is_running();
-                match whole || shown {
-                    true => rows.push(row(job)),
-                    false => left_out += 1,
-                }
-            }
-            rows.push(Row::Rest(project.id.clone(), left_out));
-        }
-        rows.push(Row::NewProject);
+        };
+        empty &= listing.projects.iter().all(|(_, jobs)| jobs.is_empty());
+        let (loose, projects): (Vec<_>, Vec<_>) =
+            listing.projects.into_iter().partition(|(p, _)| p.loose);
+        parts.extend(projects.into_iter().map(group));
+        parts.push(Row::NewProject.into());
         if empty && self.shelf.areas.len() > 1 {
-            rows.push(Row::DropArea);
+            parts.push(Row::DropArea.into());
         }
-        rows
+        if !loose.is_empty() {
+            parts.push(Part {
+                high: GAP,
+                ..Row::Gap.into()
+            });
+            parts.extend(loose.into_iter().map(group));
+        }
+        parts
     }
 
     fn listing(&self) -> Listing<'_> {
@@ -162,29 +182,10 @@ impl Workspace {
         }
         pinned.sort_by_key(|job| self.shelf.pinned.iter().position(|id| *id == job.id));
         projects.retain(|(project, jobs)| !project.loose || !jobs.is_empty());
-        match self.shelf.sort {
-            Sort::Manual => {
-                for (project, jobs) in &mut projects {
-                    let place: HashMap<&str, usize> = project
-                        .order
-                        .iter()
-                        .enumerate()
-                        .map(|(ix, id)| (id.as_str(), ix))
-                        .collect();
-                    jobs.sort_by_key(|job| place.get(job.id.as_str()).copied());
-                }
-            }
-            Sort::Recent => projects.sort_by_key(|(_, jobs)| {
-                std::cmp::Reverse(jobs.iter().map(|j| j.updated_at).max().unwrap_or_default())
-            }),
-            Sort::Name => {
-                projects.sort_by_cached_key(|(project, _)| fold(&project.name));
-                for (_, jobs) in &mut projects {
-                    jobs.sort_by_cached_key(|job| fold(&job.title));
-                }
-            }
+        projects.sort_by_cached_key(|(p, _)| (p.loose, !p.pinned, by_name(&p.name)));
+        for (_, jobs) in &mut projects {
+            jobs.sort_by_cached_key(|job| by_name(&job.title));
         }
-        projects.sort_by_key(|(project, _)| !project.pinned);
         Listing { pinned, projects }
     }
 
@@ -202,26 +203,18 @@ impl Workspace {
     }
 
     pub(super) fn show_place(&mut self, job: &str, cx: &mut Context<Self>) {
-        let Some(project) = self.project_of(job) else {
-            return;
-        };
-        let area = self.shelf.find(&project).map_or(0, |spot| spot.0);
-        let open = self.shelf.project(&project).is_some_and(|p| p.open);
-        let in_sight = open || self.shelf.is_pinned(job);
-        if area == self.shelf.area && in_sight {
-            return;
+        let project = self.project_of(job);
+        let spot = project.and_then(|project| self.shelf.find(&project));
+        if let Some((area, _)) = spot.filter(|spot| spot.0 != self.shelf.area) {
+            self.shelf.area = area;
+            self.save_shelf(cx);
         }
-        self.shelf.area = area;
-        if let Some(project) = self.shelf.project_mut(&project).filter(|_| !in_sight) {
-            project.open = true;
-        }
-        self.save_shelf(cx);
     }
 
     pub(super) fn show_area(&mut self, area: usize, cx: &mut Context<Self>) {
         if area != self.shelf.area && area < self.shelf.areas.len() {
             self.shelf.area = area;
-            self.cursor = self.rows(true).into_iter().find(Row::is_usable);
+            self.cursor = self.rows().into_iter().find(Row::is_usable);
             if self.new_draft.is_empty() && self.composer.read(cx).value().is_empty() {
                 self.start_in_area();
             }
@@ -243,11 +236,18 @@ impl Workspace {
         if let Some(id) = self.selected.clone() {
             self.show_place(&id, cx);
         }
-        self.cursor = self.selected.clone().map(Row::Job);
         self.enter_list(window, cx);
+        let here = self.selected.clone();
+        let group = here.as_deref().and_then(|id| self.project_of(id));
+        let pinned = here.filter(|id| self.shelf.is_pinned(id)).map(Row::Job);
+        self.cursor = pinned.or(group.map(Row::Project));
+        self.move_cursor(0, cx);
     }
 
     pub(super) fn enter_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.rail_is_out() {
+            self.rail_folds.reset();
+        }
         self.navigating = true;
         self.rail_focus.focus(window, cx);
         self.move_cursor(0, cx);
@@ -271,7 +271,7 @@ impl Workspace {
     }
 
     pub(super) fn move_cursor(&mut self, by: isize, cx: &mut Context<Self>) {
-        let mut rows = self.rows(true);
+        let mut rows = self.rows();
         rows.retain(Row::is_usable);
         let at = rows.iter().position(|r| Some(r) == self.cursor.as_ref());
         let last = rows.len().saturating_sub(1);
@@ -280,10 +280,7 @@ impl Workspace {
     }
 
     fn put_cursor(&mut self, row: Option<Row>, cx: &mut Context<Self>) {
-        let ix = self.rows(true).iter().position(|r| Some(r) == row.as_ref());
-        if let Some(ix) = ix {
-            self.rail_scroll.scroll_to_item(ix, ScrollStrategy::Center);
-        }
+        self.rail_folds.seek(row.clone());
         self.cursor = row;
         cx.notify();
     }
@@ -299,17 +296,17 @@ impl Workspace {
 
     pub(super) fn cursor_in(&mut self, cx: &mut Context<Self>) {
         if let Some(Row::Project(id)) = self.cursor.clone() {
-            match self.shelf.project(&id).is_some_and(|p| p.open) {
+            match self.rail_folds.is_open(&id) {
                 true => self.move_cursor(1, cx),
-                false => self.toggle_project(&id, cx),
+                false => self.toggle_group(Side::Left, &id, cx),
             }
         }
     }
 
     pub(super) fn cursor_out(&mut self, cx: &mut Context<Self>) {
         match self.cursor.clone() {
-            Some(Row::Project(id)) if self.shelf.project(&id).is_some_and(|p| p.open) => {
-                self.toggle_project(&id, cx)
+            Some(Row::Project(id)) if self.rail_folds.is_open(&id) => {
+                self.toggle_group(Side::Left, &id, cx)
             }
             Some(Row::Job(id)) if !self.show_trash => {
                 let project = self.project_of(&id).map(Row::Project);
@@ -319,36 +316,12 @@ impl Workspace {
         }
     }
 
-    pub(super) fn toggle_project(&mut self, id: &str, cx: &mut Context<Self>) {
-        if let Some(project) = self.shelf.project_mut(id) {
-            project.open = !project.open;
-            self.save_shelf(cx);
-        }
-    }
-
-    pub(super) fn show_rest(&mut self, id: String, all: bool, cx: &mut Context<Self>) {
-        let at = self
-            .rows(true)
-            .iter()
-            .position(|row| Some(row) == self.cursor.as_ref());
-        match all {
-            true => self.whole.insert(id),
-            false => self.whole.remove(&id),
-        };
-        if let Some(at) = at.filter(|_| matches!(self.cursor, Some(Row::Rest(..)))) {
-            let rows = self.rows(true);
-            self.put_cursor(rows.get(at.min(rows.len() - 1)).cloned(), cx);
-        }
-        cx.notify();
-    }
-
     pub(super) fn activate(&mut self, row: Row, window: &mut Window, cx: &mut Context<Self>) {
         match row {
-            Row::Project(id) => self.toggle_project(&id, cx),
+            Row::Project(id) => self.toggle_group(Side::Left, &id, cx),
             Row::Job(id) => self.select(Some(id), window, cx),
-            Row::Rest(id, left_out) => self.show_rest(id, left_out > 0, cx),
             Row::NewProject => self.new_project(window, cx),
-            Row::Pins | Row::Projects => {}
+            Row::Section(_) | Row::Gap => {}
             Row::DropArea => {
                 let id = self.shelf.current().id.clone();
                 self.shelf.remove_area(&id);
@@ -380,7 +353,19 @@ impl Workspace {
         let Some(held) = self.held.take() else {
             return;
         };
-        self.drop_on(held, self.cursor.clone(), cx);
+        self.drop_on(held.clone(), self.cursor.clone(), cx);
+        if let Row::Job(id) = &held {
+            self.show_group_of(id, cx);
+        }
+    }
+
+    /// Keeps the cursor on a chat that was moved into another group.
+    fn show_group_of(&mut self, job: &str, cx: &mut Context<Self>) {
+        let group = self.project_of(job).filter(|_| !self.shelf.is_pinned(job));
+        if let Some(group) = group {
+            self.rail_folds.open(Some(&group), cx.reduce_motion());
+        }
+        self.put_cursor(Some(Row::Job(job.into())), cx);
     }
 
     pub(super) fn drop_on(&mut self, held: Row, onto: Option<Row>, cx: &mut Context<Self>) {
@@ -389,11 +374,11 @@ impl Workspace {
         }
         match &held {
             Row::Job(id) => self.drop_job(id, onto),
-            Row::Project(id) => self.drop_project(id, onto),
+            Row::Project(id) => self.drop_project(id),
             _ => return,
         }
         self.save_shelf(cx);
-        self.put_cursor(Some(held), cx);
+        self.cursor = Some(held);
     }
 
     fn drop_job(&mut self, id: &str, onto: Option<Row>) {
@@ -412,9 +397,8 @@ impl Workspace {
                 let Some(project) = self.project_of(&other) else {
                     return;
                 };
-                let mut order = self.listing().job_ids(&project);
-                put_at(&mut order, id, &other);
-                self.put_in_order(id, &project, order);
+                self.shelf.unpin(id);
+                self.shelf.move_job(id, &project);
             }
             Some(Row::Project(project)) => {
                 self.shelf.unpin(id);
@@ -429,75 +413,33 @@ impl Workspace {
         }
     }
 
-    fn put_in_order(&mut self, id: &str, project: &str, order: Vec<String>) {
-        let projects = self.listing().project_ids();
-        self.shelf.set_order(&projects);
-        self.shelf.unpin(id);
-        self.shelf.move_job(id, project);
-        if let Some(project) = self.shelf.project_mut(project) {
-            project.order = order;
+    fn drop_project(&mut self, id: &str) {
+        if self.shelf.project(id).is_some_and(|p| !p.loose) {
+            self.shelf.move_project(id, self.shelf.area);
         }
     }
 
-    fn drop_project(&mut self, id: &str, onto: Option<Row>) {
-        let onto = match onto {
-            Some(Row::Project(onto)) => Some(onto),
-            Some(Row::Job(job)) => self.project_of(&job),
-            _ => None,
-        };
-        let projects = self.listing().project_ids();
-        self.shelf.set_order(&projects);
-        let pinned = onto.as_deref().and_then(|onto| self.shelf.project(onto));
-        let pinned = pinned.is_some_and(|onto| onto.pinned);
-        self.shelf
-            .move_project(id, self.shelf.area, onto.as_deref());
-        if let Some(project) = self.shelf.project_mut(id) {
-            project.pinned = pinned;
-        }
-    }
-
+    /// Moves a pinned chat among the pinned ones, any other into the next group.
     pub(super) fn move_row(&mut self, by: isize, cx: &mut Context<Self>) {
-        if self.show_trash {
+        let Some(Row::Job(id)) = self.cursor.clone().filter(|_| !self.show_trash) else {
             return;
-        }
+        };
         let near = |list: &[String], id: &str| {
             let ix = list.iter().position(|other| other == id)?;
             list.get(ix.checked_add_signed(by)?).cloned()
         };
         let listing = self.listing();
-        let projects = listing.project_ids();
-        match self.cursor.clone() {
-            Some(Row::Project(id)) => {
-                let same = |other: &String| {
-                    let pinned = |id: &str| self.shelf.project(id).is_some_and(|p| p.pinned);
-                    pinned(other) == pinned(&id)
-                };
-                if let Some(other) = near(&projects, &id).filter(same) {
-                    self.drop_on(Row::Project(id), Some(Row::Project(other)), cx);
-                }
-            }
-            Some(Row::Job(id)) => {
-                let pinned: Vec<String> = listing.pinned.iter().map(|j| j.id.clone()).collect();
-                let Some(project) = self.project_of(&id) else {
-                    return;
-                };
-                let inside = match self.shelf.is_pinned(&id) {
-                    true => pinned,
-                    false => listing.job_ids(&project),
-                };
-                if let Some(other) = near(&inside, &id) {
-                    self.drop_on(Row::Job(id), Some(Row::Job(other)), cx);
-                } else if !self.shelf.is_pinned(&id)
-                    && let Some(next) = near(&projects, &project)
-                {
-                    let mut order = listing.job_ids(&next);
-                    order.insert(if by > 0 { 0 } else { order.len() }, id.clone());
-                    self.put_in_order(&id, &next, order);
-                    self.save_shelf(cx);
-                    self.put_cursor(Some(Row::Job(id)), cx);
-                }
-            }
-            _ => {}
+        let onto = if self.shelf.is_pinned(&id) {
+            let pinned: Vec<String> = listing.pinned.iter().map(|j| j.id.clone()).collect();
+            near(&pinned, &id).map(Row::Job)
+        } else {
+            let project = self.project_of(&id);
+            let next = project.and_then(|p| near(&listing.project_ids(), &p));
+            next.map(Row::Project)
+        };
+        if onto.is_some() {
+            self.drop_on(Row::Job(id.clone()), onto, cx);
+            self.show_group_of(&id, cx);
         }
     }
 
@@ -519,16 +461,6 @@ impl Workspace {
         if let Some(row) = self.cursor.clone() {
             self.toggle_pin(&row, cx);
         }
-    }
-
-    pub(super) fn next_sort(&mut self, cx: &mut Context<Self>) {
-        self.sort_by(self.shelf.sort.next(), cx);
-    }
-
-    pub(super) fn sort_by(&mut self, sort: Sort, cx: &mut Context<Self>) {
-        self.shelf.sort = sort;
-        self.save_shelf(cx);
-        self.put_cursor(self.cursor.clone(), cx);
     }
 
     pub(super) fn move_area_by(&mut self, by: isize, cx: &mut Context<Self>) {
@@ -645,5 +577,17 @@ impl Workspace {
             }
         }
         self.save_shelf(cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::by_name;
+
+    #[test]
+    fn names_are_sorted_as_people_read_them() {
+        let mut names = ["web 10", "Çay", "web 2", "Cam", "Web 02b"];
+        names.sort_by_key(|name| by_name(name));
+        assert_eq!(names, ["Cam", "Çay", "web 2", "Web 02b", "web 10"]);
     }
 }
