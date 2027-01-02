@@ -2829,93 +2829,158 @@ impl Workspace {
         deferred(list)
     }
 
-    /// Says what Enter will do, and lets the user change it before it happens.
-    fn plan_view(
-        &self,
-        busy: bool,
-        over: bool,
-        typed: bool,
-        heard: bool,
-        cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement + use<>> {
-        let muted = cx.theme().muted_foreground;
+    /// Who answers, in the order they work, and what each will do with the message.
+    fn agents_row(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let chosen = self.settings.targets.clone();
+        let several = chosen.len() > 1;
         let check = self.settings.others_check;
-        let (doer, others) = self.settings.targets.split_first()?;
-        let told = match (busy, over) {
-            (true, false) if !typed => return None,
-            (true, false) if heard => to_user::ENTER_SAYS_NOW.to_string(),
-            (true, false) => to_user::ENTER_SAYS_AFTER.to_string(),
-            _ if others.is_empty() && !over => return None,
-            _ => {
-                let plan = (!others.is_empty()).then(|| to_user::plan(*doer, others, check));
-                let working = self.selected_job().filter(|_| over).into_iter();
-                let working = working.flat_map(|job| &job.turns).flat_map(|t| &t.answers);
-                let working: Vec<_> = working
-                    .filter(|a| a.status == AnswerStatus::Running)
-                    .map(|a| a.provider)
-                    .collect();
-                let change =
-                    over.then(|| to_user::plan_handing_over(&working, &self.settings.targets));
-                let told: Vec<_> = change.into_iter().chain(plan).collect();
-                told.join(" ")
+        let muted = cx.theme().muted_foreground;
+        let rest = Provider::ALL.into_iter().filter(|p| !chosen.contains(p));
+        let order: Vec<_> = chosen.iter().copied().chain(rest).collect();
+        let mut row = h_flex().flex_1().min_w_0().flex_wrap().gap_1p5();
+        for (ix, provider) in order.into_iter().enumerate() {
+            let on = ix < chosen.len();
+            if several && ix == chosen.len() {
+                row = row.child(self.swap_button(cx));
             }
-        };
-        let choices = (!others.is_empty() && (!busy || over)).then(|| {
-            let way = |id: &'static str, label: &'static str, on: bool| {
-                Button::new(id)
-                    .small()
-                    .label(label)
-                    .map(|this| if on { this.outline() } else { this.ghost() })
-                    .selected(on)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.let_others_check(id == "one-does", cx)
-                    }))
-            };
-            let ways = h_flex()
-                .gap_1()
-                .child(way("one-does", to_user::ONE_DOES, check))
-                .child(way("each-answers", to_user::EACH_ANSWERS, !check));
-            let who = Provider::ALL
-                .into_iter()
-                .filter(|p| self.settings.targets.contains(p));
-            let who = who.map(|provider| {
-                let on = provider == *doer;
-                Button::new(SharedString::from(format!("doer-{}", provider.name())))
-                    .small()
-                    .map(|this| if on { this.outline() } else { this.ghost() })
-                    .selected(on)
-                    .child(
-                        h_flex()
-                            .gap_1p5()
-                            .child(dot(provider_color(provider)))
-                            .child(provider.name()),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| this.let_do(provider, cx)))
-            });
-            let asks = match check {
-                true => to_user::WHO_DOES,
-                false => to_user::WHO_CHANGES,
-            };
-            h_flex()
-                .flex_wrap()
-                .justify_between()
-                .gap_2()
-                .child(ways)
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .child(div().text_sm().text_color(muted).child(asks))
-                        .children(who),
-                )
+            if on && ix > 0 {
+                let sign = match check {
+                    true if ix == 1 => "→",
+                    _ => "+",
+                };
+                row = row.child(div().text_color(muted).child(sign));
+            }
+            let role = (on && several).then(|| to_user::role(ix == 0, check));
+            row = row.child(self.agent_chip(provider, ix, role, cx));
+        }
+        if chosen.len() == Provider::ALL.len() {
+            row = row.child(self.swap_button(cx));
+        }
+        h_flex()
+            .w_full()
+            .gap_3()
+            .child(row)
+            .children(several.then(|| self.ways(cx)))
+    }
+
+    fn agent_chip(
+        &self,
+        provider: Provider,
+        ix: usize,
+        role: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let color = provider_color(provider);
+        let muted = cx.theme().muted_foreground;
+        let on = self.settings.targets.contains(&provider);
+        // Three of them with their models would not fit into one line.
+        let room = on && self.settings.targets.len() < Provider::ALL.len();
+        let model = self.model_name(provider).filter(|_| room);
+        let model = model.map(|name| {
+            let short = name.strip_prefix(provider.name()).map(str::trim_start);
+            short.map_or(name.clone(), String::from)
         });
-        Some(
-            v_flex()
-                .w_full()
-                .px_2()
-                .gap_2()
-                .children(choices)
-                .child(div().text_sm().child(told)),
-        )
+        let named = self.settings.targets.iter();
+        let named = named.filter(|p| self.model_name(**p).is_some()).count();
+        let width = if named > 1 { 72. } else { 110. };
+        let chip = h_flex()
+            .id(provider.name())
+            .role(Role::Button)
+            .aria_label(provider.name())
+            .h(px(28.))
+            .px_2p5()
+            .gap_1p5()
+            .rounded_full()
+            .border_1()
+            .text_sm()
+            .cursor_pointer()
+            .map(|this| match on {
+                true => this
+                    .border_color(color.opacity(0.45))
+                    .bg(color.opacity(0.14)),
+                false => this
+                    .border_color(gpui_kit::transparent_black())
+                    .text_color(muted)
+                    .hover(|this| this.bg(cx.theme().secondary)),
+            })
+            .child(dot(color).opacity(if on { 1. } else { 0.4 }))
+            .child(provider.name())
+            .children(role.map(|role| div().text_color(color).child(role)))
+            .children(model.map(|name| {
+                let name = div().max_w(px(width)).truncate().text_xs().child(name);
+                name.text_color(muted)
+            }))
+            .children(self.nearly_full(provider).map(|used| {
+                let used = div().text_xs().child(format!("%{used}"));
+                used.text_color(cx.theme().danger)
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_target(provider, cx)));
+        div()
+            .id(SharedString::from(format!("point-{}", provider.name())))
+            .relative()
+            .on_hover(
+                cx.listener(move |this, over: &bool, _, cx| this.point_at(provider, *over, cx)),
+            )
+            .child(chip)
+            .when(self.choosing == Some(provider), |this| {
+                this.child(self.model_list(provider, ix, cx))
+            })
+    }
+
+    fn swap_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let next = self.settings.targets.last().copied();
+        Button::new("swap")
+            .ghost()
+            .xsmall()
+            .text_color(cx.theme().muted_foreground)
+            .label(to_user::SWAP)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(next) = next {
+                    this.let_do(next, cx)
+                }
+            }))
+    }
+
+    /// One after the other, or each alone.
+    fn ways(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (check, muted) = (self.settings.others_check, cx.theme().muted_foreground);
+        let way = |id: &'static str, label: &'static str, tip: &'static str, checks: bool| {
+            div()
+                .id(id)
+                .role(Role::Button)
+                .aria_label(label)
+                .px_2p5()
+                .h(px(24.))
+                .flex()
+                .items_center()
+                .rounded_full()
+                .text_sm()
+                .cursor_pointer()
+                .map(|this| match checks == check {
+                    true => this.bg(cx.theme().background),
+                    false => this.text_color(muted),
+                })
+                .child(label)
+                .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                .on_click(cx.listener(move |this, _, _, cx| this.let_others_check(checks, cx)))
+        };
+        h_flex()
+            .flex_shrink_0()
+            .p_0p5()
+            .rounded_full()
+            .bg(cx.theme().secondary)
+            .child(way(
+                "one-does",
+                to_user::IN_TURN,
+                to_user::IN_TURN_TIP,
+                true,
+            ))
+            .child(way(
+                "each-answers",
+                to_user::APART,
+                to_user::APART_TIP,
+                false,
+            ))
     }
 
     fn composer_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2978,41 +3043,11 @@ impl Workspace {
             .show_limits
             .then(|| self.limits_view(cx).into_any_element());
         let this = cx.entity().downgrade();
-        let targets = Provider::ALL.into_iter().enumerate().map(|(ix, provider)| {
-            let on = self.settings.targets.contains(&provider);
-            let name = self.model_name(provider);
-            let button = Button::new(provider.name())
-                .small()
-                .map(|this| if on { this.outline() } else { this.ghost() })
-                .selected(on)
-                .child(
-                    h_flex()
-                        .gap_1p5()
-                        .child(dot(provider_color(provider)).opacity(if on { 1. } else { 0.3 }))
-                        .child(provider.name())
-                        .children(name.map(|name| {
-                            let name = div().max_w(px(130.)).truncate().text_xs().child(name);
-                            name.text_color(cx.theme().muted_foreground)
-                        }))
-                        .children(self.nearly_full(provider).map(|used| {
-                            let used = div().text_xs().child(format!("%{used}"));
-                            used.text_color(cx.theme().danger)
-                        })),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| this.toggle_target(provider, cx)));
-            div()
-                .id(SharedString::from(format!("point-{}", provider.name())))
-                .relative()
-                .on_hover(
-                    cx.listener(move |this, over: &bool, _, cx| this.point_at(provider, *over, cx)),
-                )
-                .child(button)
-                .when(self.choosing == Some(provider), |this| {
-                    this.child(self.model_list(provider, ix, cx))
-                })
-        });
-        let targets: Vec<_> = targets.collect();
         let over = !empty && self.hands_over(&self.settings.targets);
+        let answers = self.selected_job().into_iter().flat_map(|job| &job.turns);
+        let answers = answers.flat_map(|turn| &turn.answers);
+        let working = answers.filter(|a| a.status == AnswerStatus::Running);
+        let working: Vec<_> = working.map(|a| a.provider).collect();
         let action = if busy && !over {
             Button::new("stop")
                 .small()
@@ -3024,7 +3059,7 @@ impl Workspace {
                 .primary()
                 .small()
                 .label(match over {
-                    true => to_user::let_go_on(&self.settings.targets),
+                    true => to_user::let_go_on(&working, &self.settings.targets),
                     false => match self.settings.targets.as_slice() {
                         [one] => to_user::send_to(*one).into(),
                         _ => to_user::SEND.into(),
@@ -3043,10 +3078,12 @@ impl Workspace {
                     true => to_user::SAY_NOW,
                     false => to_user::SAY_AFTER,
                 })
-                .tooltip("Enter")
+                .tooltip(match heard {
+                    true => to_user::ENTER_SAYS_NOW,
+                    false => to_user::ENTER_SAYS_AFTER,
+                })
                 .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
         });
-        let plan = self.plan_view(busy, over, !empty, heard, cx);
         let waiting: Vec<_> = self
             .selected_job()
             .into_iter()
@@ -3097,7 +3134,7 @@ impl Workspace {
             .child(
                 v_flex()
                     .w_full()
-                    .p_2()
+                    .p_3()
                     .gap_2()
                     .rounded(cx.theme().radius * 2.)
                     .border_1()
@@ -3111,7 +3148,7 @@ impl Workspace {
                                 .unwrap_or(false)
                         },
                     ))
-                    .children(plan)
+                    .child(self.agents_row(cx))
                     .child(
                         h_flex()
                             .items_end()
@@ -3122,7 +3159,6 @@ impl Workspace {
                                     .min_w_0()
                                     .flex_wrap()
                                     .gap_1()
-                                    .children(targets)
                                     .child(self.folder_button(cx))
                                     .child(
                                         Button::new("attach")
