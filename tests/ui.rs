@@ -2139,3 +2139,44 @@ fn the_summary_shows_one_list_and_stays_on_it(cx: &mut TestAppContext) {
         "liste kendiliğinden değişmez"
     );
 }
+
+#[gpui_kit::test]
+fn questions_asked_together_are_answered_together(cx: &mut TestAppContext) {
+    let script = r#"cat > /dev/null
+echo '{"type":"thread.started","thread_id":"t1"}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"Hangi dil?\\n- [1] (Recommended) C\\n- [2] Rust\\n\\nKurayım mı?\\n- [1] Evet\\n- [2] Hayır\\n"}}'
+echo '{"type":"turn.completed"}'"#;
+    let (_world, workspace, cx) = open(cx, script, &[Provider::Chatgpt]);
+    workspace.update(cx, |w, cx| {
+        assert!(w.send("başla".into(), vec![Provider::Chatgpt], cx))
+    });
+    settle(&workspace, cx);
+    let click = |cx: &mut VisualTestContext, name| {
+        cx.run_until_parked();
+        let place = cx.debug_bounds(name).unwrap();
+        cx.simulate_click(place.center(), Modifiers::none());
+        cx.run_until_parked();
+    };
+    let said = |cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |w, _| {
+            let steps = w.jobs()[0].turns[0].answers[0].steps.iter();
+            steps.map(|step| step.what.clone()).collect::<Vec<_>>()
+        })
+    };
+    click(cx, "pick-0-0-1");
+    click(cx, "send-picks");
+    assert!(said(cx).is_empty(), "cevapsız soru varken gönderilmez");
+    click(cx, "pick-0-1-0");
+    click(cx, "send-picks");
+    assert_eq!(said(cx), ["Hangi dil? Rust\nKurayım mı? Evet"]);
+    settle(&workspace, cx);
+    workspace.read_with(cx, |w, _| {
+        let asked = w.jobs()[0].turns[0].answers[0].asked();
+        assert_eq!(asked.len(), 2, "yalnız yeni sorular sayılır");
+    });
+    click(cx, "pick-0-0-0");
+    click(cx, "pick-0-1-1");
+    click(cx, "send-picks");
+    assert_eq!(said(cx)[1], "Hangi dil? C (Önerilen)\nKurayım mı? Hayır");
+    settle(&workspace, cx);
+}

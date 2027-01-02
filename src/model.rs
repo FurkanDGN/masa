@@ -1,4 +1,5 @@
 use crate::attach;
+use crate::figure::Asked;
 use crate::shown::{self, Lines};
 use crate::texts::to_model;
 use serde::{Deserialize, Serialize};
@@ -185,6 +186,12 @@ impl Answer {
 
     pub fn words(&self) -> String {
         crate::figure::plain_text(&self.text)
+    }
+
+    /// What it asks after its last step, as the questions before that are answered.
+    pub fn asked(&self) -> Vec<Asked> {
+        let from = self.steps.iter().map(|step| step.at).max().unwrap_or(0);
+        crate::figure::asked(&self.text[self.text.floor_char_boundary(from)..])
     }
 
     pub fn story(&self) -> String {
@@ -413,7 +420,7 @@ impl Job {
         if !self.unread || self.is_running() {
             return None;
         }
-        if !self.choices().is_empty() {
+        if !self.asked().is_empty() {
             return Some(Waiting::Asking);
         }
         let failed = self
@@ -434,11 +441,20 @@ impl Job {
             .find(|a| a.status == AnswerStatus::Running)
     }
 
+    /// Nothing when there are more questions than one, as one click cannot answer them.
     pub fn choices(&self) -> Vec<String> {
+        match <[Asked; 1]>::try_from(self.asked()) {
+            Ok([asked]) => asked.choices,
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn asked(&self) -> Vec<Asked> {
         let answers = self.turns.last().into_iter().flat_map(|t| &t.answers);
-        let mut asked = answers.filter(|a| a.status == AnswerStatus::Done);
+        let asked = answers.filter(|a| a.status == AnswerStatus::Done);
         asked
-            .find_map(|a| Some(crate::figure::choices(&a.text)).filter(|c| !c.is_empty()))
+            .map(Answer::asked)
+            .find(|asked| !asked.is_empty())
             .unwrap_or_default()
     }
 

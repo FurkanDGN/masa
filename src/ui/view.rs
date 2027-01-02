@@ -324,7 +324,7 @@ fn said(id: &str, text: &str, hint: Option<&'static str>, cx: &App) -> AnyElemen
         .gap_2()
         .when(!text.is_empty(), |this| {
             let text = words(format!("words-{id}"), text.to_string());
-            let text = v_flex().max_h(px(120.)).child(text);
+            let text = v_flex().max_h(px(320.)).child(text);
             this.child(scroll_box(SharedString::from(format!("said-{id}")), text))
         })
         .children(attachments(id, &files, cx))
@@ -1589,7 +1589,7 @@ impl Workspace {
             return None;
         }
         let done = writer.status == AnswerStatus::Done;
-        let asked = !crate::figure::choices(&writer.text).is_empty();
+        let asked = !writer.asked().is_empty();
         let why = to_user::not_checked(writer.provider, done, asked, &checkers);
         let keys: Vec<_> = left_out
             .iter()
@@ -2206,26 +2206,124 @@ impl Workspace {
         (place.scroll.clone(), (!at_end).then_some(new))
     }
 
+    /// A question alone is answered with one click, more of them are sent together.
     fn choice_row(
         &self,
         key: &AnswerKey,
         provider: Provider,
+        (nth, of): (usize, usize),
         choices: Vec<String>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let buttons = choices.into_iter().enumerate().map(|(ix, choice)| {
-            let (job, text) = (key.0.clone(), choice.clone());
-            Button::new(SharedString::from(format!("pick-{}-{ix}", key.2)))
-                .small()
-                .when(ix == 0, |this| this.primary())
-                .label(choice)
+        let alone = of == 1;
+        let long = choices.iter().any(|choice| choice.chars().count() > 40);
+        if alone && !long {
+            let buttons = choices.into_iter().enumerate().map(|(ix, choice)| {
+                let (job, text) = (key.0.clone(), choice.clone());
+                Button::new(SharedString::from(format!("pick-{}-{ix}", key.2)))
+                    .small()
+                    .when(ix == 0, |this| this.primary())
+                    .label(choice)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.reply_in(&job, Some(provider), text.clone(), cx);
+                    }))
+            });
+            let row = h_flex().flex_shrink_0().py_1().gap_2().flex_wrap();
+            return row.children(buttons).into_any_element();
+        }
+        let muted = cx.theme().muted_foreground;
+        let color = provider_color(provider);
+        let picks = self.picks.get(key);
+        let picked = picks.and_then(|picks| picks.get(&nth)).copied();
+        let rows = choices.into_iter().enumerate().map(|(ix, choice)| {
+            let on = picked == Some(ix);
+            let name = format!("pick-{}-{nth}-{ix}", key.2);
+            let (key, text) = (key.clone(), choice.clone());
+            h_flex()
+                .id(SharedString::from(name.clone()))
+                .debug_selector(move || name)
+                .role(Role::Button)
+                .aria_label(choice.clone())
+                .w_full()
+                .px_3()
+                .py_2()
+                .gap_3()
+                .rounded(cx.theme().radius * 1.5)
+                .border_1()
+                .border_color(if on { color } else { cx.theme().border })
+                .when(on, |this| this.bg(color.opacity(0.16)))
+                .cursor_pointer()
+                .hover(|this| this.bg(cx.theme().foreground.opacity(0.06)))
+                .when(!alone, |this| {
+                    let mark = h_flex()
+                        .flex_shrink_0()
+                        .size(px(16.))
+                        .justify_center()
+                        .rounded_full()
+                        .border_1();
+                    this.child(match on {
+                        false => mark.border_color(muted.opacity(0.6)),
+                        true => mark.border_color(color).bg(color).child(
+                            Icon::new(IconName::Check)
+                                .size(px(11.))
+                                .text_color(gpui_kit::white()),
+                        ),
+                    })
+                })
+                .child(div().flex_1().min_w_0().child(choice))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    this.reply_in(&job, Some(provider), text.clone(), cx);
+                    if alone {
+                        this.reply_in(&key.0, Some(provider), text.clone(), cx);
+                        return;
+                    }
+                    this.picks.entry(key.clone()).or_default().insert(nth, ix);
+                    cx.notify();
                 }))
         });
-        let row = h_flex().flex_shrink_0().py_1().gap_2().flex_wrap();
-        row.children(buttons).into_any_element()
+        let rows: Vec<_> = rows.collect();
+        let send = (!alone && nth + 1 == of).then(|| {
+            let key = key.clone();
+            let ready = picks.is_some_and(|picks| picks.len() == of);
+            div().debug_selector(|| "send-picks".into()).child(
+                Button::new("send-picks")
+                    .small()
+                    .primary()
+                    .label(to_user::SEND)
+                    .disabled(!ready)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.send_picks(&key, cx)
+                    })),
+            )
+        });
+        v_flex()
+            .flex_shrink_0()
+            .w_full()
+            .pb_2()
+            .gap_2()
+            .children(rows)
+            .children(send.map(|send| h_flex().pt_2().child(send)))
+            .into_any_element()
+    }
+
+    fn send_picks(&mut self, key: &AnswerKey, cx: &mut Context<Self>) {
+        let turn = self.job(&key.0).and_then(|job| job.turns.get(key.1));
+        let Some(answer) = turn.and_then(|turn| turn.answers.get(key.2)) else {
+            return;
+        };
+        let provider = answer.provider;
+        let asked = answer.asked();
+        let picks = self.picks.get(key).into_iter().flatten();
+        let said = picks.filter_map(|(nth, ix)| {
+            let asked = asked.get(*nth)?;
+            Some(format!("{} {}", asked.question, asked.choices.get(*ix)?))
+        });
+        let said = said.collect::<Vec<_>>().join("\n");
+        if self.reply_in(&key.0, Some(provider), said, cx) {
+            self.picks.remove(key);
+        }
     }
 
     fn down_arrow(
@@ -2299,6 +2397,12 @@ impl Workspace {
             false => self.pieces(&key, cx),
         };
         let last = pieces.len().saturating_sub(1);
+        let asks = matches!(pieces.last(), Some(Piece::Choices(_)));
+        let step = |piece: &Piece| matches!(piece, Piece::Did(_) | Piece::Said(_));
+        let after = pieces.iter().rposition(step).map_or(0, |ix| ix + 1);
+        let questions = pieces[after..].iter();
+        let questions = questions.filter(|piece| matches!(piece, Piece::Choices(_)));
+        let (mut asked, questions) = (0, questions.count());
         let pieces: Vec<_> = pieces
             .into_iter()
             .enumerate()
@@ -2339,8 +2443,10 @@ impl Workspace {
                     cx,
                 )),
                 Piece::Choices(choices) => {
-                    let open = ix == last && state.can_ask && !state.narrow;
-                    open.then(|| self.choice_row(&key, provider, choices, cx))
+                    let open = asks && ix >= after && state.can_ask && !state.narrow;
+                    let place = (asked, questions);
+                    asked += usize::from(ix >= after);
+                    open.then(|| self.choice_row(&key, provider, place, choices, cx))
                 }
                 Piece::Unfinished => Some(
                     h_flex()
