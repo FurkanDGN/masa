@@ -54,7 +54,7 @@ fn has_extension(file: &Path, known: &[&str]) -> bool {
 const LISTED: usize = 50;
 
 /// `None` when the folder cannot be read.
-pub fn newest(folder: &Path) -> Option<Vec<(PathBuf, u64)>> {
+pub fn newest(folder: &Path) -> Option<Vec<PathBuf>> {
     let mut files: Vec<_> = fs::read_dir(folder)
         .ok()?
         .filter_map(|entry| {
@@ -64,13 +64,12 @@ pub fn newest(folder: &Path) -> Option<Vec<(PathBuf, u64)>> {
             }
             let about = fs::metadata(entry.path()).ok().filter(|m| m.is_file())?;
             let at = about.modified().ok().max(about.created().ok())?;
-            let at = at.duration_since(std::time::UNIX_EPOCH).ok()?;
-            Some((entry.path(), at.as_millis() as u64))
+            Some((entry.path(), at))
         })
         .collect();
     files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     files.truncate(LISTED);
-    Some(files)
+    Some(files.into_iter().map(|(file, _)| file).collect())
 }
 
 pub fn is_shown(file: &Path) -> bool {

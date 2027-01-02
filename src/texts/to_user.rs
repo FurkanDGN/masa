@@ -615,7 +615,7 @@ pub fn about_going_on(on: bool) -> &'static str {
 
 pub const ATTACH: &str = "Dosya ekle";
 pub const OTHER_FILE: &str = "Başka dosya seç";
-pub const CHANGE_FOLDERS: &str = "Klasörleri değiştir";
+pub const CHANGE_FOLDERS: &str = "Klasörler";
 pub const NO_FILES: &str = "Dosya yok";
 pub const FOLDER_UNREADABLE: &str = "Klasör okunamadı";
 pub const READING_FILES: &str = "Yükleniyor";

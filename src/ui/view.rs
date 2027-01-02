@@ -431,43 +431,12 @@ fn menu_row(id: impl Into<ElementId>, name: &str, cx: &App) -> Stateful<Div> {
         .role(Role::Button)
         .aria_label(name.to_string())
         .flex_shrink_0()
-        .h(px(30.))
+        .h(px(28.))
         .px_2()
         .gap_2()
         .rounded(cx.theme().radius)
         .cursor_pointer()
         .hover(|this| this.bg(cx.theme().foreground.opacity(0.08)))
-}
-
-fn menu_column(
-    id: impl Into<ElementId>,
-    title: String,
-    rows: Vec<Stateful<Div>>,
-    note: Option<&'static str>,
-    cx: &App,
-) -> AnyElement {
-    let muted = cx.theme().muted_foreground;
-    v_flex()
-        .flex_1()
-        .min_w(px(180.))
-        .child(
-            div()
-                .px_2()
-                .py_1()
-                .text_xs()
-                .text_color(muted)
-                .truncate()
-                .child(title),
-        )
-        .child(
-            v_flex()
-                .id(id)
-                .max_h(px(300.))
-                .overflow_y_scroll()
-                .children(rows)
-                .children(note.map(|note| div().px_2().py_1().text_color(muted).child(note))),
-        )
-        .into_any_element()
 }
 
 fn folder_name(path: &std::path::Path) -> String {
@@ -2817,53 +2786,96 @@ impl Workspace {
     }
 
     fn opens(&self, menu: Menu, button: Button, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = self.menu() == Some(menu);
         div()
             .id(match menu {
                 Menu::Folders => "folder-place",
                 Menu::Files => "attach-place",
             })
+            .relative()
             .on_hover(
                 cx.listener(move |this, over: &bool, _, cx| this.point_at_button(menu, *over, cx)),
             )
-            .child(button.selected(self.menu() == Some(menu)))
+            .child(button.selected(open))
+            .when(open, |this| this.child(self.menu_list(menu, cx)))
     }
 
     fn menu_list(&self, menu: Menu, cx: &mut Context<Self>) -> impl IntoElement {
-        let (columns, last) = match menu {
+        let (muted, border) = (cx.theme().muted_foreground, cx.theme().border);
+        let (names, chosen) = match menu {
             Menu::Folders => {
-                let other = menu_row("other-folder", to_user::OTHER_FOLDER, cx)
-                    .child(Icon::new(IconName::FolderOpen).small())
-                    .child(to_user::OTHER_FOLDER)
-                    .on_click(cx.listener(|this, _, _, cx| this.pick_folder(cx)));
-                (self.folder_columns(cx), vec![other])
+                let names = self.folder_choices().iter().map(|(name, _)| name.clone());
+                (names.collect::<Vec<_>>(), self.folder_tab)
             }
             Menu::Files => {
-                let other = menu_row("other-file", to_user::OTHER_FILE, cx)
+                let folders = self.settings.file_folders.iter();
+                let names = folders.map(|folder| folder_name(folder));
+                (names.collect(), self.file_tab)
+            }
+        };
+        let chosen = chosen.min(names.len().saturating_sub(1));
+        let (rows, note) = match menu {
+            Menu::Folders => self.folder_rows(chosen, cx),
+            Menu::Files => self.file_rows(chosen, cx),
+        };
+        let tabs = names.into_iter().enumerate().map(|(ix, name)| {
+            div()
+                .id(("menu-tab", ix))
+                .role(Role::Tab)
+                .aria_label(name.clone())
+                .flex_shrink_0()
+                .px_2()
+                .py_1()
+                .rounded(cx.theme().radius)
+                .cursor_pointer()
+                .map(|this| match ix == chosen {
+                    true => this.bg(cx.theme().secondary),
+                    false => this
+                        .text_color(muted)
+                        .hover(|this| this.text_color(cx.theme().foreground)),
+                })
+                .child(name)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    match menu {
+                        Menu::Folders => this.folder_tab = ix,
+                        Menu::Files => this.file_tab = ix,
+                    }
+                    cx.notify();
+                }))
+        });
+        let tabs: Vec<_> = tabs.collect();
+        let last = match menu {
+            Menu::Folders => vec![
+                menu_row("other-folder", to_user::OTHER_FOLDER, cx)
+                    .child(Icon::new(IconName::FolderOpen).small())
+                    .child(to_user::OTHER_FOLDER)
+                    .on_click(cx.listener(|this, _, _, cx| this.pick_folder(cx))),
+            ],
+            Menu::Files => vec![
+                menu_row("other-file", to_user::OTHER_FILE, cx)
                     .child(Icon::new(IconName::FileText).small())
                     .child(to_user::OTHER_FILE)
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("⌘U"),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx)));
-                let change = menu_row("change-folders", to_user::CHANGE_FOLDERS, cx)
+                    .tooltip(|window, cx| Tooltip::new(to_user::ATTACH_KEY).build(window, cx))
+                    .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))),
+                menu_row("change-folders", to_user::CHANGE_FOLDERS, cx)
                     .child(Icon::new(IconName::Settings).small())
                     .child(to_user::CHANGE_FOLDERS)
                     .on_click(
                         cx.listener(|this, _, window, cx| this.change_file_folders(window, cx)),
-                    );
-                (self.file_columns(cx), vec![other, change])
-            }
+                    ),
+            ],
         };
-        let border = cx.theme().border;
+        let (list_id, motion) = match menu {
+            Menu::Folders => ("folder-rows", "folder-menu"),
+            Menu::Files => ("file-rows", "file-menu"),
+        };
         let list = v_flex()
             .id("menu")
             .occlude()
             .absolute()
             .left_0()
-            .w_full()
+            .w(px(300.))
             .p_1()
             .gap_1()
             .text_sm()
@@ -2875,119 +2887,115 @@ impl Workspace {
             .on_hover(cx.listener(|this, over: &bool, _, cx| this.point_at_menu(*over, cx)))
             .child(
                 h_flex()
-                    .id("menu-columns")
-                    .w_full()
+                    .id("menu-tabs")
                     .overflow_x_scroll()
-                    .items_start()
-                    .gap_2()
-                    .children(columns),
+                    .gap_1()
+                    .text_xs()
+                    .children(tabs),
+            )
+            .child(
+                v_flex()
+                    .id((list_id, chosen))
+                    .h(px(168.))
+                    .overflow_y_scroll()
+                    .children(rows)
+                    .children(note.map(|note| div().px_2().py_1().text_color(muted).child(note))),
             )
             .child(
                 h_flex()
                     .pt_1()
-                    .gap_2()
+                    .justify_between()
+                    .text_xs()
                     .border_t_1()
                     .border_color(border)
                     .children(last),
             )
             .with_animation(
-                match menu {
-                    Menu::Folders => "folder-menu",
-                    Menu::Files => "file-menu",
-                },
+                motion,
                 Animation::new(ENTER).with_easing(ease_out_quint()),
-                |this, delta| this.opacity(delta).bottom(px(24. + delta * 6.)),
+                |this, delta| this.opacity(delta).bottom(px(20. + delta * 6.)),
             );
         deferred(list)
     }
 
-    fn folder_columns(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn folder_rows(
+        &self,
+        area: usize,
+        cx: &mut Context<Self>,
+    ) -> (Vec<Stateful<Div>>, Option<&'static str>) {
         let muted = cx.theme().muted_foreground;
         let current = self.folder();
-        let areas = self.folder_choices();
-        let all: Vec<_> = areas.iter().flat_map(|(_, folders)| folders).collect();
-        let columns = areas.iter().enumerate().map(|(area, (name, folders))| {
-            let rows = folders.iter().enumerate().map(|(ix, folder)| {
-                let name = folder_name(folder);
-                let twin = all
-                    .iter()
-                    .any(|f| *f != folder && folder_name(f.as_path()) == name);
-                let parent = folder.parent().filter(|_| twin).map(folder_name);
-                let on = current == Some(folder);
-                let path = folder.clone();
-                menu_row(("folder-row", area * 1000 + ix), &name, cx)
-                    .child(div().min_w_0().truncate().child(name))
-                    .children(parent.map(|parent| {
-                        div()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(parent)
-                    }))
-                    .child(div().flex_1())
-                    .when(on, |this| this.child(Icon::new(IconName::Check).small()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.choose_folder(path.clone(), cx)
-                    }))
-            });
-            let rows: Vec<_> = rows.collect();
-            let note = rows.is_empty().then_some(to_user::NO_FOLDER);
-            menu_column(("folder-rows", area), name.clone(), rows, note, cx)
+        let folders = self.folder_choices().get(area);
+        let folders = folders.map_or(&[][..], |(_, folders)| folders);
+        let rows = folders.iter().enumerate().map(|(ix, folder)| {
+            let name = folder_name(folder);
+            let twin = folders
+                .iter()
+                .any(|f| f != folder && folder_name(f) == name);
+            let parent = folder.parent().filter(|_| twin).map(folder_name);
+            let on = current == Some(folder);
+            let path = folder.clone();
+            menu_row(("folder-row", ix), &name, cx)
+                .child(div().min_w_0().truncate().child(name))
+                .children(parent.map(|parent| {
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(parent)
+                }))
+                .child(div().flex_1())
+                .when(on, |this| this.child(Icon::new(IconName::Check).small()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.choose_folder(path.clone(), cx)
+                }))
         });
-        columns.collect()
+        let rows: Vec<_> = rows.collect();
+        let note = rows.is_empty().then_some(to_user::NO_FOLDER);
+        (rows, note)
     }
 
-    fn file_columns(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let muted = cx.theme().muted_foreground;
-        let note = |text: &'static str| {
-            let note = div().px_2().py_1().text_color(muted).child(text);
-            vec![note.into_any_element()]
-        };
-        let Some(folders) = self.recent_files() else {
-            return note(to_user::READING_FILES);
-        };
-        if folders.is_empty() {
-            return note(to_user::NO_FILE_FOLDERS);
+    fn file_rows(
+        &self,
+        column: usize,
+        cx: &mut Context<Self>,
+    ) -> (Vec<Stateful<Div>>, Option<&'static str>) {
+        if self.settings.file_folders.is_empty() {
+            return (Vec::new(), Some(to_user::NO_FILE_FOLDERS));
         }
-        let now = crate::model::now_millis();
-        let columns = folders.iter().enumerate().map(|(column, (folder, files))| {
-            let rows = files.iter().flatten().enumerate().map(|(ix, (file, at))| {
-                let name = attach::name(file);
-                let picked = self.is_picked(file);
-                let (path, tip) = (file.clone(), SharedString::from(name.clone()));
-                menu_row(("file-row", column * 1000 + ix), &name, cx)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_ellipsis_middle()
-                            .child(name),
-                    )
-                    .child(match picked {
-                        true => Icon::new(IconName::Check).small().into_any_element(),
-                        false => div()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(to_user::ago(now.saturating_sub(*at)))
-                            .into_any_element(),
-                    })
-                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.toggle_file(path.clone(), cx)
-                    }))
-            });
-            let rows: Vec<_> = rows.collect();
-            let note = match files {
-                None => Some(to_user::FOLDER_UNREADABLE),
-                Some(files) => files.is_empty().then_some(to_user::NO_FILES),
-            };
-            menu_column(("file-rows", column), folder_name(folder), rows, note, cx)
+        let Some((_, files)) = self.recent_files().and_then(|folders| folders.get(column)) else {
+            return (Vec::new(), Some(to_user::READING_FILES));
+        };
+        let rows = files.iter().flatten().enumerate().map(|(ix, file)| {
+            let name = attach::name(file);
+            let picked = self.is_picked(file);
+            let (path, tip) = (file.clone(), SharedString::from(name.clone()));
+            menu_row(("file-row", ix), &name, cx)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_ellipsis_middle()
+                        .child(name),
+                )
+                .when(picked, |this| {
+                    this.child(Icon::new(IconName::Check).small())
+                })
+                .when(tip.chars().count() > 30, |this| {
+                    this.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_file(path.clone(), cx)
+                }))
         });
-        columns.collect()
+        let note = match files {
+            None => Some(to_user::FOLDER_UNREADABLE),
+            Some(files) => files.is_empty().then_some(to_user::NO_FILES),
+        };
+        (rows.collect(), note)
     }
 
     fn limits_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3495,10 +3503,8 @@ impl Workspace {
                     .child(self.agents_row(narrow, hint, cx))
                     .child(
                         h_flex()
-                            .relative()
                             .items_end()
                             .gap_1()
-                            .children(self.menu().map(|menu| self.menu_list(menu, cx)))
                             .child(
                                 h_flex()
                                     .flex_1()

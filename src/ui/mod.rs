@@ -274,7 +274,7 @@ pub enum Menu {
     Files,
 }
 
-type Listed = (PathBuf, Option<Vec<(PathBuf, u64)>>);
+type Listed = (PathBuf, Option<Vec<PathBuf>>);
 
 /// Job id, turn index, answer index.
 type AnswerKey = (String, usize, usize);
@@ -328,6 +328,8 @@ pub struct Workspace {
     models_read_at: u64,
     choosing: Option<Provider>,
     menu: Option<Menu>,
+    folder_tab: usize,
+    file_tab: usize,
     over_button: Option<Menu>,
     over_menu: bool,
     menu_waits: Option<Task<()>>,
@@ -525,6 +527,8 @@ impl Workspace {
             models_read_at: 0,
             choosing: None,
             menu: None,
+            folder_tab: 0,
+            file_tab: 0,
             over_button: None,
             over_menu: false,
             menu_waits: None,
@@ -1081,7 +1085,7 @@ impl Workspace {
                     this.menu = open;
                     this.over_menu = false;
                     match open {
-                        Some(Menu::Folders) => this.folder_choices = this.shelf.folders(),
+                        Some(Menu::Folders) => this.list_folders(),
                         Some(Menu::Files) => this.read_recent_files(cx),
                         None => {}
                     }
@@ -1090,6 +1094,14 @@ impl Workspace {
             })
             .ok();
         }));
+    }
+
+    fn list_folders(&mut self) {
+        self.folder_choices = self.shelf.folders();
+        let current = self.folder();
+        let mut areas = self.folder_choices.iter();
+        let here = areas.position(|(_, folders)| folders.iter().any(|f| Some(f) == current));
+        self.folder_tab = here.unwrap_or(self.folder_tab);
     }
 
     fn read_recent_files(&mut self, cx: &mut Context<Self>) {

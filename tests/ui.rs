@@ -548,7 +548,7 @@ fn the_attach_button_lists_files_and_a_second_click_takes_one_back(cx: &mut Test
         let files = w.recent_files().unwrap();
         let listed = files[0].1.as_ref().unwrap();
         assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].0, picture);
+        assert_eq!(listed[0], picture);
         assert!(files[1].1.is_none());
         w.toggle_file(picture.clone(), cx);
         assert!(w.is_picked(&picture));
