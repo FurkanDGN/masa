@@ -659,7 +659,7 @@ impl Workspace {
                     (to_user::NEW_SHORT, to_user::NEW_JOB),
                     cx,
                 )
-                .on_click(cx.listener(|this, _, window, cx| this.select(None, window, cx))),
+                .on_click(cx.listener(|this, _, window, cx| this.new_job(window, cx))),
             )
             .child(
                 self.rail_button(
@@ -3441,7 +3441,7 @@ impl Workspace {
             })
             .collect();
         let this = cx.entity().downgrade();
-        let over = !empty && self.hands_over(&self.settings.targets);
+        let over = !empty && self.hands_over(&self.picks().targets);
         let answers = self.selected_job().into_iter().flat_map(|job| &job.turns);
         let answers = answers.flat_map(|turn| &turn.answers);
         let working = answers.filter(|a| a.status == AnswerStatus::Running);
@@ -3453,7 +3453,7 @@ impl Workspace {
             _ if self.crew().is_some() => (to_user::START_SWARM, "Enter".into()),
             (_, true) => (
                 to_user::HAND_OVER,
-                to_user::let_go_on(&working, &self.settings.targets),
+                to_user::let_go_on(&working, &self.picks().targets),
             ),
             (true, false) if heard => (to_user::SAY_NOW, to_user::ENTER_SAYS_NOW.into()),
             (true, false) => (to_user::SAY_AFTER, to_user::ENTER_SAYS_AFTER.into()),
@@ -3738,7 +3738,7 @@ impl Render for Workspace {
                     });
                 }
             }))
-            .on_action(cx.listener(|this, _: &NewJob, window, cx| this.select(None, window, cx)))
+            .on_action(cx.listener(|this, _: &NewJob, window, cx| this.new_job(window, cx)))
             .on_action(
                 cx.listener(|this, _: &ToggleSplit, window, cx| this.toggle_split(window, cx)),
             )

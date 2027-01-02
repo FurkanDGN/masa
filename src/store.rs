@@ -1,13 +1,13 @@
 use crate::texts::to_user;
 use crate::{
     attach,
-    model::{AnswerStatus, Job, Provider},
+    model::{AnswerStatus, Job, Picks},
     shelf::Shelf,
 };
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::HashSet,
     fs::{self, File, TryLockError},
     path::{Path, PathBuf},
     time::Duration,
@@ -20,11 +20,9 @@ const KEPT: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 pub struct Settings {
     pub vault: Option<PathBuf>,
     pub vault_off: bool,
-    pub models: BTreeMap<Provider, String>,
-    pub efforts: BTreeMap<Provider, String>,
-    pub fast: bool,
-    pub targets: Vec<Provider>,
-    pub others_check: bool,
+    /// What a new chat starts with.
+    #[serde(flatten)]
+    pub picks: Picks,
     pub ask_first: bool,
     pub to_background: bool,
     pub background_after: u32,
@@ -37,27 +35,12 @@ pub struct Settings {
     pub file_folders: Vec<PathBuf>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Way {
-    Alone,
-    Checked,
-    Apart,
-}
-
-impl Way {
-    pub const ALL: [Self; 3] = [Self::Alone, Self::Checked, Self::Apart];
-}
-
 impl Default for Settings {
     fn default() -> Self {
         Self {
             vault: None,
             vault_off: false,
-            models: BTreeMap::new(),
-            efforts: BTreeMap::new(),
-            fast: false,
-            targets: vec![Provider::Claude],
-            others_check: true,
+            picks: Picks::default(),
             ask_first: false,
             to_background: true,
             background_after: 15,
@@ -80,31 +63,10 @@ impl Default for Settings {
 }
 
 impl Settings {
-    pub fn way(&self) -> Way {
-        match (self.targets.len() > 1, self.others_check) {
-            (false, _) => Way::Alone,
-            (true, true) => Way::Checked,
-            (true, false) => Way::Apart,
-        }
-    }
-
     pub fn at(root: &Path) -> Self {
         let text = fs::read(root.join("settings.json")).ok();
         let saved = text.and_then(|text| serde_json::from_slice(&text).ok());
         saved.unwrap_or_default()
-    }
-
-    pub fn model(&self, provider: Provider) -> String {
-        let chosen = self.models.get(&provider).cloned();
-        // Left to itself, Claude Code may start an older model than it recommends.
-        chosen.unwrap_or_else(|| match provider {
-            Provider::Claude => "opus".into(),
-            _ => String::new(),
-        })
-    }
-
-    pub fn effort(&self, provider: Provider) -> String {
-        self.efforts.get(&provider).cloned().unwrap_or_default()
     }
 
     pub fn patience(&self) -> Option<u32> {
@@ -321,6 +283,7 @@ pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Provider;
     use crate::model::{Answer, Turn};
 
     #[test]
@@ -403,13 +366,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().into()).unwrap();
         let mut settings = store.settings().unwrap();
-        assert_eq!(settings.model(Provider::Gemini), "");
+        assert_eq!(settings.picks.model(Provider::Gemini), "");
         settings
+            .picks
             .models
             .insert(Provider::Gemini, "gemini-4-neon".into());
         store.save_settings(&settings).unwrap();
         assert_eq!(
-            store.settings().unwrap().model(Provider::Gemini),
+            store.settings().unwrap().picks.model(Provider::Gemini),
             "gemini-4-neon"
         );
     }

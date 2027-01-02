@@ -10,8 +10,8 @@ use masa::permits::{Permit, Permits};
 use masa::{
     agents::Agents,
     approval::{self, Question},
-    model::{AnswerStatus, Provider, Waiting},
-    store::{Store, Way},
+    model::{AnswerStatus, Provider, Waiting, Way},
+    store::Store,
     ui::{self, Backend, Menu, Workspace},
     watch::{self, Watch},
 };
@@ -381,7 +381,9 @@ fn pictures_and_files_go_with_the_message(cx: &mut TestAppContext) {
     let (world, workspace, cx) = open(cx, &script, &[Provider::Chatgpt]);
     let root = world.store.root().to_path_buf();
     let note = root.join("not.txt");
-    workspace.update(cx, |w, _| w.settings.targets = vec![Provider::Chatgpt]);
+    workspace.update(cx, |w, _| {
+        w.settings.picks.targets = vec![Provider::Chatgpt]
+    });
     fs::write(&note, "not").unwrap();
     let mut png = std::io::Cursor::new(Vec::new());
     image::RgbaImage::new(8, 8)
@@ -460,11 +462,70 @@ fn a_chosen_model_answers_and_is_kept(cx: &mut TestAppContext) {
     });
     settle(&workspace, cx);
     let saved = world.store.settings().unwrap();
-    assert_eq!(saved.model(Provider::Chatgpt), "gpt-x");
+    assert_eq!(saved.picks.model(Provider::Chatgpt), "gpt-x");
+}
+
+#[gpui_kit::test]
+fn every_chat_keeps_its_own_model(cx: &mut TestAppContext) {
+    let (world, workspace, cx) = open(cx, ANSWERS, &[Provider::Chatgpt, Provider::Gemini]);
+    let start = |model: &str, cx: &mut VisualTestContext| {
+        workspace.update_in(cx, |w, window, cx| {
+            w.select(None, window, cx);
+            w.set_model(Provider::Chatgpt, model.into(), cx);
+            assert!(w.send(model.into(), vec![Provider::Chatgpt], cx));
+        });
+        settle(&workspace, cx);
+        workspace.read_with(cx, |w, _| w.selected().unwrap().to_string())
+    };
+    let first = start("gpt-a", cx);
+    let second = start("gpt-b", cx);
+    workspace.update(cx, |w, cx| w.set_worker(Provider::Gemini, cx));
+    let shown = |id: &str, cx: &mut VisualTestContext| {
+        workspace.update_in(cx, |w, window, cx| {
+            w.select(Some(id.into()), window, cx);
+            (w.picks().model(Provider::Chatgpt), w.picks().targets)
+        })
+    };
+    assert_eq!(shown(&first, cx), ("gpt-a".into(), vec![Provider::Chatgpt]));
     workspace.update(cx, |w, cx| {
-        w.set_model(Provider::Chatgpt, String::new(), cx)
+        w.set_model(Provider::Chatgpt, "gpt-c".into(), cx)
     });
-    assert!(world.store.settings().unwrap().models.is_empty());
+    assert_eq!(shown(&second, cx), ("gpt-b".into(), vec![Provider::Gemini]));
+    assert_eq!(shown(&first, cx).0, "gpt-c");
+    workspace.update_in(cx, |w, window, cx| {
+        assert!(w.send("yine".into(), w.picks().targets, cx));
+        let job = w.jobs().iter().find(|job| job.id == first).unwrap();
+        assert_eq!(job.turns[1].answers[0].model, "gpt-c");
+        w.select(None, window, cx);
+        assert_eq!(w.picks().model(Provider::Chatgpt), "gpt-b");
+    });
+    let saved = world.store.settings().unwrap();
+    assert_eq!(saved.picks.model(Provider::Chatgpt), "gpt-b");
+    settle(&workspace, cx);
+}
+
+#[gpui_kit::test]
+fn a_new_chat_starts_where_the_open_one_is(cx: &mut TestAppContext) {
+    let (_world, workspace, cx) = open(cx, ANSWERS, &[Provider::Chatgpt]);
+    cx.update(|_, cx| ui::bind_keys(cx));
+    two_projects(&workspace, cx);
+    let at = |job: usize, cx: &mut VisualTestContext| {
+        workspace.update_in(cx, |w, window, cx| {
+            let id = w.jobs()[job].id.clone();
+            w.select(Some(id), window, cx)
+        });
+    };
+    let begun = |cx: &mut VisualTestContext| {
+        cx.simulate_keystrokes("cmd-n");
+        cx.simulate_keystrokes("cmd-n");
+        cx.simulate_input("fikir");
+        workspace.update_in(cx, |w, window, cx| w.defer_message(window, cx));
+        place(&workspace, 0, cx)[1].clone()
+    };
+    for (job, name) in [(1, "api"), (1, "web"), (3, "api")] {
+        at(job, cx);
+        assert_eq!(begun(cx), name);
+    }
 }
 
 #[gpui_kit::test]
@@ -501,7 +562,7 @@ echo '{"type":"result","subtype":"success","result":"evet"}'"#;
     let asked = fs::read_to_string(world.store.root().join("istek")).unwrap();
     assert!(asked.contains("--effort xhigh"), "{asked}");
     let saved = world.store.settings().unwrap();
-    assert_eq!(saved.effort(Provider::Claude), "xhigh");
+    assert_eq!(saved.picks.effort(Provider::Claude), "xhigh");
 }
 
 #[gpui_kit::test]
@@ -530,7 +591,7 @@ sleep 5"#;
     cx.simulate_mouse_down(high, MouseButton::Left, Modifiers::default());
     let effort = |cx: &mut VisualTestContext| {
         cx.run_until_parked();
-        workspace.read_with(cx, |w, _| w.settings.effort(Provider::Claude))
+        workspace.read_with(cx, |w, _| w.picks().effort(Provider::Claude))
     };
     assert_eq!(effort(cx), "high");
     let low = place(cx, "effort-low").unwrap();
@@ -911,9 +972,9 @@ read -r question; echo "$question" > "$here/denetim"; echo '{"id":10,"result":{"
     assert!(!root.join("denetim").exists());
 
     workspace.update(cx, |w, cx| {
-        w.settings.targets = both.to_vec();
         w.choose_way(Way::Apart, cx);
-        assert!(w.send("ayrı".into(), w.settings.targets.clone(), cx))
+        assert_eq!(w.picks().targets, both);
+        assert!(w.send("ayrı".into(), both.to_vec(), cx))
     });
     settle(&workspace, cx);
     let asked = fs::read_to_string(root.join("denetim")).unwrap();
@@ -921,7 +982,7 @@ read -r question; echo "$question" > "$here/denetim"; echo '{"id":10,"result":{"
 
     workspace.update(cx, |w, cx| {
         w.set_worker(Provider::Gemini, cx);
-        assert_eq!(w.settings.targets, [Provider::Gemini, Provider::Chatgpt]);
+        assert_eq!(w.picks().targets, [Provider::Gemini, Provider::Chatgpt]);
     });
 }
 
@@ -951,10 +1012,10 @@ fn nothing_moves_under_the_pointer_when_agents_are_picked(cx: &mut TestAppContex
     workspace.update(cx, |w, cx| {
         w.stop("Esc", cx);
         w.choose_way(Way::Alone, cx);
-        assert_eq!(w.settings.targets.len(), 1);
+        assert_eq!(w.picks().targets.len(), 1);
         w.toggle_target(Provider::Claude, cx);
         assert_eq!(
-            w.settings.targets,
+            w.picks().targets,
             [Provider::Claude],
             "tek ajanken yerine geçer"
         );
@@ -2078,7 +2139,7 @@ fn the_second_agent_and_its_task_are_one_click_each(cx: &mut TestAppContext) {
     let all = [Provider::Claude, Provider::Chatgpt, Provider::Gemini];
     let (_world, workspace, cx) = open(cx, "exec sleep 30", &all);
     workspace.update(cx, |w, cx| {
-        w.settings.targets = vec![Provider::Claude];
+        w.settings.picks.targets = vec![Provider::Claude];
         w.open_menu(Menu::Engine, cx);
         w.open_engine_page(ui::EnginePage::Others, cx);
     });
@@ -2091,7 +2152,7 @@ fn the_second_agent_and_its_task_are_one_click_each(cx: &mut TestAppContext) {
         let top = point(place.center().x, place.top() + px(6.));
         cx.simulate_click(top, Modifiers::none());
         cx.run_until_parked();
-        workspace.read_with(cx, |w, _| (w.settings.targets.len(), w.settings.way()))
+        workspace.read_with(cx, |w, _| (w.picks().targets.len(), w.picks().way()))
     };
     assert_eq!(click("second-Gemini"), (2, Way::Checked));
     assert_eq!(click("way-Apart"), (2, Way::Apart));

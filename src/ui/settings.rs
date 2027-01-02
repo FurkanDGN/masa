@@ -151,8 +151,8 @@ impl SettingsPage {
             .map(|provider| Row {
                 provider,
                 engine: Engine {
-                    model: settings.model(provider),
-                    effort: settings.effort(provider),
+                    model: settings.picks.model(provider),
+                    effort: settings.picks.effort(provider),
                     fast: None,
                 },
                 models: models.get(&provider).cloned(),
