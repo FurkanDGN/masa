@@ -52,6 +52,8 @@ pub struct Area {
     pub id: String,
     #[serde(rename = "ad")]
     pub name: String,
+    #[serde(rename = "klasor", default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<PathBuf>,
     #[serde(rename = "projeler", default)]
     pub projects: Vec<Project>,
 }
@@ -79,8 +81,11 @@ pub struct Places<'a> {
 impl Shelf {
     pub fn folders(&self) -> Vec<(String, Vec<PathBuf>)> {
         let of = |area: &Area| {
-            let all = area.projects.iter().flat_map(|p| p.folders.clone());
-            (area.name.clone(), all.filter(|f| f.is_dir()).collect())
+            let usual = area.folder.iter();
+            let others = area.projects.iter().flat_map(|p| &p.folders);
+            let others = others.filter(|f| Some(*f) != area.folder.as_ref());
+            let all = usual.chain(others).filter(|f| f.is_dir());
+            (area.name.clone(), all.cloned().collect())
         };
         self.areas.iter().map(of).collect()
     }
@@ -105,6 +110,7 @@ fn area(name: &str) -> Area {
     Area {
         id: new_id(),
         name: name.into(),
+        folder: None,
         projects: Vec::new(),
     }
 }
@@ -144,6 +150,23 @@ impl Shelf {
 
     pub fn current(&self) -> &Area {
         &self.areas[self.area]
+    }
+
+    /// Where a new job of the shown area starts: in the folder chosen for it, else in the last
+    /// one used there.
+    pub fn new_folder(&self, jobs: &[Job]) -> Option<PathBuf> {
+        let area = self.current();
+        if let Some(folder) = area.folder.as_ref().filter(|f| f.is_dir()) {
+            return Some(folder.clone());
+        }
+        let places = self.places();
+        let here = |job: &&Job| places.of(job).is_some_and(|spot| spot.0 == self.area);
+        let mut used: Vec<_> = jobs.iter().filter(|job| job.folder.is_some()).collect();
+        used.retain(here);
+        used.sort_by_key(|job| std::cmp::Reverse(job.updated_at));
+        let used = used.into_iter().filter_map(|job| job.folder.as_ref());
+        let known = area.projects.iter().flat_map(|project| &project.folders);
+        used.chain(known).find(|f| f.is_dir()).cloned()
     }
 
     pub fn places(&self) -> Places<'_> {
@@ -237,6 +260,10 @@ impl Shelf {
     }
 
     fn nearest_area(&self, folder: &Path) -> usize {
+        let mut areas = self.areas.iter();
+        if let Some(own) = areas.position(|a| a.folder.as_deref() == Some(folder)) {
+            return own;
+        }
         let home = dirs::home_dir().unwrap_or_default();
         let places = self.places();
         folder

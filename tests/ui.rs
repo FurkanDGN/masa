@@ -2180,3 +2180,44 @@ echo '{"type":"turn.completed"}'"#;
     assert_eq!(said(cx)[1], "Hangi dil? C (Önerilen)\nKurayım mı? Hayır");
     settle(&workspace, cx);
 }
+
+#[gpui_kit::test]
+fn each_area_has_its_own_folder_for_new_jobs(cx: &mut TestAppContext) {
+    let (world, workspace, cx) = open(cx, ANSWERS, &[Provider::Chatgpt]);
+    let folder = |name: &str| {
+        let folder = world._dir.path().join(name);
+        fs::create_dir(&folder).unwrap();
+        folder
+    };
+    let (work, own, other) = (folder("is"), folder("kisisel"), folder("baska"));
+    let start = |cx: &mut VisualTestContext, name: &str| {
+        cx.update(|window, cx| workspace.update(cx, |w, cx| w.select(None, window, cx)));
+        workspace.update(cx, |w, cx| {
+            assert!(w.send(name.into(), vec![Provider::Chatgpt], cx));
+        });
+        settle(&workspace, cx);
+        workspace.read_with(cx, |w, _| w.jobs()[0].folder.clone())
+    };
+    start(cx, "ilk");
+    let areas = world.store.shelf().unwrap().areas;
+    workspace.update(cx, |w, cx| {
+        w.set_area_folder(&areas[0].id, Some(work.clone()), cx);
+        w.set_area_folder(&areas[1].id, Some(own.clone()), cx);
+    });
+    assert_eq!(start(cx, "iş"), Some(work.clone()));
+    assert_eq!(start(cx, "öbür iş"), Some(work.clone()));
+    workspace.update(cx, |w, cx| w.set_folder(other.clone(), cx));
+    workspace.read_with(cx, |w, _| {
+        assert_eq!(w.jobs()[0].folder, Some(other.clone()));
+        assert_eq!(w.jobs()[1].folder, Some(work.clone()));
+    });
+    assert_eq!(start(cx, "yine iş"), Some(work.clone()));
+    cx.update(|window, cx| {
+        workspace.update(cx, |w, cx| {
+            w.select(None, window, cx);
+            w.show_folders_of(1, cx);
+        })
+    });
+    assert_eq!(start(cx, "kişisel"), Some(own.clone()));
+    assert_eq!(start(cx, "yine kişisel"), Some(own));
+}

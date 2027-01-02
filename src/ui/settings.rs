@@ -8,6 +8,7 @@ use crate::{
     model::{Engine, Provider, now_millis},
     models::Model,
     permits::{Permit, Permits},
+    shelf::Area,
     store::Settings,
 };
 use gpui_kit::{
@@ -36,6 +37,7 @@ pub enum SettingsEvent {
     Background(bool, u32),
     SideAfter(u64),
     FileFolders(Vec<PathBuf>),
+    AreaFolder(String, Option<PathBuf>),
     GoOnAtReset(bool),
     Scans((bool, u32), (bool, u64)),
     Permit(Permit, bool),
@@ -86,6 +88,7 @@ pub struct SettingsPage {
     table_scans: (bool, u64),
     side_after: u64,
     file_folders: Vec<PathBuf>,
+    areas: Vec<Area>,
     side_slider: Entity<SliderState>,
     side_input: Entity<InputState>,
     _sides: [Subscription; 2],
@@ -100,7 +103,7 @@ impl EventEmitter<SettingsEvent> for SettingsPage {}
 
 impl SettingsPage {
     pub fn new(
-        settings: Settings,
+        (settings, areas): (Settings, Vec<Area>),
         agents: &Agents,
         (installed_vault, installing): (Option<PathBuf>, bool),
         permits: Permits,
@@ -183,6 +186,7 @@ impl SettingsPage {
             table_scans: (settings.stop_table_scans, settings.scan_rows),
             side_after: after,
             file_folders: settings.file_folders,
+            areas,
             side_slider,
             side_input,
             _sides: sides,
@@ -203,6 +207,31 @@ impl SettingsPage {
         self.file_folders = folders.clone();
         cx.emit(SettingsEvent::FileFolders(folders));
         cx.notify();
+    }
+
+    fn set_area_folder(&mut self, ix: usize, folder: Option<PathBuf>, cx: &mut Context<Self>) {
+        if let Some(area) = self.areas.get_mut(ix) {
+            area.folder = folder.clone();
+            cx.emit(SettingsEvent::AreaFolder(area.id.clone(), folder));
+            cx.notify();
+        }
+    }
+
+    fn pick_area_folder(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(to_user::PICK.into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = picked.await {
+                let folder = paths.into_iter().next();
+                this.update(cx, |this, cx| this.set_area_folder(ix, folder, cx))
+                    .ok();
+            }
+        })
+        .detach();
     }
 
     fn add_file_folders(&mut self, cx: &mut Context<Self>) {
@@ -828,7 +857,32 @@ impl SettingsPage {
             false => "",
         };
         folders.push(line(note, None, add, cx));
+        let areas = self.areas.iter().enumerate().map(|(ix, area)| {
+            let muted = cx.theme().muted_foreground;
+            let folder = area.folder.as_ref().map(|f| f.display().to_string());
+            let folder = folder.unwrap_or_else(|| to_user::LAST_FOLDER.into());
+            let folder = div().truncate().text_color(muted).child(folder);
+            let pick = Button::new(("pick-area-folder", ix))
+                .label(to_user::PICK_FOLDER)
+                .on_click(cx.listener(move |this, _, _, cx| this.pick_area_folder(ix, cx)));
+            let remove = area.folder.is_some().then(|| {
+                Button::new(("remove-area-folder", ix))
+                    .ghost()
+                    .label(to_user::REMOVE)
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_area_folder(ix, None, cx)))
+            });
+            let buttons = h_flex().gap_2().children(remove).child(pick);
+            line(
+                area.name.clone(),
+                Some(folder.into_any_element()),
+                buttons,
+                cx,
+            )
+        });
+        let areas: Vec<_> = areas.collect();
+        let about = Some(to_user::ABOUT_AREA_FOLDERS);
         vec![
+            part(to_user::AREA_FOLDERS, about, areas, cx),
             part(to_user::FILE_FOLDERS, None, folders, cx),
             part(to_user::SIDES, None, vec![sides], cx),
         ]
