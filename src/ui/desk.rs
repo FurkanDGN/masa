@@ -879,7 +879,7 @@ impl Workspace {
                 };
                 let own = format!("{}, ", provider.name());
                 let short = to_user::capital(name.strip_prefix(&own).unwrap_or(&name));
-                let part = relative(used.min(100) as f32 / 100.);
+                let part = relative(gauge::left_of(used) as f32 / 100.);
                 self.row(format!("desk-limit-{}", provider.name()), name.clone(), cx)
                     .child(dot(provider_color(provider)))
                     .child(div().w(px(64.)).flex_shrink_0().child(provider.name()))
@@ -899,7 +899,7 @@ impl Workspace {
                             .text_right()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child(format!("{short} %{used}")),
+                            .child(format!("{short} %{}", gauge::left_of(used))),
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_limits(cx)))
                     .into_any_element()

@@ -706,7 +706,7 @@ pub fn not_attached(error: &impl Display) -> String {
 
 pub const NO_ONE: &str = "Yok";
 pub const SECOND_AGENT: &str = "İkinci ajan";
-pub const LIMITS: &str = "Limitler";
+pub const LIMITS: &str = "Kalan limit";
 pub const RESETS_IN: &str = "Sıfırlanmasına kalan";
 pub const ASKING_LIMITS: &str = "Yükleniyor…";
 pub const NO_LIMITS: &str = "limit bilgisi yok";
