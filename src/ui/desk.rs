@@ -1,6 +1,6 @@
 use super::glide::glide;
 use super::scroll::{page_scrolls, scroll_box};
-use super::view::{breathing_dot, dot, provider_color, whole_name};
+use super::view::{breathing_dot, dot, provider_color, stop_button, whole_name};
 use super::*;
 use gpui_kit::{
     component::{
@@ -540,23 +540,23 @@ impl Workspace {
 
     fn talk_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let send = match self.is_talking() {
-            true => Button::new("hush")
-                .small()
-                .label(to_user::STOP)
-                .tooltip("Esc")
-                .on_click(cx.listener(|this, _, _, cx| this.stop_talking(cx))),
+            true => stop_button("hush", cx)
+                .on_click(cx.listener(|this, _, _, cx| this.stop_talking(cx)))
+                .into_any_element(),
             false if self.talk_box.read(cx).value().trim().is_empty() => Button::new("forgot")
                 .small()
                 .ghost()
                 .label(to_user::WHAT_DID_I_FORGET)
                 .tooltip(to_user::FORGOT_KEYS)
                 .disabled(self.looking)
-                .on_click(cx.listener(|this, _, _, cx| this.look_around(true, cx))),
+                .on_click(cx.listener(|this, _, _, cx| this.look_around(true, cx)))
+                .into_any_element(),
             false => Button::new("talk")
                 .small()
                 .label(to_user::SAY)
                 .tooltip("Enter")
-                .on_click(cx.listener(|this, _, window, cx| this.submit_talk(window, cx))),
+                .on_click(cx.listener(|this, _, window, cx| this.submit_talk(window, cx)))
+                .into_any_element(),
         };
         h_flex()
             .w_full()

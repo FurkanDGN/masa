@@ -366,6 +366,29 @@ fn control(
         .child(Icon::new(icon))
 }
 
+pub(super) fn stop_button(id: &'static str, cx: &App) -> Stateful<Div> {
+    let ink = cx.theme().foreground;
+    let square = div().size(px(9.)).flex_shrink_0().rounded(px(2.));
+    h_flex()
+        .id(id)
+        .debug_selector(move || id.into())
+        .role(Role::Button)
+        .aria_label(to_user::STOP)
+        .flex_shrink_0()
+        .h(px(24.))
+        .px_2p5()
+        .gap_2()
+        .rounded(cx.theme().radius)
+        .bg(ink.opacity(0.08))
+        .hover(|this| this.bg(ink.opacity(0.16)))
+        .active(|this| this.bg(ink.opacity(0.24)))
+        .cursor_pointer()
+        .text_sm()
+        .child(square.bg(cx.theme().danger))
+        .child(to_user::STOP)
+        .tooltip(|window, cx| Tooltip::new("Esc").build(window, cx))
+}
+
 pub(super) fn dot(color: Hsla) -> Div {
     div().size_2().flex_shrink_0().rounded_full().bg(color)
 }
@@ -3376,10 +3399,7 @@ impl Workspace {
             .tooltip(tip)
             .disabled(empty)
             .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
-        let stop = Button::new("stop")
-            .small()
-            .label(to_user::STOP)
-            .tooltip("Esc")
+        let stop = stop_button("stop", cx)
             .on_click(cx.listener(|this, _, _, cx| this.stop(to_user::STOP, cx)));
         let waiting: Vec<_> = self
             .selected_job()
