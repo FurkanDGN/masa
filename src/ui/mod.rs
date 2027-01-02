@@ -30,13 +30,13 @@ use crate::{
     login,
     mascot::{self, Mood},
     model::{
-        Answer, AnswerStatus, Drawing, Engine, Job, Note, Provider, Session, Step, Tool, Turn,
-        Waiting, now_millis, title_from,
+        Answer, AnswerStatus, Drawing, Engine, Job, Note, Picks, Provider, Session, Step, Tool,
+        Turn, Waiting, Way, now_millis, title_from,
     },
     models::{self, Model},
     permits::{self, Permit, Permits, Refused},
     shelf::Shelf,
-    store::{Settings, Store, Way},
+    store::{Settings, Store},
     watch::{self, Watch},
 };
 use gpui_kit::{
@@ -468,6 +468,7 @@ pub struct Workspace {
     new_folder: Option<PathBuf>,
     new_in: Option<String>,
     new_draft: String,
+    new_picks: Option<Picks>,
     installing_vault: bool,
     window_active: bool,
     other: Option<halves::Half>,
@@ -488,9 +489,9 @@ impl Workspace {
             problems.push(to_user::settings_unreadable(&error));
             Settings::default()
         });
-        if settings.targets.is_empty() {
+        if settings.picks.targets.is_empty() {
             let mut found = Provider::ALL.into_iter().filter(|p| backend.agents.has(*p));
-            settings.targets.extend(found.next());
+            settings.picks.targets.extend(found.next());
         }
         let usable = settings.vault.as_deref().is_some_and(beyin::is_vault);
         if !usable && !settings.vault_off && backend.installed_vault.is_some() {
@@ -680,6 +681,7 @@ impl Workspace {
             new_folder,
             new_in: None,
             new_draft: String::new(),
+            new_picks: None,
             installing_vault: false,
             window_active: window.is_window_active(),
             other: None,
@@ -1030,6 +1032,25 @@ impl Workspace {
         }
     }
 
+    /// Starts a chat where the one on the screen is, unless another area is shown.
+    pub fn new_job(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let here = self.selected_job().map(|job| match &job.under {
+            Some(under) => under.job.clone(),
+            None => job.id.clone(),
+        });
+        let (folder, project) = match here.as_deref().and_then(|id| self.job(id)) {
+            Some(job) => (job.folder.clone(), self.project_of(&job.id)),
+            None => (self.new_folder.clone(), self.new_in.clone()),
+        };
+        let area = project.as_deref().and_then(|id| self.shelf.find(id));
+        let elsewhere = area.is_some_and(|spot| spot.0 != self.shelf.area);
+        self.show_trash = false;
+        self.select(None, window, cx);
+        if self.new_draft.is_empty() && !elsewhere {
+            (self.new_folder, self.new_in) = (folder, project);
+        }
+    }
+
     /// Puts a job that is not started yet into the folder of the shown area.
     fn start_in_area(&mut self) {
         if self.selected.is_none() && self.new_in.is_none() {
@@ -1145,12 +1166,15 @@ impl Workspace {
                         }
                         this.models.insert(provider, models);
                     }
-                    if let Some(own) = own.filter(|_| this.settings.model(provider).is_empty()) {
-                        this.set_model(provider, own, cx);
+                    let usual = this.settings.picks.clone();
+                    if let Some(own) = own.filter(|_| usual.model(provider).is_empty()) {
+                        let put = |this: &Self, p: &mut Picks| this.put_model(p, provider, own);
+                        this.set_usual(provider, put, cx);
                     }
-                    let effort = this.engine(provider).effort;
-                    if this.settings.effort(provider).is_empty() && !effort.is_empty() {
-                        this.set_effort(provider, effort, cx);
+                    let effort = this.engine_in(&this.settings.picks, provider).effort;
+                    if usual.effort(provider).is_empty() && !effort.is_empty() {
+                        let put = |this: &Self, p: &mut Picks| this.put_effort(p, provider, effort);
+                        this.set_usual(provider, put, cx);
                     }
                     cx.notify();
                 })
@@ -1290,31 +1314,87 @@ impl Workspace {
         self.attach(kept, cx);
     }
 
-    pub fn set_model(&mut self, provider: Provider, id: String, cx: &mut Context<Self>) {
-        let wanted = self.engine(provider).effort;
+    /// What the chat on the screen is written with.
+    pub fn picks(&self) -> Picks {
+        self.picks_of(self.selected.as_deref())
+    }
+
+    fn picks_of(&self, job: Option<&str>) -> Picks {
+        let usual = &self.settings.picks;
+        match job.and_then(|id| self.job(id)) {
+            Some(job) => job.picks.clone().unwrap_or_else(|| Picks::of(job, usual)),
+            None => self.new_picks.as_ref().unwrap_or(usual).clone(),
+        }
+    }
+
+    /// A chat keeps its own picks; those of a new chat are also where the next one starts.
+    fn keep_picks(&mut self, picks: Picks, cx: &mut Context<Self>) {
+        if let Some(id) = self.selected.clone().filter(|id| self.job(id).is_some()) {
+            let picks = picks.filled(&self.settings.picks);
+            if let Some(job) = self.job_mut(&id) {
+                job.picks = Some(picks);
+            }
+            self.save_job(&id, cx);
+        } else {
+            if let Some(half) = self.other.as_mut().filter(|half| half.selected.is_none()) {
+                let usual = &self.settings.picks;
+                half.new_picks.get_or_insert_with(|| usual.clone());
+            }
+            self.new_picks = Some(picks.clone());
+            self.settings.picks = picks;
+            self.save_settings(cx);
+        }
+        cx.notify();
+    }
+
+    fn put_model(&self, picks: &mut Picks, provider: Provider, id: String) {
+        let wanted = self.engine_in(picks, provider).effort;
         let effort = self.known_model(provider, &id);
         let effort = effort.and_then(|model| model.effort(&wanted).cloned());
         let id = effort.map_or(id, |effort| effort.model);
         match id.is_empty() {
-            true => drop(self.settings.models.remove(&provider)),
-            false => drop(self.settings.models.insert(provider, id)),
+            true => drop(picks.models.remove(&provider)),
+            false => drop(picks.models.insert(provider, id)),
         }
-        self.engine_changed(provider, cx);
+    }
+
+    fn put_effort(&self, picks: &mut Picks, provider: Provider, level: String) {
+        let model = self.known_model(provider, &picks.model(provider));
+        let effort = model.and_then(|model| model.effort(&level).cloned());
+        if let Some(effort) = effort {
+            picks.models.insert(provider, effort.model);
+        }
+        picks.efforts.insert(provider, level);
+    }
+
+    pub fn set_model(&mut self, provider: Provider, id: String, cx: &mut Context<Self>) {
+        let mut picks = self.picks();
+        self.put_model(&mut picks, provider, id);
+        self.keep_picks(picks, cx);
     }
 
     pub fn set_effort(&mut self, provider: Provider, level: String, cx: &mut Context<Self>) {
-        let model = self.known_model(provider, &self.settings.model(provider));
-        let effort = model.and_then(|model| model.effort(&level).cloned());
-        if let Some(effort) = effort {
-            self.settings.models.insert(provider, effort.model);
-        }
-        self.settings.efforts.insert(provider, level);
-        self.engine_changed(provider, cx);
+        let mut picks = self.picks();
+        self.put_effort(&mut picks, provider, level);
+        self.keep_picks(picks, cx);
     }
 
-    fn engine_changed(&mut self, provider: Provider, cx: &mut Context<Self>) {
+    /// Chooses what new chats start with.
+    fn set_usual(
+        &mut self,
+        provider: Provider,
+        put: impl FnOnce(&Self, &mut Picks),
+        cx: &mut Context<Self>,
+    ) {
+        let mut picks = self.settings.picks.clone();
+        put(self, &mut picks);
+        self.settings.picks = picks;
+        self.new_picks = None;
+        if let Some(half) = &mut self.other {
+            half.new_picks = None;
+        }
         self.save_settings(cx);
-        let engine = self.engine(provider);
+        let engine = self.engine_in(&self.settings.picks, provider);
         if let Some((page, _)) = &self.settings_page {
             page.update(cx, |page, cx| page.set_engine(provider, engine, cx));
         }
@@ -1327,8 +1407,12 @@ impl Workspace {
     }
 
     fn engine(&self, provider: Provider) -> Engine {
-        let model = self.settings.model(provider);
-        let wanted = self.settings.effort(provider);
+        self.engine_in(&self.picks(), provider)
+    }
+
+    fn engine_in(&self, picks: &Picks, provider: Provider) -> Engine {
+        let model = picks.model(provider);
+        let wanted = picks.effort(provider);
         let effort = match self.known_model(provider, &model) {
             // Gemini says the level in the name of the model.
             Some(known) if provider == Provider::Gemini => {
@@ -1342,7 +1426,7 @@ impl Workspace {
             None => wanted,
         };
         let fast = self.known_model(provider, &model);
-        let fast = fast.filter(|_| self.settings.fast);
+        let fast = fast.filter(|_| picks.fast);
         let fast = fast.and_then(|known| known.fast.clone());
         Engine {
             model,
@@ -1687,6 +1771,7 @@ impl Workspace {
         }
         self.selected = id;
         if self.new_draft.is_empty() {
+            self.new_picks = None;
             self.start_in_area();
         }
         (self.settings_page, self.notes_page) = (None, None);
@@ -1752,6 +1837,7 @@ impl Workspace {
         let mut job = Job::new(&text);
         job.draft = text;
         job.folder = self.folder().cloned();
+        job.picks = Some(self.picks());
         let id = job.id.clone();
         self.jobs.insert(0, job);
         self.save_job(&id, cx);
@@ -2091,7 +2177,7 @@ impl Workspace {
         self.looking = true;
         self.save_follow(cx);
         let agents = self.backend.agents.clone();
-        let engine = self.engine(provider);
+        let engine = self.engine_in(&self.settings.picks, provider);
         let look = follow::look(agents, provider, engine, brief);
         let work = self.backend.runtime.spawn(look);
         cx.spawn(async move |this, cx| {
@@ -2175,7 +2261,7 @@ impl Workspace {
         let seen = now_millis();
         let (follow, jobs) = (self.follow.clone(), self.jobs.clone());
         let (store, agents) = (self.backend.store.clone(), self.backend.agents.clone());
-        let engine = self.engine(provider);
+        let engine = self.engine_in(&self.settings.picks, provider);
         let work = self.backend.runtime.spawn(async move {
             let brief = tokio::task::spawn_blocking(move || follow.brief(&jobs, &store)).await?;
             follow::look(agents, provider, engine, brief).await
@@ -2330,55 +2416,58 @@ impl Workspace {
     }
 
     pub fn toggle_target(&mut self, provider: Provider, cx: &mut Context<Self>) {
-        let targets = &mut self.settings.targets;
+        let mut picks = self.picks();
+        let targets = &mut picks.targets;
         match targets.iter().position(|p| *p == provider) {
             _ if targets.len() < 2 => *targets = vec![provider],
             Some(ix) => _ = targets.remove(ix),
             None => targets.push(provider),
         }
-        self.picked(cx);
+        self.picked(picks, cx);
     }
 
-    fn picked(&mut self, cx: &mut Context<Self>) {
+    fn picked(&mut self, picks: Picks, cx: &mut Context<Self>) {
         self.picked_in = self.selected.clone();
-        self.save_settings(cx);
-        cx.notify();
+        self.keep_picks(picks, cx);
     }
 
     pub fn set_worker(&mut self, provider: Provider, cx: &mut Context<Self>) {
-        let targets = &mut self.settings.targets;
+        let mut picks = self.picks();
+        let targets = &mut picks.targets;
         match targets.iter().position(|p| *p == provider) {
             Some(ix) => targets.swap(0, ix),
             None if targets.is_empty() => targets.push(provider),
             None => targets[0] = provider,
         }
-        self.picked(cx);
+        self.picked(picks, cx);
     }
 
     pub fn toggle_second(&mut self, provider: Provider, cx: &mut Context<Self>) {
-        let targets = &mut self.settings.targets;
+        let mut picks = self.picks();
+        let targets = &mut picks.targets;
         match targets.iter().position(|p| *p == provider) {
             Some(ix) => _ = targets.remove(ix),
             None => targets.push(provider),
         }
-        self.picked(cx);
+        self.picked(picks, cx);
     }
 
     pub fn choose_way(&mut self, way: Way, cx: &mut Context<Self>) {
+        let mut picks = self.picks();
         if way == Way::Alone {
-            self.settings.targets.truncate(1);
-            return self.picked(cx);
+            picks.targets.truncate(1);
+            return self.picked(picks, cx);
         }
-        if self.settings.targets.len() < 2 {
+        if picks.targets.len() < 2 {
             let mut others = Provider::ALL.into_iter();
-            let second = others.find(|p| !self.settings.targets.contains(p) && self.has_agent(*p));
+            let second = others.find(|p| !picks.targets.contains(p) && self.has_agent(*p));
             let Some(second) = second else {
                 return self.show_notice(to_user::NO_SECOND, cx);
             };
-            self.settings.targets.push(second);
+            picks.targets.push(second);
         }
-        self.settings.others_check = way == Way::Checked;
-        self.picked(cx);
+        picks.others_check = way == Way::Checked;
+        self.picked(picks, cx);
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2390,7 +2479,7 @@ impl Workspace {
         let sent = match (swarm.map(|job| job.id.clone()), self.crew()) {
             (Some(id), _) => self.write_on_board(&id, prompt, cx),
             (None, Some(crew)) => self.start_swarm(prompt, crew, self.selected.clone(), cx),
-            (None, None) => self.send(prompt, self.settings.targets.clone(), cx),
+            (None, None) => self.send(prompt, self.picks().targets, cx),
         };
         if sent {
             self.new_draft.clear();
@@ -2474,6 +2563,11 @@ impl Workspace {
             return false;
         }
         self.notice = None;
+        let job = job.filter(|id| self.job(id).is_some());
+        let mut picks = self.picks_of(job.as_deref());
+        if job.is_none() {
+            picks.targets = targets.clone();
+        }
 
         let answers = targets
             .iter()
@@ -2481,8 +2575,8 @@ impl Workspace {
             .map(|(ix, p)| Answer {
                 // Agents share the folder; only the first may write.
                 reads: ix > 0,
-                checks: ix > 0 && self.settings.others_check,
-                ..Answer::running(*p, self.engine(*p))
+                checks: ix > 0 && picks.others_check,
+                ..Answer::running(*p, self.engine_in(&picks, *p))
             })
             .collect();
         let labelled = label.is_some();
@@ -2493,7 +2587,7 @@ impl Workspace {
             notes: Vec::new(),
             answers,
         };
-        let id = match job.filter(|id| self.job(id).is_some()) {
+        let id = match job {
             Some(id) => id,
             None => {
                 let mut job = Job::new(&title);
@@ -2501,7 +2595,7 @@ impl Workspace {
                 let id = job.id.clone();
                 self.jobs.insert(0, job);
                 self.add_to_shelf(&id, cx);
-                self.new_in = None;
+                (self.new_in, self.new_picks) = (None, None);
                 self.show_place(&id, cx);
                 self.has_looked(&id);
                 self.selected = Some(id.clone());
@@ -2516,6 +2610,7 @@ impl Workspace {
             job.title = title_from(&title);
         }
         job.named |= labelled && job.turns.is_empty();
+        job.picks.get_or_insert(picks);
         job.turns.push(turn);
         job.unread = false;
         job.updated_at = now_millis();
@@ -2951,7 +3046,7 @@ impl Workspace {
                 model: "haiku".into(),
                 ..Engine::default()
             },
-            _ => self.engine(provider),
+            _ => self.engine_in(&self.picks_of(Some(id)), provider),
         };
         let agents = self.backend.agents.clone();
         let work = follow::name(agents, provider, engine, talk);
@@ -2994,7 +3089,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> bool {
         self.restore_if_trashed(id, cx);
-        let engines = Provider::ALL.map(|p| (p, self.engine(p)));
+        let picks = self.picks_of(Some(id));
+        let engines = Provider::ALL.map(|p| (p, self.engine_in(&picks, p)));
         let Some(job) = self.job_mut(id) else {
             return false;
         };
@@ -3123,7 +3219,7 @@ impl Workspace {
             return;
         }
         self.restore_if_trashed(&key.0, cx);
-        let engine = self.engine(provider);
+        let engine = self.engine_in(&self.picks_of(Some(&key.0)), provider);
         if let Some(job) = self.job_mut(&key.0) {
             job.sessions.remove(&provider);
         }
@@ -3373,10 +3469,14 @@ impl Workspace {
                     }
                 }
                 SettingsEvent::Model(provider, model) => {
-                    this.set_model(*provider, model.clone(), cx);
+                    let put =
+                        |this: &Self, p: &mut Picks| this.put_model(p, *provider, model.clone());
+                    this.set_usual(*provider, put, cx);
                 }
                 SettingsEvent::Effort(provider, level) => {
-                    this.set_effort(*provider, level.clone(), cx);
+                    let put =
+                        |this: &Self, p: &mut Picks| this.put_effort(p, *provider, level.clone());
+                    this.set_usual(*provider, put, cx);
                 }
                 SettingsEvent::Vault(vault) => {
                     this.set_vault(vault.clone(), cx);

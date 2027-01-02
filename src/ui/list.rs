@@ -95,7 +95,7 @@ impl Workspace {
         };
         match project {
             Some(id) => self.new_job_in(&id, window, cx),
-            None => self.select(None, window, cx),
+            None => self.new_job(window, cx),
         }
     }
 

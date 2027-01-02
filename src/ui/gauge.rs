@@ -52,7 +52,7 @@ impl Workspace {
             }
         });
         let arcs: Vec<_> = arcs.collect();
-        let writer = self.settings.targets.first().copied();
+        let writer = self.picks().targets.first().copied();
         let used = writer.and_then(|writer| Some((writer, self.fullest(writer)?)));
         let known = self.limits.len();
         let track = cx.theme().foreground.opacity(0.26);

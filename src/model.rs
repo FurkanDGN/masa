@@ -141,6 +141,100 @@ pub struct Engine {
     pub fast: Option<String>,
 }
 
+/// The agents a chat is written to, and their models.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Picks {
+    pub models: BTreeMap<Provider, String>,
+    pub efforts: BTreeMap<Provider, String>,
+    pub fast: bool,
+    pub targets: Vec<Provider>,
+    pub others_check: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Way {
+    Alone,
+    Checked,
+    Apart,
+}
+
+impl Way {
+    pub const ALL: [Self; 3] = [Self::Alone, Self::Checked, Self::Apart];
+}
+
+impl Default for Picks {
+    fn default() -> Self {
+        Self {
+            models: BTreeMap::new(),
+            efforts: BTreeMap::new(),
+            fast: false,
+            targets: vec![Provider::Claude],
+            others_check: true,
+        }
+    }
+}
+
+impl Picks {
+    pub fn way(&self) -> Way {
+        match (self.targets.len() > 1, self.others_check) {
+            (false, _) => Way::Alone,
+            (true, true) => Way::Checked,
+            (true, false) => Way::Apart,
+        }
+    }
+
+    pub fn model(&self, provider: Provider) -> String {
+        let chosen = self.models.get(&provider).cloned();
+        // Left to itself, Claude Code may start an older model than it recommends.
+        chosen.unwrap_or_else(|| match provider {
+            Provider::Claude => "opus".into(),
+            _ => String::new(),
+        })
+    }
+
+    pub fn effort(&self, provider: Provider) -> String {
+        self.efforts.get(&provider).cloned().unwrap_or_default()
+    }
+
+    /// What a chat goes on with that was started before chats kept their own picks.
+    pub fn of(job: &Job, usual: &Self) -> Self {
+        let mut picks = usual.clone();
+        for answer in job.turns.iter().flat_map(|turn| &turn.answers) {
+            let of = answer.provider;
+            // "opus" stays, so that the chat also gets the next Opus.
+            if !answer.model.contains(&usual.model(of)) {
+                picks.models.insert(of, answer.model.clone());
+            }
+            if !answer.effort.is_empty() {
+                picks.efforts.insert(of, answer.effort.clone());
+            }
+        }
+        let last = job.turns.last().map(|turn| &turn.answers);
+        if let Some(answers) = last.filter(|answers| !answers.is_empty()) {
+            picks.targets = answers.iter().map(|answer| answer.provider).collect();
+            picks.fast = answers.iter().any(|answer| answer.fast.is_some());
+            if answers.len() > 1 {
+                picks.others_check = answers.iter().any(|answer| answer.checks);
+            }
+        }
+        picks
+    }
+
+    /// Takes over what was never chosen here, so that it cannot change from outside.
+    pub fn filled(mut self, usual: &Self) -> Self {
+        for provider in Provider::ALL {
+            if !self.models.contains_key(&provider) && !usual.model(provider).is_empty() {
+                self.models.insert(provider, usual.model(provider));
+            }
+            if !self.efforts.contains_key(&provider) && !usual.effort(provider).is_empty() {
+                self.efforts.insert(provider, usual.effort(provider));
+            }
+        }
+        self
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Answer {
     pub provider: Provider,
@@ -347,6 +441,8 @@ pub struct Job {
     pub sessions: BTreeMap<Provider, Session>,
     #[serde(default)]
     pub folder: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picks: Option<Picks>,
     #[serde(default)]
     pub archived: bool,
     #[serde(default)]
@@ -446,6 +542,7 @@ impl Job {
             turns: Vec::new(),
             sessions: BTreeMap::new(),
             folder: None,
+            picks: None,
             archived: false,
             trashed_at: None,
             under: None,

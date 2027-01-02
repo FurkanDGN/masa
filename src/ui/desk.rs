@@ -161,7 +161,7 @@ impl Workspace {
         let task = self.backend.runtime.spawn(follow::talk(
             self.backend.agents.clone(),
             provider,
-            self.engine(provider),
+            self.engine_in(&self.settings.picks, provider),
             self.talk.session.clone(),
             to_model::to_helper(&state, &format!("{before}{asked}{text}")),
             tx,
@@ -262,7 +262,7 @@ impl Workspace {
         if let Some(folder) = folder.filter(|f| f.is_absolute() && f.is_dir()) {
             self.new_folder = Some(folder);
         }
-        let mut ready = self.settings.targets.iter().chain(&Provider::ALL);
+        let mut ready = self.settings.picks.targets.iter().chain(&Provider::ALL);
         let target = ready.find(|p| self.has_agent(**p)).copied();
         let sent = self.send_as(prompt, Some(label), target.into_iter().collect(), cx);
         self.new_folder = picked;

@@ -42,22 +42,21 @@ fn bolt() -> Icon {
 
 impl Workspace {
     fn engine_provider(&self) -> Option<Provider> {
-        self.other_agent()
-            .or(self.settings.targets.first().copied())
+        self.other_agent().or(self.picks().targets.first().copied())
     }
 
     /// The second agent whose engine is being chosen.
     fn other_agent(&self) -> Option<Provider> {
-        let mut others = self.settings.targets.iter().skip(1).copied();
+        let mut others = self.picks().targets.into_iter().skip(1);
         others.find(|p| self.engine_of == Some(*p))
     }
 
     fn others_do(&self) -> Option<String> {
-        to_user::others_do(&self.settings.targets, self.settings.way())
+        to_user::others_do(&self.picks().targets, self.picks().way())
     }
 
     fn short_model(&self, provider: Provider) -> String {
-        let id = self.settings.model(provider);
+        let id = self.picks().model(provider);
         match self.has_agent(provider) {
             false => to_user::NOT_INSTALLED.into(),
             true if id.is_empty() => to_user::NO_MODEL.into(),
@@ -102,7 +101,7 @@ impl Workspace {
     ) -> impl IntoElement + use<> {
         let muted = cx.theme().muted_foreground;
         let open = self.menu() == Some(Menu::Engine);
-        let targets = &self.settings.targets;
+        let targets = &self.picks().targets;
         let writer = targets.first().copied();
         let engine = writer.map(|writer| self.engine(writer)).unwrap_or_default();
         let name = writer.map_or(to_user::PICK_WHO, |writer| writer.name());
@@ -252,8 +251,8 @@ impl Workspace {
     }
 
     fn engine_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let now = self.settings.targets.first();
-        let at = Provider::ALL.iter().position(|p| Some(p) == now);
+        let now = self.picks().targets.first().copied();
+        let at = Provider::ALL.iter().position(|p| Some(*p) == now);
         let tabs = Provider::ALL.map(|provider| {
             h_flex()
                 .id(provider.name())
@@ -325,9 +324,9 @@ impl Workspace {
     }
 
     fn others_page(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let targets = &self.settings.targets;
+        let targets = &self.picks().targets;
         let writer = targets.first().copied();
-        let what = to_user::what_happens(targets, self.settings.way());
+        let what = to_user::what_happens(targets, self.picks().way());
         let others = Provider::ALL.into_iter().filter(|p| Some(*p) != writer);
         let others: Vec<_> = others.map(|p| self.other_card(p, cx)).collect();
         v_flex()
@@ -352,7 +351,7 @@ impl Workspace {
     fn other_card(&self, provider: Provider, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let muted = cx.theme().muted_foreground;
         let color = provider_color(provider);
-        let on = self.settings.targets.contains(&provider);
+        let on = self.picks().targets.contains(&provider);
         let level = self.engine(provider).effort;
         let model = h_flex()
             .id("engine")
@@ -373,7 +372,7 @@ impl Workspace {
             .child(Icon::new(IconName::ChevronRight).xsmall())
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                if !this.settings.targets.contains(&provider) {
+                if !this.picks().targets.contains(&provider) {
                     this.toggle_second(provider, cx);
                 }
                 this.engine_of = Some(provider);
@@ -457,7 +456,7 @@ impl Workspace {
     }
 
     fn ways(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let now = self.settings.way();
+        let now = self.picks().way();
         let mut left = 0.;
         let mut place = (0., 0.);
         let ways = WAYS.map(|(way, wide)| {
@@ -526,15 +525,15 @@ impl Workspace {
             Button::new("fast")
                 .ghost()
                 .small()
-                .icon(bolt().text_color(match self.settings.fast {
+                .icon(bolt().text_color(match self.picks().fast {
                     true => color,
                     false => muted,
                 }))
                 .tooltip(to_user::FAST)
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.settings.fast = !this.settings.fast;
-                    this.save_settings(cx);
-                    cx.notify();
+                    let mut picks = this.picks();
+                    picks.fast = !picks.fast;
+                    this.keep_picks(picks, cx);
                 }))
         });
         let back = own.filter(|_| !at_own).map(|own| {
@@ -700,7 +699,7 @@ impl Workspace {
         old: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let chosen = self.settings.model(provider);
+        let chosen = self.picks().model(provider);
         let models = self.models.get(&provider).and_then(|m| m.as_ref().ok());
         let models = models.map(Vec::as_slice).unwrap_or_default();
         let has_old = models.iter().any(|model| model.old);

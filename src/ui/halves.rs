@@ -20,7 +20,7 @@ pub(super) const SPLIT: f32 = 72.;
 /// places when the user turns to the other one, and for a moment while it is drawn.
 pub(super) struct Half {
     area: String,
-    selected: Option<String>,
+    pub(super) selected: Option<String>,
     whole_prompt: bool,
     shown_note: Option<(Note, Entity<TextViewState>)>,
     composer: Entity<TextareaState>,
@@ -43,6 +43,7 @@ pub(super) struct Half {
     new_folder: Option<PathBuf>,
     new_in: Option<String>,
     new_draft: String,
+    pub(super) new_picks: Option<Picks>,
     _writes: Subscription,
 }
 
@@ -120,6 +121,7 @@ impl Workspace {
         swap(&mut self.new_folder, &mut half.new_folder);
         swap(&mut self.new_in, &mut half.new_in);
         swap(&mut self.new_draft, &mut half.new_draft);
+        swap(&mut self.new_picks, &mut half.new_picks);
         self.right = !self.right;
         self.other = Some(half);
     }
@@ -201,6 +203,7 @@ impl Workspace {
             new_folder: None,
             new_in: None,
             new_draft: String::new(),
+            new_picks: None,
             _writes: writes,
         }
     }

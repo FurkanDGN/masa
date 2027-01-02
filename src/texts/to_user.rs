@@ -1,8 +1,8 @@
 //! Texts shown to the user.
+use crate::model::Way;
 use crate::model::{Provider, Tool, now_millis};
 use crate::permits::Permit;
 use crate::shelf::Sort;
-use crate::store::Way;
 use crate::trace::End;
 use crate::watch::Watch;
 use std::{fmt::Display, path::Path};

@@ -166,7 +166,7 @@ impl Workspace {
         reads: bool,
         cx: &mut Context<Self>,
     ) -> Option<String> {
-        let engine = self.engine(provider);
+        let engine = self.engine_in(&self.picks_of(Some(parent)), provider);
         let head = self.job(parent)?;
         let mut job = Job::new(name);
         (job.title, job.named) = (name.into(), true);
@@ -333,6 +333,7 @@ impl Workspace {
             names.extend((1..=count).map(|nth| (provider, format!("{} {nth}", provider.name()))));
         }
         let mut job = Job::new(&goal);
+        job.picks = Some(self.picks_of(from.as_deref()));
         let from = from.and_then(|id| self.job(&id));
         job.folder = match from {
             Some(from) => Some(self.folder_of(from)),
