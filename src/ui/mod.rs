@@ -14,6 +14,7 @@ mod search;
 mod settings;
 mod show;
 mod team;
+mod unfold;
 mod view;
 
 use crate::texts::{to_model, to_user};
@@ -273,6 +274,8 @@ struct Place {
     scroll: ScrollHandle,
     loose: bool,
     moved: bool,
+    /// When something in it was closed; it may be at its end again then.
+    closed: Option<Instant>,
     size: Option<usize>,
     changed: Option<Instant>,
 }
@@ -398,6 +401,7 @@ pub struct Workspace {
     floor: show::Floor,
     running: HashMap<AnswerKey, Running>,
     open_steps: HashSet<(AnswerKey, usize, bool)>,
+    step_moves: HashMap<(AnswerKey, usize, bool), unfold::Move>,
     to_check: HashMap<AnswerKey, Option<String>>,
     being_named: HashSet<String>,
     places: HashMap<AnswerKey, Place>,
@@ -608,6 +612,7 @@ impl Workspace {
             floor: Default::default(),
             running: HashMap::new(),
             open_steps: HashSet::new(),
+            step_moves: HashMap::new(),
             to_check: HashMap::new(),
             being_named: HashSet::new(),
             places: HashMap::new(),
@@ -3574,21 +3579,26 @@ impl Workspace {
     }
 
     fn toggle_steps(&mut self, steps: (AnswerKey, usize, bool), cx: &mut Context<Self>) {
-        let (job, turn, answer) = &steps.0;
-        let answer = self
-            .job(job)
-            .and_then(|job| job.turns.get(*turn)?.answers.get(*answer));
-        let running = answer.is_some_and(|a| a.status == AnswerStatus::Running);
+        let open = !self.open_steps.remove(&steps);
+        // The pressed line stays where it is; what opens goes down from it.
         if let Some(place) = self.places.get_mut(&steps.0) {
-            let most = place.scroll.max_offset().y;
-            let at_end = most + place.scroll.offset().y <= px(view::AT_END);
-            place.loose = !(at_end && (running || most > px(0.)));
-            place.changed = Some(Instant::now());
+            place.loose = true;
+            place.closed = (!open).then(Instant::now);
         }
-        if !self.open_steps.remove(&steps) {
+        let way = unfold::turn(open, self.step_moves.get(&steps), cx);
+        self.step_moves.retain(|_, way| !way.is_over());
+        if let Some(way) = way {
+            self.step_moves.insert(steps.clone(), way);
+        }
+        if open {
             self.open_steps.insert(steps);
         }
         cx.notify();
+    }
+
+    /// How much of some steps is out, from 0 to 1.
+    fn steps_out(&self, steps: &(AnswerKey, usize, bool)) -> f32 {
+        unfold::share(self.open_steps.contains(steps), self.step_moves.get(steps))
     }
 
     fn pieces(&mut self, key: &AnswerKey, cx: &mut Context<Self>) -> Vec<Piece> {

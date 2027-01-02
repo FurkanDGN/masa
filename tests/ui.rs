@@ -183,6 +183,48 @@ fn stopping_keeps_the_job_and_ignores_late_text(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_pressed_step_stays_in_its_place(cx: &mut TestAppContext) {
+    let step = |ix: usize| {
+        let out = "satır\\\\n".repeat(12);
+        format!(
+            r#"echo '{{"type":"item.started","item":{{"id":"i{ix}","type":"command_execution","command":"ls {ix}"}}}}'
+echo '{{"type":"item.completed","item":{{"id":"i{ix}","type":"command_execution","command":"ls {ix}","aggregated_output":"{out}","exit_code":0}}}}'"#
+        )
+    };
+    let text = "uzun bir satır\\\\n\\\\n".repeat(60);
+    let script = format!(
+        r#"cat > /dev/null
+echo '{{"type":"thread.started","thread_id":"t1"}}'
+echo '{{"type":"item.completed","item":{{"type":"agent_message","text":"{text}"}}}}'
+{}
+sleep 20"#,
+        (0..5).map(step).collect::<Vec<_>>().join("\n")
+    );
+    let (_world, workspace, cx) = open(cx, &script, &[Provider::Chatgpt]);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    workspace.update(cx, |w, cx| {
+        assert!(w.send("bak".into(), vec![Provider::Chatgpt], cx));
+    });
+    for _ in 0..500 {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(10));
+        let steps = |w: &Workspace| w.jobs()[0].turns[0].answers[0].steps.len();
+        if workspace.read_with(cx, |w, _| steps(w)) == 5 {
+            break;
+        }
+    }
+    for name in ["steps", "step-3", "step-1", "step-3", "step-1", "steps"] {
+        redraw(&workspace, cx);
+        let before = cx.debug_bounds(name).expect(name);
+        press(&workspace, name, cx);
+        redraw(&workspace, cx);
+        let after = cx.debug_bounds(name).expect(name);
+        assert_eq!(before.top(), after.top(), "{name}");
+    }
+    workspace.update(cx, |w, cx| w.stop("Esc", cx));
+}
+
+#[gpui_kit::test]
 fn typing_moves_no_button(cx: &mut TestAppContext) {
     let (_world, workspace, cx) = open(cx, ANSWERS, &[Provider::Chatgpt]);
     for wide in [1120., 760., 560.] {
