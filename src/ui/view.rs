@@ -2473,6 +2473,7 @@ impl Workspace {
         let done = answer.status == AnswerStatus::Done;
         let text = answer.words();
         let (save_key, retry_key) = (key.clone(), key);
+        let vault = self.settings.vault.as_ref().filter(|_| done && has_text);
         let checkers: Vec<_> = Provider::ALL
             .into_iter()
             .filter(|p| *p != author && self.has_agent(*p))
@@ -2513,20 +2514,22 @@ impl Workspace {
                         }),
                 )
             })
-            .when(done && has_text && self.settings.vault.is_some(), |this| {
+            .when_some(vault, |this, vault| {
+                let saved = answer.saved;
                 this.child(
                     Button::new("save")
                         .ghost()
                         .xsmall()
-                        .disabled(answer.saved)
-                        .label(if answer.saved {
-                            to_user::SAVED_TO_NOTES
-                        } else {
-                            to_user::SAVE_TO_NOTES
+                        .label(match saved {
+                            true => to_user::SAVED_TO_NOTES.into(),
+                            false => to_user::save_to(vault),
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.save_to_beyin(save_key.clone(), cx)
+                            match saved {
+                                true => this.open_note(&save_key, cx),
+                                false => this.save_to_beyin(save_key.clone(), cx),
+                            }
                         })),
                 )
             })

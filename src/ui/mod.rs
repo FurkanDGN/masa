@@ -264,6 +264,10 @@ pub struct Backend {
     pub installed_vault: Option<PathBuf>,
 }
 
+fn note_id(key: &AnswerKey) -> String {
+    format!("masa-{}-{}-{}", key.0, key.1, key.2)
+}
+
 /// Job id, turn index, answer index.
 type AnswerKey = (String, usize, usize);
 type DrawingKey = (AnswerKey, usize);
@@ -2815,7 +2819,7 @@ impl Workspace {
             &answer.words(),
         );
         let notes = turn.notes.clone();
-        let event_id = format!("masa-{}-{}-{}", key.0, key.1, key.2);
+        let event_id = note_id(&key);
         let task = self
             .backend
             .runtime
@@ -2836,6 +2840,26 @@ impl Workspace {
                 cx.notify();
             })
             .ok();
+        })
+        .detach();
+    }
+
+    fn open_note(&mut self, key: &AnswerKey, cx: &mut Context<Self>) {
+        let Some(vault) = self.settings.vault.clone() else {
+            return;
+        };
+        let id = note_id(key);
+        let task = self.backend.runtime.spawn(async move {
+            match beyin::saved_note(&vault, &id) {
+                Some(path) => link::open(path).await,
+                None => false,
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            if !task.await.unwrap_or(false) {
+                this.update(cx, |this, cx| this.show_notice(to_user::NOTE_GONE, cx))
+                    .ok();
+            }
         })
         .detach();
     }
