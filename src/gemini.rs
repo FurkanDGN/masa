@@ -1,4 +1,4 @@
-//! How Masa speaks with Gemini: JSON lines both ways, so that it hears the user while it works.
+//! JSON-lines protocol client for Gemini.
 use crate::agents::{self, Event};
 use crate::behind;
 use crate::texts::to_user;
@@ -11,7 +11,6 @@ use std::{
 const HELLO: u64 = 1;
 const OPEN: u64 = 2;
 const MODEL: u64 = 3;
-/// Whatever is said to Gemini is numbered from here on.
 const FIRST: u64 = 10;
 
 #[derive(Default)]
@@ -20,13 +19,10 @@ pub struct Talk {
     model: String,
     ready: bool,
     unsent: Vec<String>,
-    /// What Gemini still has to answer, with the words the user will see it has read.
     asked: VecDeque<Option<String>>,
     sent: u64,
     part: String,
-    /// The door's commands that went to the background, with the step each came from.
     doors: HashMap<u64, String>,
-    /// Lines to pass on to Gemini.
     pub outbox: Vec<String>,
 }
 
@@ -50,10 +46,9 @@ impl Talk {
         talk
     }
 
-    /// `seen` are the user's words, told once Gemini has come to them.
     pub fn say(&mut self, text: &str, seen: Option<String>) {
         self.asked.push_back(seen);
-        // Words that begin with a slash would be taken for a command.
+        // A leading slash would be parsed as a command.
         let slash = if text.starts_with('/') { "\n" } else { "" };
         self.unsent.push(format!("{slash}{text}"));
         self.pass_on();
@@ -102,7 +97,6 @@ impl Talk {
         }
     }
 
-    /// Gemini asks for something itself. All it may do is settled before it starts.
     fn reply(&mut self, method: &str, line: &Value) {
         let options = line["params"]["options"].as_array();
         let allows = |option: &&Value| {
@@ -178,7 +172,6 @@ impl Talk {
                     true => "\n\n",
                     false => "",
                 };
-                // Gemini may have left the gap itself.
                 let text = if gap.is_empty() {
                     text
                 } else {
@@ -214,7 +207,6 @@ impl Talk {
     }
 }
 
-/// What a command printed, without what Gemini says about it first.
 fn printed(output: &str) -> String {
     const MARK: &str = "Command output:\n";
     let about = ["Duration: ", "Command exited with code "];
@@ -225,7 +217,6 @@ fn printed(output: &str) -> String {
     text.replace("\r\n", "\n")
 }
 
-/// Gemini has its own names for the same tools.
 fn step(id: &str, name: &Value, input: &Value) -> Event {
     let file = json!({
         "file_path": input["Path"],

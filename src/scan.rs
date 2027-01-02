@@ -1,14 +1,12 @@
-//! Commands that would read a whole disk or a whole table are stopped before they start.
+//! Blocks commands that read a whole disk or table.
 use crate::{store::Settings, texts::to_model};
 use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
 
 const SHELLS: [&str; 5] = ["sh", "bash", "zsh", "dash", "ash"];
-/// They start what follows them somewhere else.
 const REMOTE: [&str; 8] = [
     "kubectl", "k", "oc", "docker", "podman", "nerdctl", "crictl", "ssh",
 ];
-/// They start what follows them right here.
 const BEFORE: [&str; 13] = [
     "sudo",
     "doas",
@@ -46,7 +44,6 @@ const SQL: [&str; 11] = [
 ];
 const DEEPEST: usize = 6;
 
-/// Why the command is not started; None when it may run.
 pub fn stops(command: &str, folder: &Path, settings: &Settings) -> Option<String> {
     let mut look = Look {
         depth: settings.scan_depth,
@@ -66,7 +63,6 @@ pub fn stops(command: &str, folder: &Path, settings: &Settings) -> Option<String
     wide.then(|| to_model::table_scan(rows))
 }
 
-/// The same for what goes to an MCP server, where most texts are for people.
 pub fn stops_input(input: &Value, settings: &Settings) -> Option<String> {
     const FOR_PEOPLE: [&str; 11] = [
         "title",
@@ -97,7 +93,6 @@ pub fn stops_input(input: &Value, settings: &Settings) -> Option<String> {
     (settings.stop_table_scans && wide(input, rows)).then(|| to_model::table_scan(rows))
 }
 
-/// Words that sentences have and queries do not; what stands in quotes does not count.
 fn is_prose(text: &str) -> bool {
     const SENTENCE: [&str; 9] = [
         "the", "an", "this", "that", "these", "your", "our", "please", "should",
@@ -112,9 +107,7 @@ struct Look {
     disk: Option<String>,
     sql: bool,
     mongo: bool,
-    /// A database command that is wide by itself.
     database: bool,
-    /// Whatever may hold a query.
     texts: Vec<String>,
 }
 
@@ -208,13 +201,11 @@ impl Look {
                 .iter()
                 .any(|w| w.eq_ignore_ascii_case("keys") || *w == "--bigkeys" || *w == "--memkeys");
         }
-        // These look for a query, they do not run it.
         if !SCANNERS.contains(&program) && program != "git" {
             self.texts.extend(words.iter().map(|word| word.to_string()));
         }
     }
 
-    /// The wide place a program would go through.
     fn scan(
         &self,
         program: &str,
@@ -256,7 +247,7 @@ impl Look {
             }
             "fd" => (plain().skip(1).collect(), &["-d", "--max-depth"]),
             "tree" => (plain().collect(), &["-L"]),
-            // Its depth only says how much is shown.
+            // `du -d` limits the output, not the scan.
             _ => (plain().collect(), &[]),
         };
         let shallow = rest.iter().enumerate().any(|(ix, word)| {
@@ -298,7 +289,6 @@ fn is_assignment(word: &str) -> bool {
     })
 }
 
-/// None when it is not known before the command runs.
 fn place(word: &str, folder: Option<&Path>) -> Option<PathBuf> {
     let home = dirs::home_dir()?;
     let under_home = ["~", "$HOME", "${HOME}"].iter().find_map(|start| {
@@ -352,17 +342,13 @@ fn is_wide(word: &str, folder: Option<&Path>, away: bool) -> bool {
 #[derive(Default)]
 struct Simple {
     words: Vec<String>,
-    /// Its input comes from the command before it.
     piped: bool,
 }
 
-/// A command line taken apart just far enough to see what each program is given.
 #[derive(Default)]
 struct Words {
     commands: Vec<Simple>,
-    /// What stands in `$(…)` and between backticks.
     inner: Vec<String>,
-    /// Here-documents.
     bodies: Vec<String>,
 }
 
@@ -448,7 +434,6 @@ impl Words {
                     now.words.extend(word.take());
                     let twice = next == Some(c);
                     let piped = c == '|' && !twice;
-                    // A pipe may end its line and go on in the next one.
                     let keeps = c == '\n' && now.words.is_empty() && now.piped;
                     let done = std::mem::take(&mut now);
                     now.piped = piped || keeps;
@@ -487,7 +472,6 @@ impl Words {
         read
     }
 
-    /// Reads up to the closing quote and gives its place.
     fn double(&mut self, text: &[char], mut at: usize, word: &mut String) -> usize {
         while let Some(&c) = text.get(at) {
             match (c, text.get(at + 1).copied()) {
@@ -515,14 +499,12 @@ impl Words {
     }
 }
 
-/// Where the sign stands next, or the end.
 fn find(text: &[char], from: usize, sign: char) -> usize {
     let from = from.min(text.len());
     let found = text[from..].iter().position(|c| *c == sign);
     found.map_or(text.len(), |ix| from + ix)
 }
 
-/// The end of a `$(` that was opened just before.
 fn closing(text: &[char], from: usize) -> usize {
     let (mut at, mut open) = (from.min(text.len()), 1);
     while let Some(c) = text.get(at) {
@@ -552,18 +534,14 @@ fn reads_whole_collection(text: &str) -> bool {
     all.iter().any(|wide| text.contains(wide)) && !text.contains(".limit(")
 }
 
-/// One `select` and what stands around it between the same brackets.
 #[derive(Default)]
 struct Select {
     selects: bool,
     table: bool,
     narrowed: bool,
     limited: bool,
-    /// Has to see every row even when it gives only a few.
     gathers: bool,
-    /// Only asks for the first or the last, which an index knows.
     edge: bool,
-    /// A select inside it reads everything.
     inner: bool,
 }
 
@@ -575,7 +553,6 @@ impl Select {
     }
 }
 
-/// Whether a query goes through a whole table, as far as its words tell.
 pub fn reads_whole_table(text: &str, rows: u64) -> bool {
     const STARTS: [&str; 9] = [
         "select", "with", "insert", "create", "update", "delete", "copy", "explain", "analyze",
@@ -589,7 +566,6 @@ pub fn reads_whole_table(text: &str, rows: u64) -> bool {
 fn is_wide_query(words: &[String], rows: u64) -> bool {
     let word = |ix: usize| words.get(ix).map(String::as_str).unwrap_or_default();
     let has = |known: &str| words.iter().any(|word| word == known);
-    // `set a = 1` or `set (a, b) = …`; a sentence has no such sign.
     let sets = (0..words.len())
         .any(|ix| word(ix) == "set" && (word(ix + 1) == "(" || word(ix + 2) == "="));
     match word(0) {
@@ -655,7 +631,6 @@ fn is_wide_query(words: &[String], rows: u64) -> bool {
     open.iter().any(Select::is_wide)
 }
 
-/// The words of each statement in small letters; what stands in quotes is left out.
 fn statements(text: &str) -> Vec<Vec<String>> {
     let text: Vec<char> = text.chars().collect();
     let mut all = vec![Vec::new()];

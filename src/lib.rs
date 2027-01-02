@@ -34,8 +34,7 @@ pub mod trace;
 pub mod ui;
 pub mod watch;
 
-/// macOS lets a program that starts at the same moment inherit another one's pipes, and the
-/// other then waits for an end that does not come. So they start one after another.
+/// Serialized: on macOS a concurrently spawned child can inherit another child's pipe and keep it open.
 pub(crate) fn start(
     command: &mut tokio::process::Command,
 ) -> std::io::Result<tokio::process::Child> {
@@ -48,7 +47,6 @@ pub(crate) fn alone<T>(start: impl FnOnce() -> T) -> T {
     start()
 }
 
-/// Runs to the end and gives what was said. Dropping it stops the program.
 pub(crate) async fn output(
     command: &mut tokio::process::Command,
 ) -> std::io::Result<std::process::Output> {

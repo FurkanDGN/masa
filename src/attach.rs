@@ -1,4 +1,3 @@
-//! Pictures and files the user adds. They travel inside the message, as a block at its end.
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -7,7 +6,7 @@ use tokio::process::Command;
 
 const OPEN: &str = "<ekler>\n";
 const CLOSE: &str = "\n</ekler>";
-/// Agents refuse bigger pictures, or shrink them themselves.
+/// Agents reject or downscale larger images.
 const LARGEST_SIDE: u32 = 2000;
 const LARGEST_FILE: usize = 3_500_000;
 
@@ -20,7 +19,6 @@ pub fn join(text: &str, files: &[PathBuf]) -> String {
     format!("{text}{gap}{OPEN}{}{CLOSE}", files.join("\n"))
 }
 
-/// The words of a message, and what was added to it.
 pub fn split(message: &str) -> (&str, Vec<PathBuf>) {
     let parts = message.trim_end().strip_suffix(CLOSE);
     let Some((text, files)) = parts.and_then(|rest| rest.rsplit_once(OPEN)) else {
@@ -33,7 +31,6 @@ pub fn split(message: &str) -> (&str, Vec<PathBuf>) {
     }
 }
 
-/// Several messages as one.
 pub fn merge(messages: &[String]) -> String {
     let (mut texts, mut files) = (Vec::new(), Vec::new());
     for message in messages {
@@ -54,7 +51,6 @@ fn has_extension(file: &Path, known: &[&str]) -> bool {
     known.contains(&extension.to_lowercase().as_str())
 }
 
-/// Whether Masa can draw it.
 pub fn is_shown(file: &Path) -> bool {
     has_extension(
         file,
@@ -70,7 +66,7 @@ pub fn folder(root: &Path) -> PathBuf {
     root.join("ekler")
 }
 
-/// Pictures are copied, since screenshots tend to disappear; other files stay where they are.
+/// Images are copied because screenshots may be temporary; other files are referenced in place.
 pub fn keep(root: &Path, file: &Path) -> io::Result<PathBuf> {
     fs::metadata(file)?;
     if !is_picture(file) || file.starts_with(folder(root)) {
@@ -81,7 +77,6 @@ pub fn keep(root: &Path, file: &Path) -> io::Result<PathBuf> {
     Ok(kept)
 }
 
-/// A picture that was only on the clipboard.
 pub fn save(root: &Path, extension: &str, bytes: &[u8]) -> io::Result<PathBuf> {
     let kept = place(root, &format!("resim.{extension}"))?;
     fs::write(&kept, bytes)?;
@@ -114,7 +109,6 @@ fn shrunk(root: &Path, file: &Path) -> PathBuf {
     folder(root).join(format!("{stem}-kucuk.jpg"))
 }
 
-/// Deletes the copies made for a job that is gone.
 pub fn forget(root: &Path, files: &[PathBuf]) {
     for file in files.iter().filter(|f| f.parent() == Some(&folder(root))) {
         fs::remove_file(file).ok();
@@ -122,7 +116,6 @@ pub fn forget(root: &Path, files: &[PathBuf]) {
     }
 }
 
-/// A picture as an agent takes it.
 pub struct Picture {
     pub file: PathBuf,
     pub kind: &'static str,
@@ -152,7 +145,6 @@ fn kind(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// The pictures among `files`; big or unusual ones are turned into small JPEGs.
 pub async fn pictures(root: &Path, files: &[PathBuf]) -> Vec<Picture> {
     let mut pictures = Vec::new();
     for file in files.iter().filter(|f| is_picture(f)) {

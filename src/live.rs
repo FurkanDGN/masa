@@ -1,4 +1,3 @@
-//! What a command has printed so far, the same for every agent.
 use crate::agents::{Event, clip};
 use crate::model::Tool;
 use crate::texts::to_model;
@@ -13,21 +12,17 @@ use std::{
     time::SystemTime,
 };
 
-/// Only the end of it is of use while it still grows.
 const LINES: usize = 12;
 const BYTES: u64 = 6000;
 
-/// Names the folder where the shell leaves what it prints, for the window to read.
 pub const FOLDER: &str = "MASA_CANLI";
 
-/// Ties a file to the command whose words these are.
 fn mark(command: &str) -> String {
     let mut hasher = DefaultHasher::new();
     clip(command.trim()).hash(&mut hasher);
     format!("{:x}-", hasher.finish())
 }
 
-/// Called in the shell itself: what `line` prints for `command` is also found in Masa's folder.
 pub fn tell(line: &str, command: &str) -> String {
     let Some(folder) = std::env::var_os(FOLDER).map(PathBuf::from) else {
         return line.into();
@@ -63,7 +58,6 @@ fn copied(line: &str, file: &Path) -> String {
     format!("exec > >(exec /usr/bin/tee '{file}') 2>&1\n{line}")
 }
 
-/// The same for a command Masa itself runs.
 pub fn tell_own(line: &str, command: &str) -> String {
     let folder = std::env::var_os(FOLDER).map(PathBuf::from);
     let mark = mark(command);
@@ -81,7 +75,6 @@ pub fn tell_own(line: &str, command: &str) -> String {
 struct Run {
     id: String,
     mark: String,
-    /// Its own file is already among `files`.
     found: bool,
     files: Vec<PathBuf>,
     since: SystemTime,
@@ -91,9 +84,7 @@ struct Run {
 #[derive(Default)]
 pub struct Live {
     folder: PathBuf,
-    /// The folder of `FOLDER`.
     told: PathBuf,
-    /// Where the agent itself keeps what its commands print, a file for each.
     logs: Option<PathBuf>,
     taken: HashSet<PathBuf>,
     runs: Vec<Run>,
@@ -158,7 +149,6 @@ impl Live {
         events
     }
 
-    /// The agent's own logs do not name their command, but they appear in the order the commands began.
     fn find_logs(&mut self) {
         let told = fs::read_dir(&self.told).into_iter().flatten().flatten();
         for file in told.map(|file| file.path()) {
@@ -201,7 +191,7 @@ fn end_of(file: &Path) -> std::io::Result<String> {
     file.take(BYTES).read_to_end(&mut bytes)?;
     let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
     let skipped = usize::from(from > 0);
-    // A progress bar writes over its own line.
+    // Progress bars overwrite their line with \r.
     let lines = text.lines().skip(skipped).map(|line| {
         let line = line.trim_end_matches('\r');
         line.rsplit('\r').next().unwrap_or(line)

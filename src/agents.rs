@@ -28,7 +28,7 @@ use tokio::{
 };
 
 const CODEX: &str = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex";
-/// Network tools Gemini's shell may not start; its own sandbox cannot cut the network.
+/// Blocked by PATH shims because Gemini's sandbox cannot disable the network.
 const NETWORK_TOOLS: [&str; 6] = [
     "/usr/bin/curl",
     "/usr/bin/ssh",
@@ -37,55 +37,44 @@ const NETWORK_TOOLS: [&str; 6] = [
     "/usr/bin/nc",
     "/usr/bin/osascript",
 ];
-/// The door may wait this long for the user to answer.
 const DOOR_TIMEOUT_SECS: u64 = 24 * 60 * 60;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     Text(String),
-    /// The agent starts on something.
     Step {
         id: String,
         tool: Tool,
         what: String,
         detail: String,
     },
-    /// What came out of a step.
     Output {
         id: String,
         text: String,
         failed: bool,
     },
-    /// What a step has printed by now.
     Progress {
         id: String,
         text: String,
     },
-    /// A step went on in the background; the agent no longer waits for it.
     Behind(String),
-    /// The agent has read what the user said while it worked.
     Said(String),
     Session(String),
     Done,
     Failed(String),
-    /// Failed because the limit has run out.
     Limited {
         error: String,
-        /// When it starts over, in seconds since 1970, if the agent said so.
         resets: Option<u64>,
     },
 }
 
 impl Event {
-    /// Nothing comes after it.
     pub fn is_last(&self) -> bool {
         matches!(self, Self::Done | Self::Failed(_) | Self::Limited { .. })
     }
 }
 
-/// How long Claude has to speak about what finished as its answer ended.
 const LAST_WORD: Duration = Duration::from_secs(8);
-/// How often the door's commands in the background are looked at.
 const LOOK: Duration = Duration::from_millis(500);
 const PEEK: Duration = Duration::from_secs(1);
 
@@ -93,28 +82,22 @@ const PEEK: Duration = Duration::from_secs(1);
 pub struct Request {
     pub job: String,
     pub provider: Provider,
-    /// Empty means the agent's own default.
     pub model: String,
     pub session: Option<String>,
     pub system: String,
     pub prompt: String,
-    /// What the user added to the part the agent has not seen.
     pub files: Vec<PathBuf>,
     pub folder: PathBuf,
-    /// Another agent changes the folder now, this one may only look.
     pub reads: bool,
-    /// Seconds after which Claude no longer waits for a command.
     pub patience: Option<u32>,
 }
 
-/// The agent programs found on this Mac and where Masa keeps its own files.
 #[derive(Clone, Debug, Default)]
 pub struct Agents {
     pub programs: BTreeMap<Provider, PathBuf>,
     pub root: PathBuf,
-    /// This program; agents start it again as their door.
     pub door: PathBuf,
-    /// A number of its own for every answer: the next may begin before the last is cleared away.
+    /// Unique per run: a new run may start before the previous one is cleaned up.
     pub run: u64,
 }
 
@@ -134,7 +117,7 @@ impl Agents {
         Self {
             programs,
             root,
-            door: door_of(std::env::current_exe().ok()),
+            door: masa_program(std::env::current_exe().ok()),
             run: 0,
         }
     }
@@ -143,12 +126,10 @@ impl Agents {
         self.programs.contains_key(&provider)
     }
 
-    /// Masa under the name that makes it stand before Claude's shell. Claude takes no
-    /// arguments here, because it starts the servers through it too.
+    /// Symlink for `CLAUDE_CODE_SHELL_PREFIX`, which accepts no arguments.
     fn shell(&self) -> std::io::Result<PathBuf> {
         let link = self.root.join(SHELL);
         if std::fs::read_link(&link).ok().as_deref() != Some(&self.door) {
-            // Put in place at once, since another job may be starting right now.
             let new = tempfile::Builder::new().tempdir_in(&self.root)?;
             let fresh = new.path().join(SHELL);
             std::os::unix::fs::symlink(&self.door, &fresh)?;
@@ -157,8 +138,8 @@ impl Agents {
         Ok(link)
     }
 
-    /// zsh reads this file first, so an agent that starts zsh by itself comes to Masa's shell.
-    fn lead_to_shell(&self, folder: &Path) -> Result<()> {
+    /// zsh always reads `.zshenv` first.
+    fn write_zshenv(&self, folder: &Path) -> Result<()> {
         let shell = self.shell()?.display().to_string().replace('\'', "'\\''");
         let script = format!(
             r#"if [[ -n $ZSH_EXECUTION_STRING && -z $MASA_KABUK && -x '{shell}' \
@@ -180,8 +161,6 @@ fi
         Ok(())
     }
 
-    /// Found before the real ones, these tell the agent where its command does run. A bare
-    /// refusal from the system makes it give up.
     fn closed_tools(&self) -> Result<PathBuf> {
         let folder = self.root.join(CLOSED);
         fs::create_dir_all(&folder)?;
@@ -193,7 +172,6 @@ fi
             if fs::read_to_string(&path).is_ok_and(|now| now == script) {
                 continue;
             }
-            // Another job may be starting one right now.
             let mut new = tempfile::NamedTempFile::new_in(&folder)?;
             new.write_all(script.as_bytes())?;
             fs::set_permissions(new.path(), fs::Permissions::from_mode(0o755))?;
@@ -206,7 +184,6 @@ fi
         self.root.join("gemini").join(job)
     }
 
-    /// Where every shell of this agent can write, whatever else is closed to it.
     fn printed(&self, request: &Request) -> PathBuf {
         let temp = std::env::temp_dir();
         let temp = temp.canonicalize().unwrap_or(temp);
@@ -214,8 +191,8 @@ fi
             .join(format!("{}-{}", self.run, request.provider.name()))
     }
 
-    /// Short, since the name of a socket may not be long.
-    fn way_out(&self) -> PathBuf {
+    /// Unix socket paths are limited to 104 bytes on macOS.
+    fn socket_path(&self) -> PathBuf {
         behind::folder(&self.root).join(format!("{}.sock", self.run))
     }
 
@@ -240,8 +217,8 @@ fi
             Provider::Claude => self.claude(program, request),
             Provider::Chatgpt => {
                 let folder = self.root.join(LEAD);
-                self.lead_to_shell(&folder)?;
-                // ChatGPT first takes a picture of the user's shell, which lies elsewhere.
+                self.write_zshenv(&folder)?;
+                // Codex writes a shell snapshot outside the workspace.
                 for name in [".zprofile", ".zshrc"] {
                     let own = format!("[[ -r ~/{name} ]] && . ~/{name}\n");
                     fs::write(folder.join(name), own)?;
@@ -300,7 +277,7 @@ fi
                 "autoAllowBashIfSandboxed": true,
                 "allowUnsandboxedCommands": false,
                 "filesystem": { "denyWrite": locked, "allowWrite": [self.printed(request)] },
-                // Without this Claude asks on a line nobody answers and the command hangs.
+                // Otherwise Claude prompts on stdin and the command hangs.
                 "network": { "allowedDomains": permits.sites(), "strictAllowlist": true },
             },
         });
@@ -319,7 +296,6 @@ fi
             .args(["--mcp-config", &door.to_string()])
             .args(["--settings", &settings.to_string()])
             .args(["--system-prompt", &request.system])
-            // Masa closes Claude with its answer, so nothing may be left running behind it.
             .env("MCP_TOOL_TIMEOUT", (DOOR_TIMEOUT_SECS * 1000).to_string());
         if let Ok(shell) = self.shell() {
             command.env("CLAUDE_CODE_SHELL_PREFIX", shell);
@@ -385,14 +361,14 @@ fi
         command
     }
 
-    /// Gemini runs in its own small home, so none of the user's other servers load.
+    /// Separate home so that the user's own MCP servers are not loaded.
     fn agy(&self, program: &Path, request: &Request) -> Result<Command> {
         let home = self.gemini_home(&request.job);
         let own = home.join(".gemini/antigravity-cli");
         let config = home.join(".gemini/config");
         fs::create_dir_all(&own)?;
         fs::create_dir_all(&config)?;
-        self.lead_to_shell(&home)?;
+        self.write_zshenv(&home)?;
         let real = dirs::home_dir()
             .context(to_user::HOME_NOT_FOUND)?
             .join(".gemini/antigravity-cli/antigravity-oauth-token");
@@ -409,7 +385,7 @@ fi
         let door = json!({ "mcpServers": { "masa": {
             "command": self.door,
             "args": ["kapi"],
-            "env": { bridge::WAY: self.way_out() },
+            "env": { bridge::WAY: self.socket_path() },
         }}});
         fs::write(config.join("mcp_config.json"), door.to_string())?;
 
@@ -419,7 +395,7 @@ fi
             "(allow file-write* (subpath \"/dev\") (subpath \"/private/tmp\") \
              (subpath \"/private/var/folders\"))",
         );
-        // The last rule that fits wins, and Gemini's home may lie inside the folder.
+        // Last matching rule wins; Gemini's home may be inside the workspace.
         let rule = if request.reads { "deny" } else { "allow" };
         profile.push_str(&format!(
             "({rule} file-write* (subpath {}))(allow file-write* (subpath {}) (literal {}))",
@@ -436,13 +412,12 @@ fi
             .arg(program)
             .arg("acp")
             .env("HOME", &home)
-            // That home has no keychain, and macOS would offer to reset the user's own.
+            // Without a keychain in this home macOS offers to reset the user's keychain.
             .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
         Ok(command)
     }
 }
 
-/// Takes what the commands printed away with the agent.
 struct Emptied(PathBuf);
 
 impl Drop for Emptied {
@@ -451,7 +426,6 @@ impl Drop for Emptied {
     }
 }
 
-/// Stops the agent and everything it started.
 pub struct Group(pub i32);
 
 impl Group {
@@ -468,7 +442,6 @@ impl Drop for Group {
     }
 }
 
-/// `asides` is what the user says meanwhile; ChatGPT cannot hear it.
 pub async fn run(
     agents: Agents,
     request: Request,
@@ -488,14 +461,13 @@ pub async fn run(
     }
 }
 
-/// Claude reads the user only between two steps, so what runs now goes to the background.
+/// Claude reads stdin only between tool calls, so the running command is moved to the background.
 fn make_way() -> String {
     let request = json!({ "subtype": "background_tasks" });
     let line = json!({ "type": "control_request", "request_id": "arkaya", "request": request });
     format!("{line}\n")
 }
 
-/// One line Claude reads as the user's message.
 fn message(text: &str, pictures: &[Picture]) -> String {
     let mut content = vec![json!({ "type": "text", "text": text })];
     for picture in pictures {
@@ -527,7 +499,7 @@ async fn stream(
     let _emptied = Emptied(printed.clone());
     let _bridge = match request.provider {
         Provider::Gemini => Some(Bridge::open(
-            agents.way_out(),
+            agents.socket_path(),
             agents.door.clone(),
             agents.door_env(request),
             request.folder.clone(),
@@ -548,7 +520,6 @@ async fn stream(
             stdin.flush().await?;
             Some(stdin)
         }
-        // The others start once their input is closed.
         Provider::Chatgpt => {
             stdin.write_all(request.prompt.as_bytes()).await?;
             drop(stdin);
@@ -573,13 +544,11 @@ async fn stream(
     let mut live = Live::new(&request.folder, agents.printed(request));
     let mut peek = tokio::time::interval(PEEK);
     let mut unread: Vec<String> = Vec::new();
-    // What Claude is told about commands that finished behind it, until it has read it.
     let mut told: Vec<String> = Vec::new();
     let mut look = tokio::time::interval(LOOK);
     loop {
         let line = tokio::select! {
             line = lines.next_line() => line?,
-            // Claude had nothing to add to what finished behind it.
             _ = tokio::time::sleep(LAST_WORD), if reader.owes && unread.is_empty() && told.is_empty() => {
                 events.send(Event::Done).await.ok();
                 return Ok(());
@@ -633,13 +602,12 @@ async fn stream(
                     (reader.news, reader.owes) = (false, false);
                     continue;
                 }
-                // Claude also passes its own notes this way; those are not the user's words.
+                // Claude also echoes its own notes as user messages.
                 let Some(ix) = unread.iter().position(|said| said == text.trim()) else {
                     continue;
                 };
                 unread.remove(ix);
             }
-            // Said too late for this answer: Claude goes on with it by itself.
             if event == Event::Done && !(unread.is_empty() && told.is_empty()) {
                 continue;
             }
@@ -663,7 +631,6 @@ async fn closed_early(provider: Provider, complaint: JoinHandle<String>) -> Stri
     to_user::agent_closed_early(provider, &tail)
 }
 
-/// Gemini answers while the user may go on speaking; false when it closed before its end.
 async fn talk(
     agents: &Agents,
     request: &Request,
@@ -748,23 +715,16 @@ async fn talk(
     }
 }
 
-/// Turns one agent's output lines into events.
 pub struct Reader {
     provider: Provider,
     wrote: bool,
     step: Option<i64>,
-    /// The question itself comes back before anything the user adds.
     asked: bool,
-    /// Commands in the background, by task, with the step each came from.
     tasks: HashMap<String, String>,
     behind: HashSet<String>,
-    /// The door's commands among them, by the door's number.
     doors: HashMap<u64, String>,
-    /// Set while Claude's limit turns questions away.
     limited: Option<Option<u64>>,
-    /// Something finished behind Claude and it has not spoken since.
     news: bool,
-    /// The answer has ended, but Claude may still speak about the news.
     owes: bool,
 }
 
@@ -784,7 +744,6 @@ impl Reader {
         }
     }
 
-    /// The door's commands that have ended since the last look.
     fn finished(&self, root: &Path) -> Vec<(u64, Outcome)> {
         let ids = self.doors.keys();
         ids.filter_map(|id| Some((*id, behind::take(root, *id)?)))
@@ -822,7 +781,6 @@ impl Reader {
         vec![Event::Text(format!("{gap}{text}"))]
     }
 
-    /// Commands Claude no longer waits for. The answer lasts until the last of them ends.
     fn task(&mut self, line: &Value) -> Vec<Event> {
         let task = line["task_id"].as_str().unwrap_or_default().to_string();
         let mut moved = false;
@@ -934,7 +892,6 @@ impl Reader {
                 let text = line["result"].as_str().or(line["subtype"].as_str());
                 vec![Event::Failed(text.unwrap_or(to_user::UNKNOWN_ERROR).into())]
             }
-            // The end of something older; the question has not been read yet.
             Some("result") if !self.asked => vec![],
             Some("result") if !self.behind.is_empty() => vec![],
             Some("result") if self.news => {
@@ -993,15 +950,12 @@ fn session(id: &Value) -> Vec<Event> {
         .collect()
 }
 
-/// Name of the link through which Masa is started as Claude's shell.
 pub const SHELL: &str = "kabuk";
-/// Set when the agent asked for a login shell.
 pub const LOGIN: &str = "MASA_GIRIS";
 const LEAD: &str = "kabuk-yolu";
 
 const CLOSED: &str = "kapali";
 
-/// Longest input or output kept for each step.
 const KEPT: usize = 4000;
 
 pub(crate) fn clip(text: &str) -> String {
@@ -1014,7 +968,6 @@ pub(crate) fn clip(text: &str) -> String {
     format!("{head}\n[…]\n{tail}")
 }
 
-/// The words in a message, written plainly or in parts.
 fn plain(content: &Value) -> String {
     if let Some(text) = content.as_str() {
         return text.into();
@@ -1024,7 +977,7 @@ fn plain(content: &Value) -> String {
     parts.join("\n")
 }
 
-/// Codex wraps what it runs in a shell of its own.
+/// Codex wraps commands in `zsh -lc`.
 fn bare_command(command: &str) -> String {
     let inner = ["/bin/zsh -lc ", "/bin/bash -lc ", "bash -lc "]
         .iter()
@@ -1036,7 +989,6 @@ fn bare_command(command: &str) -> String {
     }
 }
 
-/// The command without the `cd` and the variables in front of it.
 fn main_part(command: &str) -> &str {
     let mut rest = command.trim();
     while let Some(word) = trace::words(rest).first().copied() {
@@ -1056,9 +1008,8 @@ fn main_part(command: &str) -> &str {
     rest
 }
 
-/// The agents start this program again to reach Masa. Any other one that uses this code would
-/// start agents once more each time, without end.
-fn door_of(program: Option<PathBuf>) -> PathBuf {
+/// Only the `masa` binary may be relaunched by agents; any other binary would spawn agents recursively.
+fn masa_program(program: Option<PathBuf>) -> PathBuf {
     let is_masa = |path: &PathBuf| path.file_name().is_some_and(|name| name == "masa");
     program.filter(is_masa).unwrap_or_else(|| "masa".into())
 }
@@ -1081,7 +1032,6 @@ pub(crate) fn step(id: &str, tool: &str, input: &Value) -> Event {
             (Tool::Write, file("file_path"), text("file_path").into())
         }
         "Edit" => {
-            // The spaces a line begins with are part of the code.
             let lines = |name: &str| input[name].as_str().unwrap_or_default().trim_end();
             let change = format!(
                 "{}\n\n- {}\n+ {}",
@@ -1136,7 +1086,7 @@ fn short(text: &str) -> String {
     }
 }
 
-/// Finder starts apps with a short PATH.
+/// Apps launched from Finder get a minimal PATH.
 pub fn search_path() -> String {
     let home = dirs::home_dir().unwrap_or_default();
     let mut dirs: Vec<String> = [".local/bin", ".cargo/bin", "go/bin", ".bun/bin"]
@@ -1149,7 +1099,6 @@ pub fn search_path() -> String {
     dirs.join(":")
 }
 
-/// The door is started by the agent and must find the real programs.
 fn without_closed(path: &str) -> impl Iterator<Item = &str> {
     path.split(':')
         .filter(|dir| !Path::new(dir).ends_with(CLOSED))
@@ -1200,11 +1149,11 @@ mod tests {
     #[test]
     fn only_masa_is_given_to_the_agents() {
         let masa = PathBuf::from("/x/Masa.app/Contents/MacOS/masa");
-        assert_eq!(door_of(Some(masa.clone())), masa);
+        assert_eq!(masa_program(Some(masa.clone())), masa);
         assert_eq!(
-            door_of(Some("/x/examples/ad".into())),
+            masa_program(Some("/x/examples/ad".into())),
             PathBuf::from("masa")
         );
-        assert_eq!(door_of(None), PathBuf::from("masa"));
+        assert_eq!(masa_program(None), PathBuf::from("masa"));
     }
 }

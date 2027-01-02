@@ -1,5 +1,4 @@
-//! Gemini is locked in and so is all it starts. Its door stands outside, and what it starts
-//! is only this way to it.
+//! Proxy between Gemini's sandboxed processes and the MCP server that runs outside the sandbox.
 use crate::agents::{Group, search_path};
 use anyhow::{Context as _, Result};
 use serde_json::Value;
@@ -14,10 +13,8 @@ use tokio::{
     task::JoinSet,
 };
 
-/// Names the socket; where it is set, `kapi` is the way and not the door.
 pub const WAY: &str = "MASA_KOPRU";
 
-/// Takes the socket away with the agent.
 pub struct Bridge {
     socket: PathBuf,
     _doors: JoinSet<()>,
@@ -83,7 +80,6 @@ async fn serve(stream: UnixStream, door: &Path, env: &Value, folder: &Path) -> R
     Ok(())
 }
 
-/// What the agent starts: it only passes on what is said.
 pub async fn cross(socket: &Path) -> Result<()> {
     let (read, mut write) = UnixStream::connect(socket).await?.into_split();
     let asks = async {

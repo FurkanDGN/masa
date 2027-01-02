@@ -1,21 +1,16 @@
-//! What agents were refused lately, and what the user has allowed for good.
 use crate::texts::to_user;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
 
-/// Refusals worth showing.
 const KEPT: usize = 20;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Permit {
-    /// A host commands may reach from the sandbox.
     Site(String),
-    /// `server/tool`, with any input.
     Tool(String),
     Read(String),
     Write(String),
-    /// Exactly this command.
     Command(String),
 }
 
@@ -23,7 +18,6 @@ pub enum Permit {
 pub struct Refused {
     pub permit: Permit,
     pub agent: String,
-    /// Title of the job it happened in.
     pub job: String,
     pub reason: String,
     pub at: u64,
@@ -32,7 +26,6 @@ pub struct Refused {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Permits {
-    /// Newest first.
     pub refused: Vec<Refused>,
     pub allowed: Vec<Permit>,
 }
@@ -63,7 +56,6 @@ impl Permits {
         sites.collect()
     }
 
-    /// The same thing refused again only moves up.
     pub fn refuse(&mut self, refused: Refused) {
         if self.allows(&refused.permit) {
             return;
@@ -85,7 +77,6 @@ impl Permits {
     }
 }
 
-/// Hosts the sandbox kept a command from, as Claude reports them after its output.
 pub fn refused_sites(output: &str) -> Vec<String> {
     let Some((_, report)) = output.rsplit_once("<sandbox_violations>") else {
         return Vec::new();

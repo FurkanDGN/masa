@@ -109,7 +109,6 @@ struct Ask: View {
 }
 
 extension Ask {
-    /// `whole` keeps a label on one line, so that a row too narrow for it is not taken.
     func choices(whole: Bool) -> some View {
         ForEach(Array(question.choices.enumerated()), id: \.offset) { index, choice in
             Button(

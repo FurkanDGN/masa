@@ -196,7 +196,6 @@ fn reads_gemini() {
     assert_eq!(hear(&mut talk, lines), expected);
 }
 
-/// The step stays open while Gemini reads what was said, and so does a command behind it.
 #[test]
 fn gemini_is_done_when_everything_is_answered() {
     let mut talk = Talk::new(Path::new("/is"), Some("c1"), "");
@@ -278,7 +277,6 @@ fn script(path: &Path, body: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// Claude reads an aside between two steps, and one that comes too late after its answer.
 #[tokio::test]
 async fn claude_hears_what_is_said_while_it_works() {
     let dir = tempfile::tempdir().unwrap();
@@ -513,7 +511,6 @@ for line in sys.stdin:
     assert_ne!(door.call("cagir", &call("kim")).await.unwrap(), first);
 }
 
-/// The token ends between two calls of the same answer, while the connection stays open.
 #[tokio::test]
 async fn an_open_connection_gets_the_new_token() {
     let dir = tempfile::tempdir().unwrap();
@@ -578,7 +575,6 @@ s.serve_forever()
     assert_eq!(door.call("cagir", &call).await.unwrap(), "a2");
 }
 
-/// The door as the agents start it, with a command that writes its number and stays.
 async fn long_command(root: &Path) -> (tokio::process::Child, i32) {
     let mut kapi = tokio::process::Command::new(env!("CARGO_BIN_EXE_masa"))
         .arg("kapi")
@@ -693,7 +689,6 @@ fn claude_request(root: &Path) -> Request {
     }
 }
 
-/// The door's long command ends while Claude has nothing else to do; its result wakes Claude.
 #[tokio::test]
 async fn claude_hears_of_what_the_door_finished_behind_it() {
     let dir = tempfile::tempdir().unwrap();

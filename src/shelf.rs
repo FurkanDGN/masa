@@ -1,4 +1,3 @@
-//! How the user sorts work: areas hold projects, projects hold jobs.
 use crate::model::{Job, now_millis};
 use crate::texts::to_user;
 use serde::{Deserialize, Serialize};
@@ -8,10 +7,8 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-/// Which area, and which project in it.
 pub type Spot = (usize, usize);
 
-/// How projects, and the jobs in them, are ordered.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum Sort {
     #[default]
@@ -38,17 +35,14 @@ pub struct Project {
     pub id: String,
     #[serde(rename = "ad")]
     pub name: String,
-    /// Jobs working in these folders belong here unless moved by hand.
     #[serde(rename = "klasorler", default)]
     pub folders: Vec<PathBuf>,
     #[serde(rename = "acik", default)]
     pub open: bool,
-    /// Collects the jobs without a folder; hidden while empty.
     #[serde(rename = "klasorsuz", default)]
     pub loose: bool,
     #[serde(rename = "igneli", default)]
     pub pinned: bool,
-    /// Jobs put in order by hand; the ones missing here are newer and come first.
     #[serde(rename = "sira", default)]
     pub order: Vec<String>,
 }
@@ -66,20 +60,16 @@ pub struct Area {
 pub struct Shelf {
     #[serde(rename = "alanlar")]
     pub areas: Vec<Area>,
-    /// Area on screen.
     #[serde(rename = "alan", default)]
     pub area: usize,
-    /// Jobs with a place of their own: job to project.
     #[serde(rename = "yerler", default)]
     moved: BTreeMap<String, String>,
     #[serde(rename = "siralama", default)]
     pub sort: Sort,
-    /// Jobs kept on top of their area, in this order.
     #[serde(rename = "igneli", default)]
     pub pinned: Vec<String>,
 }
 
-/// Answers "where is this job" for many jobs at once.
 pub struct Places<'a> {
     moved: &'a BTreeMap<String, String>,
     projects: HashMap<&'a str, Spot>,
@@ -134,7 +124,6 @@ impl Default for Shelf {
 }
 
 impl Shelf {
-    /// A hand-edited file may lack what the rest relies on.
     pub fn repaired(mut self) -> Self {
         if self.areas.is_empty() {
             self.areas = Self::default().areas;
@@ -181,7 +170,6 @@ impl Shelf {
         Some(&mut self.areas[a].projects[p])
     }
 
-    /// Gives the job a place if it has none.
     pub fn settle(&mut self, job: &Job) {
         if self.places().of(job).is_some() {
             return;
@@ -195,7 +183,6 @@ impl Shelf {
         }
     }
 
-    /// The job got a folder: it leaves the pile of loose ones, but not a place chosen by hand.
     pub fn folder_changed(&mut self, job: &Job) {
         let project = self.moved.get(&job.id).and_then(|id| self.project(id));
         if project.is_none_or(|p| p.loose) {
@@ -223,8 +210,7 @@ impl Shelf {
         self.areas[area].projects.insert(0, new);
     }
 
-    /// The project this folder is part of. A folder that holds other projects owns none of
-    /// what is new in it.
+    /// A folder that contains other projects does not claim new subfolders.
     fn owner(&self, folder: &Path) -> Option<Spot> {
         let places = self.places();
         let home = dirs::home_dir().unwrap_or_default();
@@ -240,7 +226,6 @@ impl Shelf {
         (!holds_others).then_some(spot)
     }
 
-    /// Where the neighbours of this folder are.
     fn nearest_area(&self, folder: &Path) -> usize {
         let home = dirs::home_dir().unwrap_or_default();
         let places = self.places();
@@ -283,7 +268,6 @@ impl Shelf {
         self.move_job(job, &project);
     }
 
-    /// Puts the project where `onto` is, or at the end of the area.
     pub fn move_project(&mut self, id: &str, area: usize, onto: Option<&str>) {
         let Some((a, p)) = self.find(id).filter(|_| area < self.areas.len()) else {
             return;
@@ -310,12 +294,10 @@ impl Shelf {
         }
     }
 
-    /// Pins the job where the pinned `onto` is.
     pub fn pin_at(&mut self, job: &str, onto: &str) {
         put_at(&mut self.pinned, job, onto);
     }
 
-    /// Fixes the order on screen as the one made by hand.
     pub fn set_order(&mut self, projects: &[String]) {
         self.sort = Sort::Manual;
         let place = |id: &str| projects.iter().position(|p| p == id);
@@ -325,7 +307,6 @@ impl Shelf {
             .sort_by_key(|p| place(&p.id).unwrap_or(usize::MAX));
     }
 
-    /// Puts the area where `onto` is; the one on screen stays on screen.
     pub fn move_area(&mut self, id: &str, onto: &str) {
         let find = |id: &str| self.areas.iter().position(|a| a.id == id);
         if let (Some(from), Some(to)) = (find(id), find(onto)) {
@@ -362,7 +343,6 @@ impl Shelf {
         self.areas.iter_mut().find(|a| a.id == id)
     }
 
-    /// The last area stays.
     pub fn remove_area(&mut self, id: &str) {
         if self.areas.len() > 1 {
             self.areas.retain(|a| a.id != id);
@@ -371,7 +351,6 @@ impl Shelf {
     }
 }
 
-/// Moves `item` to where `onto` is, whichever side it comes from.
 pub fn put_at(list: &mut Vec<String>, item: &str, onto: &str) {
     if let Some(at) = list.iter().position(|id| id == onto) {
         list.retain(|id| id != item);

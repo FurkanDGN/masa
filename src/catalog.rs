@@ -1,4 +1,3 @@
-//! Skills and MCP servers, listed only when an agent looks for them.
 use crate::mcp::Tool;
 use crate::store::write_json;
 use crate::texts::{to_model, to_user};
@@ -63,11 +62,10 @@ impl Catalog {
         }
     }
 
-    /// They are known here from now on even when the file cannot be written, as in Gemini's sandbox.
     pub fn save_tools(&mut self, server: &str, tools: Vec<Tool>) -> Result<()> {
         self.tools.insert(server.into(), tools.clone());
         let path = self.root.join("araclar.json");
-        // Several doors learn tools at once; each adds to what the others have written.
+        // Several processes update this file; merge before writing.
         let lock = path.with_extension("lock");
         let lock = fs::File::options().create(true).append(true).open(&lock);
         let lock = lock.with_context(|| to_user::not_written(&path))?;
@@ -80,7 +78,6 @@ impl Catalog {
         write_json(&path, &self.tools)
     }
 
-    /// One short line per match, best first.
     pub fn search(&self, query: &str) -> String {
         let words: Vec<String> = fold(query).split_whitespace().map(String::from).collect();
         let score = |name: &str, description: &str| {
@@ -163,7 +160,6 @@ fn clip(text: &str) -> String {
     }
 }
 
-/// Lower case without Turkish marks, so "sifre" finds "Şifre".
 pub fn fold(text: &str) -> String {
     text.chars()
         .flat_map(char::to_lowercase)
@@ -203,7 +199,7 @@ mod tests {
         let mut catalog = Catalog::load(dir.path());
         let tool = Tool {
             name: "is_ac".into(),
-            description: "Yeni iş açar".into(),
+            description: "Yeni sohbet açar".into(),
             ..Default::default()
         };
         catalog.save_tools("jira", vec![tool]).unwrap();

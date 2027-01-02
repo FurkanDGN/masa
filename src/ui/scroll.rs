@@ -4,11 +4,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// A pause this long ends a scroll that does not say where it starts, like a mouse wheel's.
+/// Mouse wheels send no start or end event.
 const PAUSE: Duration = Duration::from_millis(250);
 
 thread_local! {
-    /// What the scroll under way moves: a box by its id, or the page.
     static HELD: RefCell<Option<(Option<ElementId>, Instant)>> = const { RefCell::new(None) };
 }
 
@@ -24,15 +23,12 @@ fn vertical(event: &ScrollEvent, window: &Window) -> Pixels {
     }
 }
 
-/// The page around the boxes tells that it is the one that moves.
 pub(super) fn page_scrolls(event: &ScrollEvent, window: &Window) {
     if vertical(event, window) != px(0.) {
         hold(None);
     }
 }
 
-/// A box that scrolls inside a page that scrolls. Only one of them moves:
-/// the one the scroll began on, until it ends.
 #[derive(IntoElement)]
 pub(super) struct InnerScroll {
     id: ElementId,
@@ -41,7 +37,7 @@ pub(super) struct InnerScroll {
     body: Div,
 }
 
-pub(super) fn inner_scroll(id: impl Into<ElementId>, body: Div) -> InnerScroll {
+pub(super) fn scroll_box(id: impl Into<ElementId>, body: Div) -> InnerScroll {
     InnerScroll {
         id: id.into(),
         handle: None,
@@ -50,11 +46,10 @@ pub(super) fn inner_scroll(id: impl Into<ElementId>, body: Div) -> InnerScroll {
     }
 }
 
-/// How far text melts into the ground where a box goes on out of sight.
 const FADE: Pixels = px(36.);
 
-fn melt(handle: ScrollHandle, ground: Hsla, radius: Pixels) -> impl IntoElement {
-    // Drawn after the box, when it is known how much of it is out of sight.
+fn paint_fade(handle: ScrollHandle, ground: Hsla, radius: Pixels) -> impl IntoElement {
+    // Scroll offsets are known only after the box is laid out.
     let paint = move |bounds: Bounds<Pixels>, _: (), window: &mut Window, _: &mut App| {
         let above = -handle.offset().y;
         let below = handle.max_offset().y - above;
@@ -100,7 +95,6 @@ fn melt(handle: ScrollHandle, ground: Hsla, radius: Pixels) -> impl IntoElement 
 }
 
 impl InnerScroll {
-    /// Its ground, and how round its corners are.
     pub fn on(mut self, ground: Hsla, radius: Pixels) -> Self {
         self.ground = Some((ground, radius));
         self
@@ -122,7 +116,7 @@ impl RenderOnce for InnerScroll {
         let (id, view) = (self.id.clone(), window.current_view());
         let melt = self
             .ground
-            .map(|(ground, radius)| melt(handle.clone(), ground, radius));
+            .map(|(ground, radius)| paint_fade(handle.clone(), ground, radius));
         let body = self
             .body
             .id(self.id)
@@ -178,7 +172,7 @@ mod tests {
                 .track_scroll(&self.page)
                 .on_scroll(|event, window, _| page_scrolls(event, window))
                 .child(block(50.))
-                .child(inner_scroll("inner", inner.child(block(300.))).track(&self.inner))
+                .child(scroll_box("inner", inner.child(block(300.))).track(&self.inner))
                 .child(block(2000.))
         }
     }

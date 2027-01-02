@@ -1,7 +1,6 @@
 import ActivityKit
 import AppIntents
 
-/// What Masa shows in the menu bar. Every word comes from Masa (`src/island.rs`).
 struct MasaAttributes: ActivityAttributes {
     struct ContentState: Codable, Hashable {
         struct Row: Codable, Hashable {
@@ -18,7 +17,7 @@ struct MasaAttributes: ActivityAttributes {
     }
 }
 
-/// A press in the menu bar. It runs inside Masa, not in the extension that draws it.
+/// Runs in the app process, not in the extension.
 struct Press: LiveActivityIntent {
     static let title: LocalizedStringResource = "Kapsül düğmesi"
     static let isDiscoverable = false

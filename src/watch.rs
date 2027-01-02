@@ -1,4 +1,3 @@
-//! What Masa waits for after an agent has finished: it looks, and wakes the agent up.
 use crate::agents::{Group, search_path};
 use crate::model::{Provider, now_millis};
 use crate::texts::to_model;
@@ -14,14 +13,10 @@ use tokio::process::Command;
 
 const LOOK: Duration = Duration::from_secs(2 * 60);
 const WORK: Duration = Duration::from_secs(2 * 60 * 60);
-/// Milliseconds after a limit starts over; and until the next try when it should have already.
 const LIMIT_SLACK: u64 = 5 * 1000;
 const LIMIT_RETRY: u64 = 5 * 60 * 1000;
-/// Longest output, in characters, an agent wakes up with.
 const OUTPUT: usize = 6000;
 
-/// With a command and a pace it looks until the command succeeds; with only a command it runs
-/// once in the background; with only a time it wakes the agent then.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Watch {
     pub id: String,
@@ -30,25 +25,22 @@ pub struct Watch {
     pub reason: String,
     pub folder: PathBuf,
     pub command: Option<String>,
-    /// Seconds between two looks.
+    /// Seconds.
     pub every: Option<u64>,
-    /// Local time of day, like 09:00.
+    /// Local time, HH:MM.
     pub at: Option<String>,
     pub repeat: bool,
     pub due: u64,
-    /// Not set by the agent: it was cut short by a limit and goes on at `due`.
     #[serde(default)]
     pub limit: bool,
-    /// The background command has been started.
     #[serde(default)]
     pub started: bool,
-    /// What to wake the agent with, once there is something.
     #[serde(default)]
     pub found: Option<String>,
 }
 
 impl Watch {
-    /// `resets` is in seconds since 1970.
+    /// `resets` is a Unix timestamp in seconds.
     pub fn for_limit(job: &str, agent: Provider, reason: &str, resets: u64) -> Self {
         let now = now_millis();
         let due = match resets.saturating_mul(1000) {
@@ -76,7 +68,6 @@ impl Watch {
         self.command.is_some() && self.every.is_none() && self.at.is_none()
     }
 
-    /// Checks what the agent asked for and sets the first time.
     pub fn plan(&mut self) -> Result<()> {
         let least = match (&self.command, self.repeat) {
             (Some(_), _) => 30,
@@ -107,7 +98,6 @@ impl Watch {
         shell(command, &self.folder, limit).await
     }
 
-    /// Takes in one look. The watch either has something now or waits for its next time.
     pub fn looked(&mut self, code: i32, output: String) {
         if self.is_background() {
             self.found = Some(to_model::background_done(code, &output));
@@ -118,7 +108,6 @@ impl Watch {
         }
     }
 
-    /// After the agent has been told. False when the watch is over.
     pub fn goes_on(&mut self) -> bool {
         self.found = None;
         self.due = self.next().unwrap_or(u64::MAX);
@@ -137,7 +126,6 @@ impl Watch {
         Ok(fs::rename(temp, file)?)
     }
 
-    /// Someone may have ended the watch meanwhile; then it stays ended.
     pub fn update(&self, root: &Path) -> Result<()> {
         match self.file(root).exists() {
             true => self.add(root),
@@ -171,7 +159,7 @@ pub fn end(root: &Path, id: &str) {
     }
 }
 
-/// Exit code and output; a command that takes too long ends with 124.
+/// Returns exit code and output; 124 on timeout.
 pub async fn shell(command: &str, folder: &Path, limit: Duration) -> (i32, String) {
     let child = crate::start(
         Command::new("/bin/zsh")
@@ -211,7 +199,6 @@ fn ends(text: &str) -> String {
     format!("{head}\n[…]\n{tail}")
 }
 
-/// The next moment, in seconds since 1970, when the local clock shows `at`.
 fn next_at(at: &str, now: u64) -> Option<u64> {
     let (hour, minute) = at.split_once(':')?;
     let (hour, minute) = (hour.parse::<u8>().ok()?, minute.parse::<u8>().ok()?);

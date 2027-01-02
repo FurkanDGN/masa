@@ -1,4 +1,4 @@
-//! The user's own guard, the same program Claude Code asks before a command. It may say no.
+//! Runs the user's PreToolUse hook (Claude Code format) before a command.
 use crate::agents::search_path;
 use serde_json::{Value, json};
 use std::{
@@ -7,7 +7,6 @@ use std::{
     process::{Command, Stdio},
 };
 
-/// Why the guard stops the command; None when it may run or there is no guard.
 pub fn stops(root: &Path, command: &str) -> Option<String> {
     let guard = root.join("bekci");
     if !guard.exists() {

@@ -1,4 +1,3 @@
-//! Plays a figure: keeps its step and time, and paints it.
 use crate::figure::{self, Art, Form, Line, Rgba, Scene, Shape, Spec};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use std::{
@@ -10,11 +9,9 @@ use std::{
 };
 
 const MOVE: f32 = 0.6;
-/// How long arrows keep running after the user steps by hand.
 const FLOW: Duration = Duration::from_secs(6);
 const SPEED: f32 = 110.;
 
-/// The one figure that plays by itself; the others wait for it.
 pub type Floor = Rc<Cell<Option<EntityId>>>;
 
 pub struct Show {
@@ -22,7 +19,6 @@ pub struct Show {
     pub at: usize,
     pub playing: bool,
     before: Option<usize>,
-    /// It has not had its turn to play yet.
     waiting: bool,
     seen: bool,
     since: Option<Instant>,
@@ -37,7 +33,7 @@ pub struct Show {
 
 impl Drop for Show {
     fn drop(&mut self) {
-        self.leave_floor();
+        self.release_playback();
     }
 }
 
@@ -69,7 +65,7 @@ impl Show {
         !self.playing && self.at + 1 == self.steps()
     }
 
-    fn leave_floor(&mut self) {
+    fn release_playback(&mut self) {
         if self.floor.get() == Some(self.id) {
             self.floor.set(None);
         }
@@ -85,7 +81,6 @@ impl Show {
         cx.notify();
     }
 
-    /// The user takes over, so it stops playing by itself.
     pub fn go_to(&mut self, step: usize, cx: &mut Context<Self>) {
         self.pause(cx);
         self.go(step, cx);
@@ -93,14 +88,13 @@ impl Show {
 
     pub fn pause(&mut self, cx: &mut Context<Self>) {
         (self.playing, self.waiting, self.clock) = (false, false, None);
-        self.leave_floor();
+        self.release_playback();
         cx.notify();
     }
 
-    /// Its question left the screen; it goes on when the user is back.
     pub fn put_off(&mut self) {
         (self.playing, self.waiting, self.clock) = (false, true, None);
-        self.leave_floor();
+        self.release_playback();
     }
 
     pub fn play_or_pause(&mut self, cx: &mut Context<Self>) {
@@ -128,9 +122,8 @@ impl Show {
         let another = self.floor.get() != Some(self.id);
         if self.at + 1 >= self.steps() || another || !self.seen {
             self.playing = false;
-            // Out of sight: it goes on when the user comes back to it.
             self.waiting = !self.seen && !another && self.at + 1 < self.steps();
-            self.leave_floor();
+            self.release_playback();
             cx.notify();
             return;
         }
@@ -172,7 +165,6 @@ impl Show {
         Some(scene)
     }
 
-    /// Shapes as they stand now, how far the arrows have run, and whether anything still moves.
     fn now(&self, scene: &Scene, cx: &App) -> (Vec<Shape>, Option<f32>, bool) {
         let end = &scene.steps[self.at];
         let now = cx.background_executor().now();
@@ -191,7 +183,6 @@ impl Show {
     }
 }
 
-/// What the agent drew, as pixels: by name, width and how visible it is.
 #[derive(Clone, Default)]
 struct Pictures(Rc<RefCell<Drawn>>);
 
@@ -290,7 +281,7 @@ fn shape(text: &str, size: f32, bold: bool, ink: Rgba, window: &Window) -> Shape
         .shape_line(text, px(size), &[run], None)
 }
 
-/// The moving part of a figure. `whole` fills the space it is given.
+/// `whole` fills the available space.
 pub fn paper(show: &Entity<Show>, whole: bool, window: &Window, cx: &mut App) -> impl IntoElement {
     let height = show.update(cx, |show, _| {
         let width = show.width;
@@ -411,7 +402,6 @@ fn paint(
         _ => w.min(h) / 2.,
     };
     if shape.fill[3] > 0. || shape.border[3] > 0. {
-        // Whatever runs behind a dimmed box must not show through it.
         if shape.fill[3] == 1. && shape.alpha < 1. {
             let hidden = (shape.alpha / figure::DIM).min(1.);
             let under = fill(around, color(figure::PAPER, hidden));

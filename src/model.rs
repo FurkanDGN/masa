@@ -28,7 +28,6 @@ impl Provider {
         }
     }
 
-    /// File name of the program that answers for this provider.
     pub fn program(self) -> &'static str {
         match self {
             Provider::Claude => "claude",
@@ -47,11 +46,9 @@ pub enum AnswerStatus {
     Stopped,
 }
 
-/// One step of a drawing.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Picture {
     pub file: PathBuf,
-    /// Width over height.
     pub ratio: f32,
     #[serde(default)]
     pub caption: String,
@@ -63,7 +60,6 @@ pub struct Drawing {
     pub pictures: Vec<Picture>,
 }
 
-/// What kind of thing an agent did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Tool {
@@ -78,37 +74,29 @@ pub enum Tool {
     Other,
 }
 
-/// Something that happened in the middle of an answer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Step {
-    /// How much of the answer was written by then, in bytes.
     pub at: usize,
-    /// `None` when the user said something.
     #[serde(default)]
     pub tool: Option<Tool>,
-    /// The short text: a file, what a command is for, or the user's words.
     pub what: String,
-    /// All of it: the whole command or input.
     #[serde(default)]
     pub detail: String,
     #[serde(default)]
     pub output: String,
     #[serde(default)]
     pub failed: bool,
-    /// The agent went on without waiting for it.
     #[serde(default)]
     pub behind: bool,
     #[serde(skip)]
     pub id: String,
     #[serde(skip)]
     pub running: bool,
-    /// Counted once, when first shown.
     #[serde(skip)]
     pub lines: OnceLock<Option<Lines>>,
 }
 
 impl Step {
-    /// How much of a file it wrote, if that is known.
     pub fn lines(&self) -> Option<Lines> {
         let count = || (self.tool == Some(Tool::Write)).then(|| shown::lines(&self.detail));
         *self.lines.get_or_init(|| count().flatten())
@@ -129,8 +117,6 @@ impl Step {
         }
     }
 
-    /// Whether `detail` is for a shell. A watch and a call to a server share `Tool::Other`, but
-    /// the call has its name in the first line and its input below.
     pub fn is_command(&self) -> bool {
         match self.tool {
             Some(Tool::Run) => true,
@@ -154,18 +140,14 @@ pub struct Answer {
     pub error: Option<String>,
     #[serde(default)]
     pub saved: bool,
-    /// Another agent of the same question may change things, this one only reads.
     #[serde(default)]
     pub reads: bool,
-    /// It looks for mistakes in the answer of the one that did the changes.
     #[serde(default)]
     pub checks: bool,
     #[serde(default)]
     pub drawings: Vec<Drawing>,
-    /// The key or button that stopped it.
     #[serde(default)]
     pub stopped_by: Option<String>,
-    /// What the agent did and what the user said while it worked.
     #[serde(default)]
     pub steps: Vec<Step>,
 }
@@ -187,12 +169,10 @@ impl Answer {
         }
     }
 
-    /// The text with its figures told in words.
     pub fn words(&self) -> String {
         crate::figure::plain_text(&self.text)
     }
 
-    /// The answer with what the user said in between, for an agent that was not there.
     pub fn story(&self) -> String {
         let mut story = String::new();
         let mut from = 0;
@@ -205,12 +185,10 @@ impl Answer {
         story + &self.text[from..]
     }
 
-    /// A command still runs that the agent does not wait for.
     pub fn works_behind(&self) -> bool {
         self.steps.iter().any(|s| s.behind && s.running)
     }
 
-    /// All an agent that was not there has to know: the words, what was done and how it ended.
     pub fn told(&self) -> String {
         let done: Vec<_> = self.steps.iter().filter(|s| s.tool.is_some()).collect();
         let skipped = done.len().saturating_sub(STEPS_TOLD);
@@ -238,7 +216,6 @@ impl Answer {
         text
     }
 
-    /// Why it ends in the middle, for an agent that would take it for its own doing.
     pub fn cut_short(&self) -> &'static str {
         match (self.status, &self.stopped_by) {
             (AnswerStatus::Stopped, Some(_)) => to_model::USER_STOPPED,
@@ -247,13 +224,11 @@ impl Answer {
         }
     }
 
-    /// Finished one way or another, with something to show for it.
     fn has_happened(&self) -> bool {
         let empty = self.text.trim().is_empty() && self.steps.is_empty();
         self.status != AnswerStatus::Running && !empty
     }
 
-    /// A check that never began, because there was no finished answer to look at.
     pub fn has_not_begun(&self) -> bool {
         let empty = self.text.is_empty() && self.steps.iter().all(|step| step.tool.is_none());
         self.checks && empty && self.status == AnswerStatus::Stopped && self.stopped_by.is_none()
@@ -274,7 +249,6 @@ pub struct Note {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Turn {
     pub prompt: String,
-    /// What the user picked, when the prompt itself was written for the agent.
     #[serde(default)]
     pub label: Option<String>,
     #[serde(default)]
@@ -282,11 +256,9 @@ pub struct Turn {
     pub answers: Vec<Answer>,
 }
 
-/// An agent's own copy of the conversation, continued instead of sent again.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Session {
     pub id: String,
-    /// How many turns this session already knows.
     pub turns: usize,
 }
 
@@ -294,34 +266,27 @@ pub struct Session {
 pub struct Job {
     pub id: String,
     pub title: String,
-    /// The title says what the job is about, not only how it began.
     #[serde(default)]
     pub named: bool,
     pub updated_at: u64,
     #[serde(default)]
     pub unread: bool,
-    /// Text typed for this job but not sent yet.
     #[serde(default)]
     pub draft: String,
-    /// Said while an answer was coming, not read by an agent yet.
     #[serde(default)]
     pub queue: Vec<String>,
-    /// What the user did on the screen that the agent has not been told.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub untold: Vec<String>,
     #[serde(default)]
     pub turns: Vec<Turn>,
     #[serde(default)]
     pub sessions: BTreeMap<Provider, Session>,
-    /// Folder the agents may change; `None` is Masa's own work folder.
     #[serde(default)]
     pub folder: Option<PathBuf>,
-    /// Only the title is loaded; the turns are still in the archive.
     #[serde(default)]
     pub archived: bool,
     #[serde(default)]
     pub trashed_at: Option<u64>,
-    /// An agent is waiting for permission.
     #[serde(skip)]
     pub asking: bool,
 }
@@ -343,7 +308,6 @@ pub fn now_millis() -> u64 {
 const DAY: u64 = 24 * 60 * 60 * 1000;
 const TRASH_DAYS: u64 = 30;
 
-/// Longest history, in bytes, given to an agent that joins late. The newest part stays.
 const HISTORY: usize = 40_000;
 const STEPS_TOLD: usize = 20;
 const STEP_TOLD: usize = 160;
@@ -368,7 +332,6 @@ pub fn title_from(prompt: &str) -> String {
 }
 
 impl Turn {
-    /// The short text for the screen.
     pub fn heading(&self) -> &str {
         match &self.label {
             Some(label) => label,
@@ -401,7 +364,6 @@ impl Job {
         }
     }
 
-    /// The title, with the end that did not fit into it when it came from the first words.
     pub fn whole_title(&self) -> String {
         let line = self.turns.first().map(|turn| first_line(&turn.prompt));
         let line = line.unwrap_or_else(|| first_line(&self.draft));
@@ -411,12 +373,10 @@ impl Job {
         }
     }
 
-    /// A thought put aside: nothing has been asked yet.
     pub fn is_parked(&self) -> bool {
         self.turns.is_empty() && !self.archived
     }
 
-    /// Days before a trashed job is deleted for good.
     pub fn days_left(&self) -> Option<u64> {
         let gone = now_millis().saturating_sub(self.trashed_at?) / DAY;
         Some(TRASH_DAYS.saturating_sub(gone))
@@ -453,7 +413,6 @@ impl Job {
         })
     }
 
-    /// The answer being written now.
     pub fn working(&self) -> Option<&Answer> {
         let answers = self.turns.last()?.answers.iter();
         answers
@@ -461,7 +420,6 @@ impl Job {
             .find(|a| a.status == AnswerStatus::Running)
     }
 
-    /// What the user can answer the agent with.
     pub fn choices(&self) -> Vec<String> {
         let answers = self.turns.last().into_iter().flat_map(|t| &t.answers);
         let mut asked = answers.filter(|a| a.status == AnswerStatus::Done);
@@ -470,14 +428,12 @@ impl Job {
             .unwrap_or_default()
     }
 
-    /// What the user added, from this turn on.
     pub fn files(&self, from: usize) -> Vec<PathBuf> {
         let turns = self.turns.iter().skip(from);
         turns.flat_map(|t| attach::split(&t.prompt).1).collect()
     }
 
-    /// What the others said to the last question, for one that goes on with its own answer.
-    pub fn beside(&self, provider: Provider) -> String {
+    pub fn other_answers(&self, provider: Provider) -> String {
         let answers = self.turns.last().into_iter().flat_map(|t| &t.answers);
         let others = answers.filter(|a| a.provider != provider && a.has_happened());
         others
@@ -485,7 +441,6 @@ impl Job {
             .collect()
     }
 
-    /// What this provider has not seen yet: the question, and what the others said meanwhile.
     pub fn news(&self, provider: Provider) -> String {
         let known = self.sessions.get(&provider).map_or(0, |s| s.turns);
         let last = self.turns.len().saturating_sub(1);
@@ -633,8 +588,8 @@ mod tests {
         assert!(news.contains("- cargo test (hata verdi)"));
         assert!(news.contains("bağlantı koptu"));
         job.turns.pop();
-        assert!(job.beside(Provider::Gemini).contains("Bakıyorum."));
-        assert!(job.beside(Provider::Claude).is_empty());
+        assert!(job.other_answers(Provider::Gemini).contains("Bakıyorum."));
+        assert!(job.other_answers(Provider::Claude).is_empty());
     }
 
     #[test]

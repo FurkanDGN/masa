@@ -1,4 +1,3 @@
-//! A small MCP client: one connection per use.
 use crate::texts::to_model;
 use crate::{agents::search_path, catalog::Server};
 use anyhow::{Context, Result, anyhow, bail};
@@ -11,7 +10,7 @@ use tokio::{
 };
 
 const PROTOCOL: &str = "2025-06-18";
-/// Some servers turn away programs that do not say who they are.
+/// Some servers reject requests without a User-Agent.
 pub const NAME: &str = concat!("masa/", env!("CARGO_PKG_VERSION"));
 const START: Duration = Duration::from_secs(60);
 const CALL: Duration = Duration::from_secs(600);
@@ -23,7 +22,6 @@ pub struct Tool {
     pub description: String,
     #[serde(rename = "inputSchema")]
     pub input: Value,
-    /// The server itself says this only reads.
     pub read_only: bool,
 }
 
@@ -43,7 +41,6 @@ pub struct Connection {
     server: Server,
     link: Link,
     next_id: u64,
-    /// False from the moment something is asked until its answer has come.
     sound: bool,
 }
 
@@ -99,12 +96,10 @@ impl Connection {
         matches!(self.link, Link::Http { .. })
     }
 
-    /// Tokens end while the connection stays open.
     pub fn sign(&mut self, token: &str) {
         self.server.sign(token);
     }
 
-    /// Whether it can be used again. A server that answered with an error still can.
     pub fn is_sound(&self) -> bool {
         self.sound
     }
@@ -179,7 +174,6 @@ impl Connection {
         bail!(to_model::SERVER_CLOSED)
     }
 
-    /// HTTP replies come back at once; a process answers later on its own output.
     async fn send(&mut self, message: &Value) -> Result<Option<Value>> {
         match &mut self.link {
             Link::Process { stdin, .. } => {
@@ -226,7 +220,7 @@ impl Connection {
     }
 }
 
-/// Plain JSON body, or the matching message inside an event stream.
+/// The body is plain JSON or an SSE stream.
 fn find_reply(body: &[u8], id: &Value) -> Option<Value> {
     if let Ok(value) = serde_json::from_slice::<Value>(body) {
         return Some(value);

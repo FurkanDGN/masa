@@ -1,5 +1,4 @@
-//! Explanations an agent writes into its answer as a ```cizim block, laid out into shapes that
-//! move from step to step.
+//! Parses ```cizim blocks and lays them out.
 use crate::icons;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
@@ -15,21 +14,16 @@ const NAME: f32 = 14.;
 const SMALL: f32 = 12.;
 
 pub type Rgba = [f32; 4];
-/// Width of a text at a size, bold or not.
 pub type Measure<'a> = &'a dyn Fn(&str, f32, bool) -> f32;
 
-/// A piece of an answer.
 #[derive(Debug, PartialEq)]
 pub enum Part<'a> {
     Text(&'a str),
     Figure(&'a str),
-    /// What the user can answer with, a line each.
     Choices(&'a str),
-    /// The agent is still writing this one.
     Unfinished,
 }
 
-/// Cuts an answer at its figures. While it is `growing`, half a fence is held back.
 pub fn split(text: &str, growing: bool) -> Vec<Part<'_>> {
     let mut parts = Vec::new();
     let (mut start, mut at, mut inside) = (0, 0, None);
@@ -71,7 +65,6 @@ pub fn split(text: &str, growing: bool) -> Vec<Part<'_>> {
     parts
 }
 
-/// The choices an answer ends with; anything written after them has settled the matter.
 pub fn choices(text: &str) -> Vec<String> {
     if !text.contains(CHOICES) {
         return Vec::new();
@@ -88,7 +81,6 @@ pub fn choice_lines(lines: &str) -> Vec<String> {
     lines.map(String::from).collect()
 }
 
-/// The answer as words only, for the clipboard and the notes.
 pub fn plain_text(text: &str) -> String {
     let parts = split(text, false).into_iter().map(|part| match part {
         Part::Text(text) => text.trim().to_string(),
@@ -165,7 +157,6 @@ enum Kind {
     Zaman,
 }
 
-/// What the agent wrote.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Spec {
     tur: Kind,
@@ -187,7 +178,6 @@ pub struct Spec {
     etiketler: Vec<Value>,
     #[serde(default)]
     seriler: Vec<Series>,
-    /// The agent's own SVG drawings, used by name.
     #[serde(default)]
     cizimler: BTreeMap<String, String>,
     #[serde(default)]
@@ -239,7 +229,6 @@ impl Spec {
         lines.join("\n")
     }
 
-    /// The items with every change up to this step.
     fn items(&self, step: usize) -> Vec<Item> {
         let read = |raw: &Value| {
             let mut raw = raw.clone();
@@ -276,8 +265,6 @@ impl Spec {
             .collect()
     }
 
-    /// One arrow for each pair. A pair written more than once says its next label each time it is
-    /// lit.
     fn arrows_at(&self, step: usize) -> Vec<(String, String, String)> {
         let mut labels: Vec<((String, String), Vec<String>)> = Vec::new();
         for (from, to, label) in self.arrows() {
@@ -296,7 +283,6 @@ impl Spec {
         labels.into_iter().map(one).collect()
     }
 
-    /// `None` while nothing is singled out.
     fn lit(&self, step: usize) -> Option<Lit> {
         let yak = &self.adimlar.get(step)?.yak;
         (!yak.is_empty()).then(|| Lit::new(yak))
@@ -335,7 +321,6 @@ impl Lit {
     }
 }
 
-/// Names and numbers, written as a list of pairs or as an object.
 fn pairs(value: &Value) -> Vec<(String, f64)> {
     match value {
         Value::Array(list) => list
@@ -352,22 +337,17 @@ fn pairs(value: &Value) -> Vec<(String, f64)> {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Form {
-    /// Corner radius.
     Box(f32),
     Oval,
     Text,
-    /// Four points of a curve; true draws a head on its end.
     Curve(bool),
 }
 
-/// A symbol, a logo or something the agent drew.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Art {
     pub key: String,
     pub svg: String,
-    /// Width over height.
     pub ratio: f32,
-    /// Painted in this color; without one it keeps its own.
     pub ink: Option<Rgba>,
 }
 
@@ -377,7 +357,7 @@ impl Art {
     fn own(name: &str, svg: &str) -> Option<Self> {
         let svg = svg.trim();
         let small = svg.to_lowercase();
-        // Pictures from files or the network stay out.
+        // Do not load external images.
         let foreign = ["image", "<!"].iter().any(|word| small.contains(word));
         if svg.len() > LARGEST || !small.starts_with("<svg") || foreign {
             return None;
@@ -423,7 +403,6 @@ pub struct Line {
     pub size: f32,
     pub bold: bool,
     pub color: Rgba,
-    /// Stands in place of the text, `size` wide.
     pub art: Option<Arc<Art>>,
 }
 
@@ -440,14 +419,12 @@ impl Line {
 pub struct Shape {
     pub id: String,
     pub form: Form,
-    /// Left, top, width and height; for a curve its four points.
     pub at: [f32; 8],
     pub fill: Rgba,
     pub border: Rgba,
     pub lines: Vec<Line>,
     pub centered: bool,
     pub alpha: f32,
-    /// Something travels along this curve.
     pub flows: bool,
 }
 
@@ -474,7 +451,6 @@ impl Shape {
         }
     }
 
-    /// Where a curve is after `t` of its way.
     pub fn along(&self, t: f32) -> (f32, f32) {
         let (a, b, c, d) = (
             (1. - t).powi(3),
@@ -489,7 +465,6 @@ impl Shape {
         )
     }
 
-    /// The box around everything this shape paints.
     pub fn bounds(&self) -> [f32; 4] {
         match self.form {
             Form::Curve(_) => {
@@ -508,12 +483,10 @@ impl Shape {
 
 pub struct Scene {
     pub height: f32,
-    /// Where everything comes from the first time it is shown.
     pub intro: Vec<Shape>,
     pub steps: Vec<Vec<Shape>>,
 }
 
-/// Everything on its way from one step to the next.
 pub fn between(from: &[Shape], to: &[Shape], t: f32) -> Vec<Shape> {
     let old: HashMap<&str, &Shape> = from.iter().map(|s| (s.id.as_str(), s)).collect();
     let new: BTreeSet<&str> = to.iter().map(|s| s.id.as_str()).collect();
@@ -549,7 +522,6 @@ const FAINT: Rgba = [0.62, 0.65, 0.71, 1.];
 const QUIET: Rgba = [0.38, 0.41, 0.48, 1.];
 pub const DIM: f32 = 0.42;
 
-/// Fill and border of a named color.
 fn tone(name: &str) -> (Rgba, Rgba) {
     let (fill, border) = match name {
         "mavi" => ([0.12, 0.20, 0.33], [0.36, 0.62, 1.]),
@@ -583,7 +555,6 @@ fn tall(lines: &[Line]) -> f32 {
     lines.iter().map(Line::tall).sum()
 }
 
-/// Breaks at spaces, and inside a word only when it is wider than the room.
 fn wrap(text: &str, size: f32, bold: bool, room: f32, measure: Measure) -> Vec<String> {
     let mut lines = vec![String::new()];
     for word in text.split_whitespace() {
@@ -695,14 +666,12 @@ impl Spec {
         }))
     }
 
-    /// The drawing, logo or emoji of an item, `size` high.
     fn symbol(&self, item: &Item, size: f32, room: f32) -> Option<Line> {
         if let Some(art) = self.art(item) {
             let mut symbol = line("", (size * art.ratio).min(room), false, INK);
             symbol.art = Some(art);
             return Some(symbol);
         }
-        // A name nobody knows is left out, an emoji is written.
         let name = item.simge.trim();
         let emoji = !name.is_empty() && !name.chars().any(char::is_alphabetic);
         emoji.then(|| line(name, size * 0.85, false, INK))
@@ -746,7 +715,6 @@ impl Spec {
         }
     }
 
-    /// Boxes that find their own places from the arrows between them.
     fn flow(&self, width: f32, measure: Measure) -> Vec<Vec<Shape>> {
         let items: Vec<Vec<Item>> = (0..self.steps()).map(|step| self.items(step)).collect();
         let first = &items[0];
@@ -863,7 +831,7 @@ impl Spec {
         frames.collect()
     }
 
-    /// Everything stands where the agent put it, on a sheet of 100 by 56.
+    /// Coordinates are on a 100 x 56 sheet.
     fn stage(&self, width: f32, measure: Measure) -> Vec<Vec<Shape>> {
         let unit = (width - 2. * PAD) / 100.;
         let frame = |step: usize| {
@@ -883,7 +851,6 @@ impl Spec {
                 };
                 let room = room.max(24.);
                 let words = Self::words(item, room, measure);
-                // The symbol takes the room the words leave.
                 let left = h - margin - tall(&words) - 4.;
                 let size = match self.art(item) {
                     Some(art) if h > 0. => left.min(room / art.ratio),
@@ -926,7 +893,6 @@ impl Spec {
                     measure,
                 );
             }
-            // What covers the whole sheet is the ground the arrows run on.
             let mut ground = 0;
             for (item, (lines, at)) in items.iter().zip(placed) {
                 let mut shape = Self::paint_node(item, lines, at, lit.as_ref());
@@ -1248,7 +1214,6 @@ impl Spec {
     }
 }
 
-/// How far each box is from the start; arrows that turn back do not count.
 fn layers(count: usize, links: &[(usize, usize)]) -> Vec<usize> {
     fn visit(at: usize, links: &[(usize, usize)], seen: &mut [u8], back: &mut BTreeSet<usize>) {
         seen[at] = 1;
@@ -1283,7 +1248,6 @@ fn layers(count: usize, links: &[(usize, usize)]) -> Vec<usize> {
     layer
 }
 
-/// Puts boxes near what points at them, and members of a group next to each other.
 fn tidy(rows: &mut [Vec<usize>], links: &[(usize, usize)], items: &[Item]) {
     let mut place: HashMap<usize, f32> = HashMap::new();
     for row in rows {
@@ -1312,7 +1276,6 @@ fn tidy(rows: &mut [Vec<usize>], links: &[(usize, usize)], items: &[Item]) {
     }
 }
 
-/// A frame around every group that no outsider stands in.
 fn groups(items: &[Item], at: &[[f32; 4]]) -> Vec<Shape> {
     let names: BTreeSet<&str> = items.iter().map(|i| i.grup.as_str()).collect();
     let mut shapes = Vec::new();
@@ -1349,7 +1312,6 @@ fn groups(items: &[Item], at: &[[f32; 4]]) -> Vec<Shape> {
     shapes
 }
 
-/// From the edge of one box to the edge of the other, on the line between their middles.
 fn straight(a: [f32; 4], b: [f32; 4]) -> [f32; 8] {
     let middle = |r: [f32; 4]| (r[0] + r[2] / 2., r[1] + r[3] / 2.);
     let ((ax, ay), (bx, by)) = (middle(a), middle(b));
@@ -1376,7 +1338,6 @@ fn straight(a: [f32; 4], b: [f32; 4]) -> [f32; 8] {
     })
 }
 
-/// The way from box `a` to box `b`; around the others when it is not the next one.
 fn route(
     at: &[[f32; 4]],
     (a, b): (usize, usize),
@@ -1384,7 +1345,7 @@ fn route(
     next: bool,
     twin: bool,
 ) -> [f32; 8] {
-    // Worked out as if the flow went to the right; a downward one is turned over.
+    // Computed left to right; vertical flows are transposed.
     let turn = |r: [f32; 4]| match across {
         true => r,
         false => [r[1], r[0], r[3], r[2]],
@@ -1409,7 +1370,6 @@ fn route(
         let third = (y2 - y1) / 3.;
         [x, y1, x, y1 + third, x, y2 - third, x, y2]
     } else {
-        // Forward over the top, back under the bottom.
         let forward = from[0] < to[0];
         let (left, right) = (from[0].min(to[0]), (from[0] + from[2]).max(to[0] + to[2]));
         let passed = at.iter().map(|r| turn(*r));
@@ -1520,7 +1480,6 @@ mod tests {
         assert_eq!(growing, [Part::Text("a\n"), Part::Unfinished]);
     }
 
-    /// Every example the agents are given is drawn whole at every width.
     #[test]
     fn the_guides_examples_fit_wide_and_narrow() {
         let guide = crate::texts::to_model::DRAWING_GUIDE;
