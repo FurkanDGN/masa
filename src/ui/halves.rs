@@ -13,6 +13,8 @@ use std::mem::swap;
 
 /// Narrower than this, things are stacked instead of side by side.
 pub(super) const NARROW: f32 = 640.;
+/// The width of the button that splits the window.
+pub(super) const SPLIT: f32 = 72.;
 
 /// The half that is not in use. The one in use lives in the workspace itself; the two trade
 /// places when the user turns to the other one, and for a moment while it is drawn.
@@ -368,19 +370,29 @@ impl Workspace {
         )
     }
 
-    pub(super) fn close_half_button(
-        &self,
-        cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement + use<>> {
-        self.is_split().then(|| {
-            let close = Button::new("close-half")
-                .ghost()
-                .small()
-                .icon(Lucide::X)
-                .tooltip(to_user::CLOSE_HALF)
-                .on_click(cx.listener(|this, _, window, cx| this.close_half(window, cx)));
-            div().debug_selector(|| "close-half".into()).child(close)
-        })
+    pub(super) fn split_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let split = Button::new("split")
+            .ghost()
+            .small()
+            .w(px(SPLIT))
+            .icon(Lucide::Columns2)
+            .label(to_user::SPLIT_SHORT)
+            .tooltip(to_user::SPLIT)
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_split(window, cx)));
+        div().debug_selector(|| "split".into()).child(split)
+    }
+
+    pub(super) fn close_half_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let side = usize::from(self.right);
+        let close = Button::new("close-half")
+            .ghost()
+            .small()
+            .icon(Lucide::X)
+            .tooltip(to_user::CLOSE_HALF)
+            .on_click(cx.listener(|this, _, window, cx| this.close_half(window, cx)));
+        div()
+            .debug_selector(move || format!("close-half-{side}"))
+            .child(close)
     }
 
     /// The home of a half without the helper.

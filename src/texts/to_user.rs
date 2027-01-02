@@ -77,9 +77,7 @@ pub const SHORTCUTS: [(&str, &[(&str, &str)]); 4] = [
 
 pub const NEW_JOB: &str = "Yeni sohbet";
 pub const SPLIT_SHORT: &str = "Böl";
-pub const SPLIT: &str = "Ekranı ikiye böl";
-pub const UNSPLIT_SHORT: &str = "Birleştir";
-pub const UNSPLIT: &str = "Tek ekrana dön";
+pub const SPLIT: &str = "Ekranı ikiye böl (⌘E)";
 pub const CLOSE_HALF: &str = "Bu yarıyı kapat";
 pub const NEW_JOB_HERE: &str = "Yeni sohbet  ⌘N";
 pub const FIND_JOB: &str = "Başlıklarda ve mesajlarda ara";
