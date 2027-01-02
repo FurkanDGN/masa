@@ -73,6 +73,7 @@ pub enum Tool {
     Open,
     Use,
     Board,
+    Think,
     Other,
 }
 
@@ -191,8 +192,48 @@ impl Answer {
 
     /// What it asks after its last step, as the questions before that are answered.
     pub fn asked(&self) -> Vec<Asked> {
-        let from = self.steps.iter().map(|step| step.at).max().unwrap_or(0);
-        crate::figure::asked(&self.text[self.text.floor_char_boundary(from)..])
+        crate::figure::asked(self.last_words())
+    }
+
+    /// What it wrote after its last step.
+    pub fn last_words(&self) -> &str {
+        let steps = self.steps.iter().filter(|s| s.tool != Some(Tool::Think));
+        let from = steps.map(|step| step.at).max().unwrap_or(0);
+        &self.text[self.text.floor_char_boundary(from)..]
+    }
+
+    pub fn think(&mut self, more: &str) {
+        let at = self.text.len();
+        let last = self.steps.last_mut().filter(|s| s.at == at && s.running);
+        match last.filter(|s| s.tool == Some(Tool::Think)) {
+            Some(step) => step.detail.push_str(more),
+            None => self.steps.push(Step {
+                tool: Some(Tool::Think),
+                detail: more.trim_start().into(),
+                running: true,
+                ..Step::said(at, String::new())
+            }),
+        }
+    }
+
+    pub fn end_thought(&mut self) {
+        let last = self.steps.last_mut();
+        if let Some(step) = last.filter(|s| s.running && s.tool == Some(Tool::Think)) {
+            step.detail.truncate(step.detail.trim_end().len());
+            step.running = false;
+        }
+    }
+
+    /// Adds a step, or completes the one that was shown while its call was being written.
+    pub fn take_step(&mut self, step: Step) {
+        let mut steps = self.steps.iter_mut().rev();
+        match steps.find(|s| s.running && !s.id.is_empty() && s.id == step.id) {
+            Some(known) => {
+                let (at, output) = (known.at, std::mem::take(&mut known.output));
+                *known = Step { at, output, ..step };
+            }
+            None => self.steps.push(step),
+        }
     }
 
     pub fn story(&self) -> String {
@@ -212,7 +253,8 @@ impl Answer {
     }
 
     pub fn told(&self) -> String {
-        let done: Vec<_> = self.steps.iter().filter(|s| s.tool.is_some()).collect();
+        let done = |s: &&Step| s.tool.is_some_and(|tool| tool != Tool::Think);
+        let done: Vec<_> = self.steps.iter().filter(done).collect();
         let skipped = done.len().saturating_sub(STEPS_TOLD);
         let lines = done[skipped..].iter().map(|step| {
             let whole = match step.detail.is_empty() {

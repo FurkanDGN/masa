@@ -42,6 +42,14 @@ const DOOR_TIMEOUT_SECS: u64 = 24 * 60 * 60;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     Text(String),
+    Thought(String),
+    /// A tool call that is still being written; the whole one follows as `Step`.
+    Draft {
+        id: String,
+        tool: Tool,
+        what: String,
+        detail: String,
+    },
     Step {
         id: String,
         tool: Tool,
@@ -304,6 +312,7 @@ fi
                 // Otherwise Claude prompts on stdin and the command hangs.
                 "network": { "allowedDomains": permits.sites(), "strictAllowlist": true },
             },
+            "showThinkingSummaries": true,
         });
         let mut command = Command::new(program);
         command
@@ -370,6 +379,8 @@ fi
             ),
             "approval_policy=\"never\"".into(),
             "project_doc_max_bytes=0".into(),
+            "model_reasoning_summary=\"detailed\"".into(),
+            "hide_agent_reasoning=false".into(),
             format!("developer_instructions={}", json!(request.system)),
             format!("mcp_servers.masa.command={}", json!(self.door)),
             "mcp_servers.masa.args=[\"kapi\"]".into(),
@@ -754,6 +765,7 @@ pub struct Reader {
     provider: Provider,
     wrote: bool,
     step: Option<i64>,
+    draft: Option<Draft>,
     asked: bool,
     tasks: HashMap<String, String>,
     behind: HashSet<String>,
@@ -769,6 +781,7 @@ impl Reader {
             provider,
             wrote: false,
             step: None,
+            draft: None,
             asked: false,
             tasks: HashMap::new(),
             behind: HashSet::new(),
@@ -868,10 +881,24 @@ impl Reader {
             }
             Some("stream_event") if line["parent_tool_use_id"].is_null() => {
                 let event = &line["event"];
-                if event["type"] == "content_block_start"
-                    && event["content_block"]["type"] == "text"
-                {
-                    self.step = None;
+                let (block, delta) = (&event["content_block"], &event["delta"]);
+                match (event["type"].as_str(), block["type"].as_str()) {
+                    (Some("content_block_start"), Some("text")) => self.step = None,
+                    (Some("content_block_start"), Some("tool_use")) => {
+                        let draft = Draft::new(block);
+                        let begun = draft.event(&json!({}));
+                        self.draft = Some(draft);
+                        return vec![begun];
+                    }
+                    (Some("content_block_stop"), _) => self.draft = None,
+                    _ => {}
+                }
+                if let Some(more) = delta["partial_json"].as_str() {
+                    let draft = self.draft.as_mut();
+                    return draft.and_then(|d| d.grow(more)).into_iter().collect();
+                }
+                if let Some(thought) = delta["thinking"].as_str().filter(|t| !t.is_empty()) {
+                    return vec![Event::Thought(thought.into())];
                 }
                 let text = event["delta"]["text"].as_str().unwrap_or_default();
                 let first = !text.is_empty() && self.step.replace(0).is_none();
@@ -945,11 +972,36 @@ impl Reader {
 
     fn codex(&mut self, line: &Value) -> Vec<Event> {
         let item = &line["item"];
+        let output = |id| Event::Output {
+            id,
+            text: String::new(),
+            failed: item["status"] == "failed",
+        };
         let id = item["id"].as_str().unwrap_or_default();
         match (line["type"].as_str(), item["type"].as_str()) {
             (Some("thread.started"), _) => session(&line["thread_id"]),
             (Some("item.completed"), Some("agent_message")) => {
                 self.text(item["text"].as_str().unwrap_or_default(), true)
+            }
+            (Some("item.completed"), Some("reasoning")) => match item["text"].as_str() {
+                Some(text) => vec![Event::Thought(format!("{text}\n\n"))],
+                None => vec![],
+            },
+            (Some("item.started"), Some("web_search")) => {
+                vec![step(id, "WebSearch", item)]
+            }
+            (Some("item.completed"), Some("web_search")) => {
+                vec![step(id, "WebSearch", item), output(id.into())]
+            }
+            (Some(at @ ("item.started" | "item.completed")), Some("file_change")) => {
+                let changes = item["changes"].as_array().into_iter().flatten();
+                let changes = changes.enumerate().flat_map(|(ix, change)| {
+                    let id = format!("{id}-{ix}");
+                    let change = step(&id, "Edit", &json!({ "file_path": change["path"] }));
+                    let done = (at == "item.completed").then(|| output(id));
+                    std::iter::once(change).chain(done)
+                });
+                changes.collect()
             }
             (Some("item.started"), Some("command_execution")) => {
                 let command = item["command"].as_str().unwrap_or_default();
@@ -1054,6 +1106,90 @@ fn masa_program(program: Option<PathBuf>) -> PathBuf {
     program.filter(is_masa).unwrap_or_else(|| "masa".into())
 }
 
+struct Draft {
+    id: String,
+    tool: String,
+    input: String,
+    told: usize,
+}
+
+impl Draft {
+    fn new(block: &Value) -> Self {
+        let text = |name: &str| block[name].as_str().unwrap_or_default().to_string();
+        Self {
+            id: text("id"),
+            tool: text("name"),
+            input: String::new(),
+            told: 0,
+        }
+    }
+
+    fn event(&self, input: &Value) -> Event {
+        let Event::Step {
+            tool, what, detail, ..
+        } = step(&self.id, &self.tool, input)
+        else {
+            unreachable!("step makes steps");
+        };
+        let named = self.tool.rsplit("__").next().unwrap_or_default();
+        let what = match to_user::begun(named) {
+            Some(begun) => begun.into(),
+            None if what == named => String::new(),
+            None => what,
+        };
+        Event::Draft {
+            id: self.id.clone(),
+            tool,
+            what,
+            detail,
+        }
+    }
+
+    /// Reading the whole input for every few letters would be slow for a long file.
+    fn grow(&mut self, more: &str) -> Option<Event> {
+        self.input.push_str(more);
+        if self.input.len() < self.told + 16 + self.told / 40 {
+            return None;
+        }
+        let input = serde_json::from_str(&closed(&self.input)).ok()?;
+        self.told = self.input.len();
+        Some(self.event(&input))
+    }
+}
+
+/// Completes JSON that was cut off inside a text value.
+fn closed(json: &str) -> String {
+    let (mut ends, mut quoted, mut escaped) = (Vec::new(), false, false);
+    let mut safe = 0;
+    for (at, letter) in json.char_indices() {
+        match letter {
+            _ if escaped => escaped = false,
+            '\\' if quoted => {
+                escaped = true;
+                safe = at;
+            }
+            '"' => quoted = !quoted,
+            _ if quoted => {}
+            '{' => ends.push('}'),
+            '[' => ends.push(']'),
+            '}' | ']' => {
+                ends.pop();
+            }
+            _ => {}
+        }
+    }
+    let broken = escaped || (quoted && json[safe..].starts_with("\\u") && json.len() < safe + 6);
+    let mut whole = match broken {
+        true => json[..safe].to_string(),
+        false => json.to_string(),
+    };
+    if quoted {
+        whole.push('"');
+    }
+    whole.extend(ends.into_iter().rev());
+    whole
+}
+
 pub(crate) fn step(id: &str, tool: &str, input: &Value) -> Event {
     let text = |name: &str| input[name].as_str().unwrap_or_default().trim();
     let file = |name: &str| {
@@ -1130,7 +1266,7 @@ pub(crate) fn step(id: &str, tool: &str, input: &Value) -> Event {
         }
         _ => (Tool::Use, named.replace('_', " "), format!("{input:#}")),
     };
-    let what = match what.is_empty() && kind != Tool::Board {
+    let what = match what.is_empty() && !matches!(kind, Tool::Board | Tool::Web) {
         true => named.into(),
         false => what,
     };

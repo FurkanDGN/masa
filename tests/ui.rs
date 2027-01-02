@@ -2423,3 +2423,57 @@ fn a_half_closes_and_changes_its_area(cx: &mut TestAppContext) {
         assert_eq!(w.composer().read(cx).value().as_ref(), "hâlâ yazılıyor");
     });
 }
+
+#[gpui_kit::test]
+fn thinking_and_a_call_show_while_they_are_written(cx: &mut TestAppContext) {
+    const CLAUDE: &str = r#"read -r question
+part() { echo "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_$1\",$2}}"; }
+part delta '"delta":{"type":"thinking_delta","thinking":"Önce dosyaya "}'
+part delta '"delta":{"type":"thinking_delta","thinking":"bakayım."}'
+part start '"content_block":{"type":"tool_use","id":"w","name":"Write","input":{}}'
+part delta '"delta":{"type":"input_json_delta","partial_json":"{\"file_path\": \"/a/b.txt\", \"content\": \"bir"}'
+while [ ! -e "$(dirname "$0")/devam" ]; do sleep 0.05; done
+echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"w","name":"Write","input":{"file_path":"/a/b.txt","content":"bir iki"}}]}}'
+echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"w","content":"ok"}]}}'
+echo '{"type":"result","subtype":"success","result":"bitti"}'"#;
+    let (world, workspace, cx) = open(cx, CLAUDE, &[Provider::Claude]);
+    workspace.update(cx, |w, cx| {
+        assert!(w.send("yaz".into(), vec![Provider::Claude], cx))
+    });
+    let steps = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        workspace.read_with(cx, |w, _| w.jobs()[0].turns[0].answers[0].steps.clone())
+    };
+    let started = std::time::Instant::now();
+    while steps(cx).last().is_none_or(|step| step.what.is_empty()) {
+        assert!(started.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let half = steps(cx);
+    assert_eq!(half.len(), 2);
+    assert_eq!(half[0].detail, "Önce dosyaya bakayım.");
+    assert!(!half[0].running);
+    assert_eq!((half[1].what.as_str(), half[1].running), ("b.txt", true));
+    assert!(cx.debug_bounds("thought").is_some());
+    fs::write(world.store.root().join("devam"), "").unwrap();
+    settle(&workspace, cx);
+    let whole = steps(cx);
+    assert_eq!(whole.len(), 2);
+    assert_eq!(whole[1].detail, "/a/b.txt\n\nbir iki");
+    assert!(!whole[1].running);
+}
+
+#[gpui_kit::test]
+fn the_limits_open_from_the_ring_and_close_with_escape(cx: &mut TestAppContext) {
+    let (_world, workspace, cx) = open(cx, ANSWERS, &[Provider::Claude]);
+    cx.update(|_, cx| ui::bind_keys(cx));
+    cx.run_until_parked();
+    let ring = cx.debug_bounds("limits").unwrap().center();
+    cx.simulate_click(ring, Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("limits-menu").is_some());
+    cx.simulate_keystrokes("escape");
+    workspace.read_with(cx, |w, _| assert_eq!(w.menu(), None));
+    cx.simulate_keystrokes("cmd-shift-l");
+    workspace.read_with(cx, |w, _| assert_eq!(w.menu(), Some(ui::Menu::Limits)));
+}
