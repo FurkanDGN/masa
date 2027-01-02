@@ -11,7 +11,7 @@ use masa::{
     agents::Agents,
     approval::{self, Question},
     model::{AnswerStatus, Provider, Waiting},
-    store::Store,
+    store::{Store, Way},
     ui::{self, Backend, Workspace},
     watch::{self, Watch},
 };
@@ -73,7 +73,7 @@ fn open<'a>(
 }
 
 fn settle(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
-    // macOS looks at a program it has not met before for seconds.
+    // The first launch of a new binary is delayed by a macOS security check.
     for _ in 0..2000 {
         cx.run_until_parked();
         if workspace.read_with(cx, |w, _| w.jobs().iter().all(|j| !j.is_running())) {
@@ -92,7 +92,6 @@ const ASKS: &str = r#"cat > /dev/null
 echo '{"type":"thread.started","thread_id":"t1"}'
 echo '{"type":"item.completed","item":{"type":"agent_message","text":"Alayım mı?\\n```secenek\\nEvet al\\nHayır\\n```"}}'
 echo '{"type":"turn.completed"}'"#;
-/// Gemini keeps its input open, so that it can be spoken to while it works.
 const TALKS: &str = r#"case "$*" in *acp*) ;; *) cat > /dev/null
 echo '{"type":"thread.started","thread_id":"t1"}'
 echo '{"type":"turn.completed"}'; exit;; esac
@@ -191,7 +190,7 @@ fn a_parked_thought_leaves_the_current_job_alone(cx: &mut TestAppContext) {
     });
     settle(&workspace, cx);
     cx.simulate_input("sütü unutma");
-    cx.update(|window, cx| workspace.update(cx, |w, cx| w.park(window, cx)));
+    cx.update(|window, cx| workspace.update(cx, |w, cx| w.defer_message(window, cx)));
     let parked = workspace.read_with(cx, |w, cx| {
         assert_eq!(w.composer().read(cx).value().as_ref(), "");
         let parked = w.jobs().iter().find(|j| j.is_parked()).unwrap();
@@ -357,7 +356,6 @@ fn going_on_with_a_job_takes_its_question_away(cx: &mut TestAppContext) {
         assert_eq!(w.follow_mut().current().unwrap().text, "Devam mı?");
     });
     std::thread::sleep(Duration::from_millis(5));
-    // Choosing takes away only the chosen question.
     cx.update(|window, cx| workspace.update(cx, |w, cx| w.choose(0, window, cx)));
     settle(&workspace, cx);
     workspace.update(cx, |w, cx| {
@@ -397,7 +395,6 @@ fn pictures_and_files_go_with_the_message(cx: &mut TestAppContext) {
         w.take_in(&[root.join("yok.png")], cx);
         assert!(w.notice().unwrap().contains("eklenemedi"));
     });
-    // The draft keeps them while another job is open.
     cx.simulate_input("buna bak");
     cx.update(|window, cx| workspace.update(cx, |w, cx| w.select(None, window, cx)));
     cx.simulate_keystrokes("enter");
@@ -693,7 +690,7 @@ read -r question; echo "$question" > "$here/denetim"; echo '{"id":10,"result":{"
 
     workspace.update(cx, |w, cx| {
         w.settings.targets = both.to_vec();
-        w.let_others_check(false, cx);
+        w.choose_way(Way::Apart, cx);
         assert!(w.send("ayrı".into(), w.settings.targets.clone(), cx))
     });
     settle(&workspace, cx);
@@ -701,7 +698,7 @@ read -r question; echo "$question" > "$here/denetim"; echo '{"id":10,"result":{"
     assert!(asked.contains("aynı anda yanıtlıyorsun"), "{asked}");
 
     workspace.update(cx, |w, cx| {
-        w.let_do(Provider::Gemini, cx);
+        w.set_worker(Provider::Gemini, cx);
         assert_eq!(w.settings.targets, [Provider::Gemini, Provider::Chatgpt]);
     });
 }
@@ -717,10 +714,10 @@ fn nothing_moves_under_the_pointer_when_agents_are_picked(cx: &mut TestAppContex
     let before = places(cx);
     for step in 0..5 {
         workspace.update(cx, |w, cx| match step {
-            0 => w.toggle_target(Provider::Gemini, cx),
-            1 => w.let_do(Provider::Gemini, cx),
-            2 => w.let_others_check(false, cx),
-            3 => w.toggle_target(Provider::Chatgpt, cx),
+            0 => w.choose_way(Way::Checked, cx),
+            1 => w.set_worker(Provider::Gemini, cx),
+            2 => w.choose_way(Way::Apart, cx),
+            3 => w.toggle_target(Provider::Claude, cx),
             _ => assert!(w.send("soru".into(), vec![Provider::Chatgpt], cx)),
         });
         let now = places(cx);
@@ -728,7 +725,17 @@ fn nothing_moves_under_the_pointer_when_agents_are_picked(cx: &mut TestAppContex
             assert_eq!((old.origin.x, old.size), (new.origin.x, new.size), "{step}");
         }
     }
-    workspace.update(cx, |w, cx| w.stop("Esc", cx));
+    workspace.update(cx, |w, cx| {
+        w.stop("Esc", cx);
+        w.choose_way(Way::Alone, cx);
+        assert_eq!(w.settings.targets.len(), 1);
+        w.toggle_target(Provider::Claude, cx);
+        assert_eq!(
+            w.settings.targets,
+            [Provider::Claude],
+            "tek ajanken yerine geçer"
+        );
+    });
 }
 
 #[gpui_kit::test]
@@ -970,7 +977,7 @@ fn a_watch_wakes_the_agent_in_its_own_job(cx: &mut TestAppContext) {
         let turns = &w.jobs()[0].turns;
         assert_eq!(turns.len(), 1);
         let answer = &turns[0].answers[0];
-        assert_eq!(answer.steps[0].what, "Beklenen oldu: mail bekliyorum");
+        assert_eq!(answer.steps[0].what, "Gerçekleşti: mail bekliyorum");
         assert_eq!(answer.steps[0].output, "yeni mail");
         assert_eq!(answer.text, "merhaba\n\nmerhaba");
     });
@@ -1156,7 +1163,6 @@ fn another_agent_takes_over_only_when_picked_in_this_job(cx: &mut TestAppContext
     });
 }
 
-/// Two figures with words around them, sent in pieces.
 const EXPLAINS: &str = r#"cat > /dev/null
 echo '{"type":"thread.started","thread_id":"t1"}'
 echo '{"type":"item.completed","item":{"type":"agent_message","text":"bak\\n```cizim\\n{\"tur\":\"akis\",\"parcalar\":[{\"id\":\"a\"},{\"id\":\"b\"}],\"oklar\":[[\"a\",\"b\"]],\"adimlar\":[{\"anlat\":\"bir\"},{\"anlat\":\"iki\"},{\"anlat\":\"son\"}]}\\n```\\nsonra"}}'
@@ -1186,14 +1192,12 @@ fn a_figure_plays_once_and_then_follows_the_keys(cx: &mut TestAppContext) {
     assert_eq!(staged(cx), Some(2));
     cx.simulate_keystrokes("left");
     assert_eq!(staged(cx), Some(1));
-    // Past its end comes the answer's next figure, which has a single step.
     cx.simulate_keystrokes("right right");
     assert_eq!(staged(cx), Some(0));
     cx.simulate_keystrokes("left escape");
     assert_eq!((shown(cx), staged(cx)), (Some(2), None));
     cx.simulate_keystrokes("left");
     assert_eq!(shown(cx), Some(1));
-    // With text in the box the arrows move the caret instead.
     cx.simulate_input("evam");
     cx.simulate_keystrokes("left left left left");
     cx.simulate_input("d");
@@ -1240,6 +1244,10 @@ fn escape_closes_the_search_first_and_then_stops(cx: &mut TestAppContext) {
     let status = |cx: &mut VisualTestContext| {
         workspace.read_with(cx, |w, _| w.jobs()[0].turns[0].answers[0].status)
     };
+    cx.simulate_keystrokes("cmd-,");
+    assert!(workspace.read_with(cx, |w, _| w.settings_are_open()));
+    cx.simulate_keystrokes("escape");
+    assert!(!workspace.read_with(cx, |w, _| w.settings_are_open()));
     cx.simulate_keystrokes("cmd-f");
     cx.simulate_keystrokes("escape");
     cx.simulate_keystrokes("escape");
@@ -1319,7 +1327,7 @@ fn keys_step_through_the_jobs_unless_typing(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn command_arrows_step_through_the_questions_unless_typing(cx: &mut TestAppContext) {
     let (_world, workspace, cx) = open(cx, ANSWERS, &[Provider::Chatgpt]);
-    // After the kit's own keys, as in the app, so that these win.
+    // Same binding order as in the app.
     cx.update(|_, cx| ui::bind_keys(cx));
     for prompt in ["ilk", "ikinci"] {
         workspace.update(cx, |w, cx| {
@@ -1340,12 +1348,11 @@ fn command_arrows_step_through_the_questions_unless_typing(cx: &mut TestAppConte
     workspace.read_with(cx, |w, cx| assert_eq!(w.composer().read(cx).value(), "abc"));
 }
 
-/// Two parked jobs in two folders: `web` is the first project, `api` the second.
 fn two_projects(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
     for folder in ["/yok/is/api", "/yok/is/web"] {
         workspace.update(cx, |w, cx| w.set_folder(folder.into(), cx));
         cx.simulate_input("fikir");
-        workspace.update_in(cx, |w, window, cx| w.park(window, cx));
+        workspace.update_in(cx, |w, window, cx| w.defer_message(window, cx));
     }
 }
 
@@ -1405,7 +1412,7 @@ fn the_mouse_drags_jobs_projects_and_onto_areas(cx: &mut TestAppContext) {
     let (_world, workspace, cx) = open(cx, ANSWERS, &[]);
     cx.update(|_, cx| ui::bind_keys(cx));
     two_projects(&workspace, cx);
-    let row = |n: usize| point(px(100.), px(136. + 32. * n as f32));
+    let row = |n: usize| point(px(100.), px(166. + 32. * n as f32));
     let drag = |cx: &mut VisualTestContext, from: Point<Pixels>, to: Point<Pixels>| {
         cx.simulate_mouse_move(from, None, Modifiers::none());
         cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
@@ -1417,7 +1424,6 @@ fn the_mouse_drags_jobs_projects_and_onto_areas(cx: &mut TestAppContext) {
         }
         cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
     };
-    // Only the mouse keeps the rail open here.
     for _ in 0..3 {
         cx.simulate_mouse_move(row(0) - point(px(80.), px(0.)), None, Modifiers::none());
         cx.executor().advance_clock(Duration::from_millis(250));
@@ -1455,7 +1461,7 @@ fn the_mouse_drags_jobs_projects_and_onto_areas(cx: &mut TestAppContext) {
         projects.iter().map(|p| p.name.clone()).collect::<Vec<_>>()
     });
     assert_eq!(names, ["api", "web"]);
-    drag(cx, row(0), point(px(80.), px(98.)));
+    drag(cx, row(0), point(px(80.), px(123.)));
     assert_eq!(place(&workspace, 0, cx), ["Kişisel", "api"]);
 }
 
@@ -1464,7 +1470,7 @@ fn a_right_click_throws_a_job_away(cx: &mut TestAppContext) {
     let (_world, workspace, cx) = open(cx, ANSWERS, &[]);
     cx.update(|_, cx| ui::bind_keys(cx));
     two_projects(&workspace, cx);
-    let row = |x: f32, n: usize| point(px(x), px(136. + 32. * n as f32));
+    let row = |x: f32, n: usize| point(px(x), px(166. + 32. * n as f32));
     let glide = |cx: &mut VisualTestContext, to: Point<Pixels>| {
         for _ in 0..3 {
             cx.simulate_mouse_move(to, None, Modifiers::none());
@@ -1489,8 +1495,10 @@ fn a_right_click_throws_a_job_away(cx: &mut TestAppContext) {
     cx.simulate_click(row(100., 2), Modifiers::none());
     right_click(cx, row(100., 1));
     cx.simulate_keystrokes("escape");
-    assert_eq!(thrown(cx), 0);
-    // The menu reaches past the list here.
+    for _ in 0..2 {
+        cx.simulate_click(row(130., 1) + point(px(0.), px(20.)), Modifiers::none());
+    }
+    assert_eq!(thrown(cx), 0, "Esc menüyü kapatır");
     right_click(cx, row(240., 1));
     let item = row(240., 1) + point(px(50.), px(20.));
     glide(cx, item);
@@ -1498,8 +1506,7 @@ fn a_right_click_throws_a_job_away(cx: &mut TestAppContext) {
     assert_eq!(thrown(cx), 1);
     glide(cx, row(20., 0));
     right_click(cx, row(100., 0));
-    cx.simulate_click(row(130., 0) + point(px(0.), px(46.)), Modifiers::none());
-    // The first item gives it another name, the second takes it away.
+    cx.simulate_click(row(130., 0) + point(px(0.), px(98.)), Modifiers::none());
     let projects = |cx: &mut VisualTestContext| {
         workspace.read_with(cx, |w, _| w.shelf().current().projects.len())
     };
@@ -1557,16 +1564,12 @@ fn pinning_and_sorting_decide_what_comes_first(cx: &mut TestAppContext) {
         workspace.update_in(cx, |w, window, cx| w.select(None, window, cx));
         title
     };
-    // web is open and holds ceviz, armut; api is open and holds elma.
     cx.simulate_keystrokes("cmd-l right down down down right escape");
     assert_eq!(first("cmd-l down", cx), "ceviz");
-    // By hand: armut goes above ceviz and stays there.
     cx.simulate_keystrokes("cmd-l down down alt-up escape");
     assert_eq!(first("cmd-l down", cx), "armut");
-    // By name api comes before web.
     cx.simulate_keystrokes("cmd-l cmd-shift-s cmd-shift-s escape");
     assert_eq!(first("cmd-l down", cx), "elma");
-    // A pinned project goes above the others, a pinned job above everything.
     cx.simulate_keystrokes("cmd-l down down cmd-p escape");
     assert_eq!(first("cmd-l down", cx), "armut");
     cx.simulate_keystrokes("cmd-l down down cmd-p escape");
@@ -1629,7 +1632,6 @@ fn an_answer_that_went_on_before_the_notes_came_starts_once(cx: &mut TestAppCont
     let side = tempfile::tempdir().unwrap();
     let started = side.path().join("baslayan");
     let came = side.path().join("notlar");
-    // The one that only looks for a title does not count.
     let script = format!(
         "case $PWD in */takip) exit;; esac\necho x >> '{}'\nexec sleep 30",
         started.display()
@@ -1760,7 +1762,7 @@ echo '{"type":"result","subtype":"success"}'"#;
         let answer = &turns[0].answers[0];
         assert_eq!((turns.len(), answer.status), (1, AnswerStatus::Done));
         assert_eq!(answer.text, "bitti");
-        assert_eq!(answer.steps[0].what, "Limit açıldı, sürdürüyor");
+        assert_eq!(answer.steps[0].what, "Limit yenilendi, devam ediyor");
     });
     let heard = fs::read_to_string(root.join("duydu")).unwrap();
     assert!(heard.contains("--resume s1") && heard.contains("yarıda kalmıştın"));
@@ -1794,13 +1796,13 @@ fn a_name_that_does_not_fit_shows_whole_under_the_pointer(cx: &mut TestAppContex
             }
             cx.debug_bounds("whole-name").is_some()
         };
-        rest(cx, point(px(20.), px(136.)));
-        let rows = (0..6).map(|n| point(px(100.), px(136. + 32. * n as f32)));
+        rest(cx, point(px(20.), px(166.)));
+        let rows = (0..6).map(|n| point(px(100.), px(166. + 32. * n as f32)));
         rows.filter(|at| rest(cx, *at)).count()
     };
     assert_eq!(shown(cx), 0, "sığan isim kutu açmaz");
     cx.simulate_input("Menü sayfasının önbelleğini sunucuya taşı ve fiyatları temizle");
-    workspace.update_in(cx, |w, window, cx| w.park(window, cx));
-    cx.simulate_click(point(px(100.), px(136.)), Modifiers::none());
+    workspace.update_in(cx, |w, window, cx| w.defer_message(window, cx));
+    cx.simulate_click(point(px(100.), px(166.)), Modifiers::none());
     assert_eq!(shown(cx), 1, "yalnız sığmayan ismin tamamı görünür");
 }

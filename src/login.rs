@@ -1,4 +1,4 @@
-//! OAuth sign-in for remote MCP servers, kept fresh for every agent.
+//! OAuth for remote MCP servers.
 use crate::model::now_millis;
 use crate::texts::{to_model, to_user};
 use anyhow::{Context, Result, bail};
@@ -65,7 +65,7 @@ pub fn all(root: &Path) -> BTreeMap<String, Login> {
     serde_json::from_slice(&data).unwrap_or_default()
 }
 
-/// Agents run side by side, so only one of them may use up a refresh token.
+/// Refresh tokens are single use; agents run in parallel.
 async fn lock(root: &Path) -> Result<File> {
     let file = File::create(root.join("girisler.lock"))?;
     tokio::task::spawn_blocking(move || file.lock().map(|()| file))
@@ -88,7 +88,6 @@ fn save(root: &Path, name: &str, login: Login) -> Result<()> {
     Ok(())
 }
 
-/// A working token, or `None` when the server was never signed in to.
 pub async fn token(root: &Path, name: &str) -> Result<Option<String>> {
     match all(root).remove(name) {
         None => return Ok(None),
@@ -120,7 +119,6 @@ pub async fn token(root: &Path, name: &str) -> Result<Option<String>> {
     Ok(Some(access))
 }
 
-/// Opens the server's own sign-in page and waits for the browser to come back.
 pub async fn sign_in(
     root: &Path,
     name: &str,
@@ -221,7 +219,7 @@ fn client() -> Result<Client> {
     Ok(client.timeout(Duration::from_secs(30)).build()?)
 }
 
-/// Well-known documents live at the root, with the original path behind them if there is one.
+/// Well-known paths are at the root, followed by the original path.
 async fn metadata(client: &Client, about: &Url, kind: &str) -> Option<Value> {
     let path = about.path().trim_end_matches('/');
     for path in [path, ""] {
@@ -252,7 +250,7 @@ async fn post_form(client: &Client, url: &str, fields: &[(&str, &str)]) -> Resul
     Ok(reply.json().await?)
 }
 
-/// A browser may open connections it says nothing on, so none of them holds up the others.
+/// Browsers may open idle connections; each is handled separately.
 async fn wait_for_code(listener: &TcpListener, state: &str) -> Result<String> {
     let mut visits = tokio::task::JoinSet::new();
     loop {
@@ -265,7 +263,6 @@ async fn wait_for_code(listener: &TcpListener, state: &str) -> Result<String> {
     }
 }
 
-/// None when the visit was not the return from the sign in.
 async fn read_code(mut stream: TcpStream, state: String) -> Option<Result<String>> {
     let mut data = vec![0; 8192];
     let mut length = 0;
@@ -315,7 +312,6 @@ mod tests {
         );
     }
 
-    /// Discovery, registration, the browser's return, then a refresh: all against a local server.
     #[tokio::test]
     async fn signs_in_and_keeps_the_token_fresh() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

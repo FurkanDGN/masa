@@ -1,4 +1,3 @@
-//! The list of areas, projects and jobs in the rail, and moving through it with the keyboard.
 use super::*;
 use crate::{
     catalog::fold,
@@ -6,10 +5,8 @@ use crate::{
     texts::to_user,
 };
 
-/// How many jobs of a project show until the rest is asked for.
 const SHOWN: usize = 8;
 
-/// The area on screen: pinned jobs, then every project with the rest of its jobs.
 struct Listing<'a> {
     pinned: Vec<&'a Job>,
     projects: Vec<(&'a Project, Vec<&'a Job>)>,
@@ -29,27 +26,21 @@ impl Listing<'_> {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Row {
-    /// Says that the jobs below it are the pinned ones.
     Pins,
-    /// Between the pinned jobs and the projects.
     Line,
     Project(String),
     Job(String),
-    /// The end of a project with more jobs than fit: how many are left out, none when all are here.
     Rest(String, usize),
     NewProject,
-    /// Offered while the area on screen is empty.
     DropArea,
 }
 
 impl Row {
-    /// The keyboard goes past what cannot be used.
     fn is_usable(&self) -> bool {
         !matches!(self, Row::Pins | Row::Line)
     }
 }
 
-/// What is being named in place.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Naming {
     Area(String),
@@ -68,7 +59,6 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Gives a new or restored job its place in the list.
     pub(super) fn settle(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Some(job) = self.jobs.iter().find(|j| j.id == id) {
             self.shelf.folder_changed(job);
@@ -76,8 +66,7 @@ impl Workspace {
         }
     }
 
-    /// Puts a new job where it was started; otherwise its folder decides.
-    pub(super) fn place_new(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(super) fn add_to_shelf(&mut self, id: &str, cx: &mut Context<Self>) {
         self.settle(id, cx);
         let started_in = self.new_in.clone().filter(|_| self.selected.is_none());
         if let Some(project) = started_in.filter(|p| self.project_of(id).as_ref() != Some(p)) {
@@ -86,7 +75,6 @@ impl Workspace {
         }
     }
 
-    /// An empty desk whose first question starts a job in this project.
     pub(super) fn new_job_in(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(project) = self.shelf.project(id) else {
             return;
@@ -114,7 +102,6 @@ impl Workspace {
         self.show_trash || !self.search.read(cx).value().trim().is_empty()
     }
 
-    /// `open` is the wide rail; the closed one has no jobs, the pill tells what is going on.
     pub(super) fn rows(&self, open: bool, cx: &App) -> Vec<Row> {
         let query = self.search.read(cx).value();
         let filtered = open && self.is_filtered(cx);
@@ -220,7 +207,6 @@ impl Workspace {
         Some(self.shelf.areas[a].projects[p].id.clone())
     }
 
-    /// Turns the list to where the job is.
     pub(super) fn show_place(&mut self, job: &str, cx: &mut Context<Self>) {
         let Some(project) = self.project_of(job) else {
             return;
@@ -252,7 +238,6 @@ impl Workspace {
         self.show_area(next as usize, cx);
     }
 
-    /// Opens the list for the keyboard, or closes it.
     pub(super) fn toggle_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.navigating {
             self.close_list(window, cx);
@@ -273,12 +258,12 @@ impl Workspace {
 
     pub(super) fn close_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.navigating = false;
+        self.show_trash = false;
         self.held = None;
         self.rest(window, cx);
         cx.notify();
     }
 
-    /// Hands the keyboard back to the text box, or to the desk while the box is covered.
     fn rest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings_page.is_some() || self.question().is_some() {
             self.desk_focus.focus(window, cx);
@@ -313,7 +298,6 @@ impl Workspace {
         if self.rail_focus.is_focused(window) {
             self.move_cursor(1, cx);
         } else {
-            // From the search box into what it found.
             self.cursor = None;
             self.enter_list(window, cx);
         }
@@ -358,7 +342,6 @@ impl Workspace {
             false => self.whole.remove(&id),
         };
         if let Some(at) = at.filter(|_| matches!(self.cursor, Some(Row::Rest(..)))) {
-            // The first of those that came, or the last that stayed.
             let rows = self.rows(true, cx);
             self.put_cursor(rows.get(at.min(rows.len() - 1)).cloned(), cx);
         }
@@ -401,8 +384,7 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Puts down what ⌘X picked up, where the cursor is.
-    pub(super) fn put_down(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn drop_held(&mut self, cx: &mut Context<Self>) {
         if self.is_filtered(cx) {
             return;
         }
@@ -412,7 +394,6 @@ impl Workspace {
         self.drop_on(held, self.cursor.clone(), cx);
     }
 
-    /// `onto` is a row on screen; without one the end of the area.
     pub(super) fn drop_on(&mut self, held: Row, onto: Option<Row>, cx: &mut Context<Self>) {
         if onto.as_ref() == Some(&held) {
             return;
@@ -486,8 +467,7 @@ impl Workspace {
         }
     }
 
-    /// Moves the row one place. A job at the edge of its project goes on to the next one.
-    pub(super) fn nudge(&mut self, by: isize, cx: &mut Context<Self>) {
+    pub(super) fn move_row(&mut self, by: isize, cx: &mut Context<Self>) {
         if self.is_filtered(cx) {
             return;
         }
@@ -553,12 +533,16 @@ impl Workspace {
     }
 
     pub(super) fn next_sort(&mut self, cx: &mut Context<Self>) {
-        self.shelf.sort = self.shelf.sort.next();
+        self.sort_by(self.shelf.sort.next(), cx);
+    }
+
+    pub(super) fn sort_by(&mut self, sort: Sort, cx: &mut Context<Self>) {
+        self.shelf.sort = sort;
         self.save_shelf(cx);
         self.put_cursor(self.cursor.clone(), cx);
     }
 
-    pub(super) fn nudge_area(&mut self, by: isize, cx: &mut Context<Self>) {
+    pub(super) fn move_area_by(&mut self, by: isize, cx: &mut Context<Self>) {
         let (area, areas) = (self.shelf.area, &self.shelf.areas);
         let other = area.checked_add_signed(by).and_then(|ix| areas.get(ix));
         if let Some(other) = other.map(|a| a.id.clone()) {
@@ -642,7 +626,6 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Something new that never got a name goes away again.
     pub(super) fn finish_naming(&mut self, keep: bool, cx: &mut Context<Self>) {
         let Some(what) = self.naming.take() else {
             return;

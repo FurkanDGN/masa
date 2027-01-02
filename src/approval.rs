@@ -1,4 +1,3 @@
-//! The door asks here before anything leaves the project folder.
 use crate::{permits::Permit, texts::to_user};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -13,11 +12,8 @@ use tokio::{
 pub struct Question {
     pub job: String,
     pub agent: String,
-    /// Why the agent wants this, in its own words.
     pub reason: String,
-    /// Exactly what will run.
     pub action: String,
-    /// What a lasting yes would cover.
     pub permit: Permit,
 }
 
@@ -56,7 +52,6 @@ async fn answer(stream: UnixStream, pending: async_channel::Sender<Pending>) -> 
     Ok(())
 }
 
-/// False when the user says no or Masa is closed.
 pub async fn ask(root: &Path, question: &Question) -> bool {
     let answer = async {
         let mut stream = UnixStream::connect(socket(root)).await?;

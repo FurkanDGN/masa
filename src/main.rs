@@ -19,7 +19,6 @@ fn system_reduces_motion() -> bool {
         .is_ok_and(|out| out.stdout.trim_ascii() == b"1")
 }
 
-/// Stands before the shell of every agent and lets each step of a chain tell how it went.
 fn become_shell(root: &Path, line: &str) -> std::io::Error {
     let command = trace::claude_command(line).map(|(_, command, _)| command);
     let folder = std::env::current_dir().unwrap_or_default();
@@ -63,7 +62,7 @@ fn main() -> Result<()> {
             Some(socket) => runtime.block_on(bridge::cross(Path::new(&socket))),
             None => runtime.block_on(Door::from_env()?.serve()),
         };
-        // A read of the input that is still waiting would hold up an ordinary end.
+        // A pending stdin read would block normal shutdown.
         runtime.shutdown_background();
         return served;
     }
@@ -107,7 +106,7 @@ fn main() -> Result<()> {
                 window.observe_window_appearance(ui::follow_system).detach();
                 cx.new(|cx| {
                     let mut workspace = Workspace::new(backend, window, cx);
-                    workspace.wake_helper(cx);
+                    workspace.start_helper(cx);
                     workspace.listen_for_clicks(window, cx);
                     workspace.start_island(window, cx);
                     workspace

@@ -3,7 +3,6 @@ import AppKit
 
 typealias State = MasaAttributes.ContentState
 
-/// Holds the one activity Masa has; all changes pass through here in order.
 actor Island {
     static let shared = Island()
     private var activity: Activity<MasaAttributes>?
@@ -34,7 +33,6 @@ actor Island {
         }
         dropFailed()
         if let activity {
-            // One the user has put away stays away until everything is quiet again.
             await activity.update(ActivityContent(state: state, staleDate: nil))
         } else {
             start(state)
@@ -47,13 +45,12 @@ actor Island {
         await gone.end(nil, dismissalPolicy: .immediate)
     }
 
-    /// macOS may refuse a start while Masa is behind other apps.
+    /// macOS may reject a start while the app is in the background.
     func retry() {
         dropFailed()
         if activity == nil, let wanted { start(wanted) }
     }
 
-    /// macOS takes one away at once when it cannot draw it; the user could not have been that quick.
     private func dropFailed() {
         guard let activity, activity.activityState != .active else { return }
         if failed { self.activity = nil }
@@ -87,7 +84,7 @@ nonisolated(unsafe) private var states: AsyncStream<State>.Continuation?
 
 nonisolated(unsafe) private var ending: DispatchSourceSignal?
 
-/// macOS keeps the activity of an app that is gone, with buttons that do nothing.
+/// Activities of a terminated app stay visible.
 private func leave() {
     states?.finish()
     let gone = DispatchSemaphore(value: 0)
@@ -116,7 +113,7 @@ public func adaStart(_ pressed: @escaping @convention(c) (UnsafePointer<CChar>) 
     NotificationCenter.default.addObserver(
         forName: NSApplication.willTerminateNotification, object: nil, queue: nil
     ) { _ in leave() }
-    // An empty handler, not SIG_IGN: the agents Masa starts would inherit that.
+    // Not SIG_IGN: child processes would inherit it.
     signal(SIGTERM) { _ in }
     let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
     source.setEventHandler {
@@ -128,7 +125,6 @@ public func adaStart(_ pressed: @escaping @convention(c) (UnsafePointer<CChar>) 
     ending = source
 }
 
-/// Nothing working and nothing waiting takes it away after a moment.
 @_cdecl("ada_goster")
 public func adaShow(_ json: UnsafePointer<CChar>) {
     let data = Data(String(cString: json).utf8)

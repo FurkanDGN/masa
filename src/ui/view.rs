@@ -1,4 +1,4 @@
-use super::scroll::{inner_scroll, page_scrolls};
+use super::scroll::{page_scrolls, scroll_box};
 use super::*;
 use crate::attach;
 use crate::model::Tool;
@@ -13,31 +13,30 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         h_flex,
         input::{Input, Textarea},
-        menu::{ContextMenuExt as _, PopupMenuItem},
+        menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
         text::TextView,
         tooltip::Tooltip,
         v_flex,
     },
     prelude::FluentBuilder as _,
 };
-use std::time::Duration;
+use std::{rc::Rc, time::Duration};
 
 const ENTER: Duration = Duration::from_millis(180);
-const RAIL: f32 = 48.;
-const RAIL_OPEN: f32 = 268.;
+const RAIL: f32 = 68.;
+const RAIL_BUTTON: f32 = 46.;
+const RAIL_OPEN: f32 = 290.;
 const ROW: f32 = 32.;
-/// Where the jobs start, a little further in than the name of their project.
 const INDENT: f32 = 28.;
 const OUTDENT: f32 = 16.;
 const FADE: f32 = 56.;
-/// Closer than this to the end counts as being there.
+const NARROW: f32 = 930.;
 pub(super) const AT_END: f32 = 12.;
 const SETTLE: Duration = Duration::from_millis(700);
 const NAME_WAIT: Duration = Duration::from_millis(300);
 const BREATH: Duration = Duration::from_millis(1800);
 const BREATH_STEP: Duration = Duration::from_millis(100);
 
-/// Waiting jobs, then the rest, then parked thoughts; or what is in the trash.
 pub(super) fn rail_order<'a>(jobs: &'a [Job], query: &str, trash: bool) -> Vec<&'a Job> {
     let query = fold(query.trim());
     let mut order: Vec<_> = jobs
@@ -53,8 +52,7 @@ pub(super) fn rail_order<'a>(jobs: &'a [Job], query: &str, trash: bool) -> Vec<&
     order
 }
 
-/// The agent has said its part and only a command in the background still runs.
-fn waits_behind(answer: &Answer) -> bool {
+fn only_background_left(answer: &Answer) -> bool {
     let quiet = answer.steps.iter().all(|s| s.behind || !s.running);
     let spoke = answer
         .steps
@@ -63,14 +61,13 @@ fn waits_behind(answer: &Answer) -> bool {
     answer.works_behind() && quiet && spoke
 }
 
-/// What the job is at, in one line.
 pub(super) fn doing(job: &Job) -> String {
     match (job.waiting(), job.working()) {
         (Some(Waiting::Asking), _) => to_user::ASKING.into(),
         (Some(Waiting::Failed), _) => to_user::FAILED.into(),
         (Some(Waiting::Finished), _) => to_user::FINISHED.into(),
         (None, Some(answer)) => {
-            if waits_behind(answer) {
+            if only_background_left(answer) {
                 return to_user::WAITS_FOR_COMMAND.into();
             }
             let step = answer.steps.last().filter(|s| answer.text.len() <= s.at);
@@ -84,7 +81,6 @@ pub(super) fn doing(job: &Job) -> String {
     }
 }
 
-/// The end of the last answer, or why there is none.
 pub(super) fn last_words(job: &Job) -> String {
     let answers = job.turns.last().into_iter().flat_map(|t| &t.answers);
     let mut ends = answers.map(|answer| {
@@ -117,7 +113,6 @@ pub(super) fn provider_color(provider: Provider) -> Hsla {
     rgb(provider_rgb(provider)).into()
 }
 
-/// Something the user added; a click opens it.
 fn attachment(id: &str, file: &std::path::Path, cx: &App) -> Stateful<Div> {
     let name = attach::name(file);
     let open = file.to_path_buf();
@@ -160,13 +155,10 @@ fn attachments(id: &str, files: &[PathBuf], cx: &App) -> Option<Div> {
     (!files.is_empty()).then(|| h_flex().flex_wrap().gap_2().children(shown))
 }
 
-/// The user's own words, on the user's side.
-/// Plain words that can be selected together with the answers around them.
 pub(super) fn words(id: String, text: impl Into<SharedString>) -> SelectableText {
     SelectableText::new(SharedString::from(id), text).in_paint_order()
 }
 
-/// A command the way a person would write it down.
 fn command_view(id: String, command: &str, cx: &App) -> SelectableText {
     let command = trace::tidy(command);
     let theme = cx.theme();
@@ -184,7 +176,6 @@ fn command_view(id: String, command: &str, cx: &App) -> SelectableText {
     words(id, command).highlights(inks)
 }
 
-/// What a step gave: tables stay in one piece and move sideways, the rest wraps.
 fn output_view(id: String, output: &str) -> Div {
     let parts = shown::parts(output).into_iter().enumerate();
     let parts = parts.map(|(ix, (table, text))| {
@@ -205,7 +196,6 @@ fn output_view(id: String, output: &str) -> Div {
     v_flex().w_full().children(parts)
 }
 
-/// The file and what became of its lines.
 fn written_view(id: &str, detail: &str, running: bool, cx: &App) -> Div {
     let theme = cx.theme();
     let name = |file: &str| {
@@ -245,7 +235,6 @@ fn written_view(id: &str, detail: &str, running: bool, cx: &App) -> Div {
     v_flex().gap_2().child(name(file)).child(blocks)
 }
 
-/// How much of a file was written, beside its name.
 fn lines_view(lines: Lines, cx: &App) -> Div {
     let side = |sign: &str, count: usize, color: Hsla| {
         let text = format!("{sign}{count}");
@@ -262,7 +251,6 @@ fn lines_view(lines: Lines, cx: &App) -> Div {
     }
 }
 
-/// Every command of a chain with how it went, and what it gave below it.
 fn chain_view(id: &str, chain: Vec<Ran>, rest: String, cx: &App) -> Div {
     let muted = cx.theme().muted_foreground;
     let steps =
@@ -310,7 +298,6 @@ fn chain_view(id: &str, chain: Vec<Ran>, rest: String, cx: &App) -> Div {
                 .px_2()
                 .py_1()
                 .rounded(cx.theme().radius)
-                // The one that went wrong is what the eye should find first.
                 .when(failed, |this| {
                     this.bg(danger.opacity(0.12))
                         .text_color(cx.theme().foreground)
@@ -335,7 +322,7 @@ fn said(id: &str, text: &str, hint: Option<&'static str>, cx: &App) -> AnyElemen
         .when(!text.is_empty(), |this| {
             let text = words(format!("words-{id}"), text.to_string());
             let text = v_flex().max_h(px(120.)).child(text);
-            this.child(inner_scroll(SharedString::from(format!("said-{id}")), text))
+            this.child(scroll_box(SharedString::from(format!("said-{id}")), text))
         })
         .children(attachments(id, &files, cx))
         .children(hint.map(|hint| {
@@ -354,7 +341,6 @@ fn picture_id(((job, turn, answer), ix): &DrawingKey) -> String {
     format!("{job}-{turn}-{answer}-{ix}")
 }
 
-/// A large square button under a drawing.
 fn control(
     id: String,
     icon: IconName,
@@ -381,8 +367,7 @@ pub(super) fn dot(color: Hsla) -> Div {
     div().size_2().flex_shrink_0().rounded_full().bg(color)
 }
 
-/// A dot that breathes. Its steps are told by the clock, so that all of them on the screen need
-/// one new picture together, and only a few in a second.
+/// Clock based so that all dots share the same repaint.
 #[derive(IntoElement)]
 struct Breathing {
     id: ElementId,
@@ -487,7 +472,6 @@ impl Render for CardDrag {
     }
 }
 
-/// What one answer card allows right now.
 #[derive(Clone, Copy)]
 struct CardState {
     single: bool,
@@ -500,8 +484,6 @@ fn pin_icon() -> Icon {
     Icon::empty().data(include_bytes!("../../assets/pin.svg"))
 }
 
-/// A name on one line. Resting on it shows all of it when its end is cut off, or lies
-/// under what the row shows there while hovered, `covered` wide.
 pub(super) fn whole_name(
     id: impl Into<ElementId>,
     name: impl Into<SharedString>,
@@ -535,7 +517,6 @@ pub(super) fn whole_name(
         })
 }
 
-/// Rows melt into the ground where a list goes on out of sight.
 pub(super) fn fades(scroll: &ScrollHandle, ground: Hsla) -> [Option<Div>; 2] {
     let above = -scroll.offset().y;
     let below = scroll.max_offset().y - above;
@@ -555,6 +536,8 @@ fn pin_mark(color: Hsla) -> Div {
     div().pr_4().child(pin_icon().xsmall().text_color(color))
 }
 
+type RowMenu = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
+
 impl Workspace {
     fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let open = self.rail_open || self.searching || self.navigating;
@@ -565,10 +548,9 @@ impl Workspace {
         let danger = cx.theme().danger;
         v_flex()
             .id("rail")
-            // Opening between press and release would swallow the click.
+            // Opening between mouse down and up would swallow the click.
             .capture_any_mouse_down(cx.listener(move |this, _, _, _| {
                 this.rail_waits = None;
-                // Opened from the keyboard, it now belongs to the mouse.
                 this.rail_open |= open;
             }))
             .py_2()
@@ -584,23 +566,24 @@ impl Workspace {
             .occlude()
             .on_mouse_move(cx.listener(|this, event, _, cx| this.mouse_over_rail(true, event, cx)))
             .child(
-                self.rail_button("new-job", IconName::Plus, to_user::NEW_JOB, "⌘N", cx)
-                    .on_click(cx.listener(|this, _, window, cx| this.select(None, window, cx))),
+                self.rail_button(
+                    "new-job",
+                    IconName::Plus,
+                    (to_user::NEW_SHORT, to_user::NEW_JOB),
+                    "⌘N",
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.select(None, window, cx))),
             )
             .child(
                 h_flex()
                     .id("search")
                     .key_context("RailSearch")
                     .w(px(RAIL_OPEN))
-                    .h(px(36.))
+                    .h(px(RAIL_BUTTON))
                     .flex_shrink_0()
                     .cursor_pointer()
-                    .child(
-                        h_flex()
-                            .w(px(RAIL))
-                            .justify_center()
-                            .child(Icon::new(IconName::Search)),
-                    )
+                    .child(self.rail_icon(IconName::Search, to_user::FIND, cx))
                     .child(
                         div()
                             .flex_1()
@@ -612,33 +595,35 @@ impl Workspace {
             .child(
                 h_flex()
                     .w(px(RAIL_OPEN))
-                    .h(px(36.))
+                    .h(px(RAIL_BUTTON))
                     .flex_shrink_0()
-                    .px_2()
-                    .gap_1()
-                    .when(open, |this| {
+                    .when(!open, |this| {
                         this.child(
-                            h_flex()
-                                .id("areas")
-                                .flex_1()
-                                .min_w_0()
-                                .gap_1()
-                                .overflow_x_scroll()
-                                .children(self.area_tabs(cx)),
+                            div()
+                                .id("open-list")
+                                .role(Role::Button)
+                                .aria_label(to_user::CHATS)
+                                .cursor_pointer()
+                                .child(self.rail_icon(IconName::Menu, to_user::CHATS, cx))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.rail_open = true;
+                                    cx.notify();
+                                })),
                         )
-                        .child(
-                            Button::new("sort")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::ChevronsUpDown)
-                                .label(match self.shelf.sort {
-                                    Sort::Manual => to_user::SORT_MANUAL,
-                                    Sort::Recent => to_user::SORT_RECENT,
-                                    Sort::Name => to_user::SORT_NAME,
-                                })
-                                .tooltip(to_user::SORT)
-                                .on_click(cx.listener(|this, _, _, cx| this.next_sort(cx))),
-                        )
+                    })
+                    .when(open, |this| {
+                        this.px_2()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .id("areas")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .overflow_x_scroll()
+                                    .children(self.area_tabs(cx)),
+                            )
+                            .child(self.order_menu(cx))
                     }),
             )
             .child(
@@ -651,6 +636,14 @@ impl Workspace {
                     .flex_1()
                     .min_h_0()
                     .my_1()
+                    .when(open && count == 0, |this| {
+                        let empty = div().px(px(OUTDENT)).py_2().text_sm();
+                        let text = match trash {
+                            true => to_user::TRASH_EMPTY,
+                            false => to_user::NOTHING_FOUND,
+                        };
+                        this.child(empty.text_color(cx.theme().muted_foreground).child(text))
+                    })
                     .child(
                         uniform_list(
                             "jobs",
@@ -679,7 +672,6 @@ impl Workspace {
                         }
                     })),
             )
-            // While the big one is on the desk there is no second one here.
             .when(!on_stage, |this| {
                 this.child(
                     h_flex()
@@ -693,11 +685,16 @@ impl Workspace {
                         .text_sm()
                         .hover(|this| this.bg(cx.theme().sidebar_accent))
                         .child(
-                            h_flex()
+                            v_flex()
                                 .w(px(RAIL))
-                                .justify_center()
+                                .items_center()
                                 .relative()
-                                .children(self.still.clone().map(|image| img(image).size(px(42.))))
+                                .children(self.still.clone().map(|image| img(image).size(px(32.))))
+                                .when(!open, |this| {
+                                    let name = div().text_size(px(11.)).line_height(px(13.));
+                                    let muted = cx.theme().muted_foreground;
+                                    this.child(name.text_color(muted).child(to_user::HELPER))
+                                })
                                 .when(self.has_question(), |this| {
                                     let mark = dot(cx.theme().warning);
                                     this.child(div().absolute().top_1().right(px(6.)).child(mark))
@@ -721,16 +718,17 @@ impl Workspace {
             .child(
                 self.rail_button(
                     "trash",
-                    Icon::empty().data(include_bytes!("../../assets/trash.svg")),
-                    if trash {
-                        to_user::BACK_TO_JOBS
-                    } else {
-                        to_user::TRASH
+                    match trash {
+                        true => Icon::new(IconName::ArrowLeft),
+                        false => Icon::empty().data(include_bytes!("../../assets/trash.svg")),
+                    },
+                    match trash {
+                        true => (to_user::BACK, to_user::BACK_TO_JOBS),
+                        false => (to_user::TRASH_SHORT, to_user::TRASH),
                     },
                     "",
                     cx,
                 )
-                .when(trash, |this| this.text_color(danger))
                 .drag_over::<RowDrag>(move |this, _, _, _| {
                     this.bg(danger.opacity(0.35)).text_color(danger)
                 })
@@ -741,14 +739,36 @@ impl Workspace {
                         _ => {}
                     }),
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_click(cx.listener(|this, _, window, cx| {
                     this.show_trash = !this.show_trash;
+                    if this.show_trash {
+                        this.enter_list(window, cx);
+                    }
                     cx.notify();
                 })),
             )
             .child(
-                self.rail_button("settings", IconName::Settings, to_user::SETTINGS, "⌘,", cx)
-                    .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
+                self.rail_button(
+                    "keys",
+                    Icon::empty().data(include_bytes!("../../assets/tuslar.svg")),
+                    (to_user::KEYS, to_user::KEYS),
+                    "⌘⌘",
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.show_keys = !this.show_keys;
+                    cx.notify();
+                })),
+            )
+            .child(
+                self.rail_button(
+                    "settings",
+                    IconName::Settings,
+                    (to_user::SETTINGS, to_user::SETTINGS),
+                    "⌘,",
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
             )
             .with_animation(
                 if open { "rail-open" } else { "rail-closed" },
@@ -764,8 +784,7 @@ impl Workspace {
             )
     }
 
-    /// GPUI's own hover ends as soon as a button is pressed, which would close the rail
-    /// under a click or a drag.
+    /// GPUI hover ends on mouse down, which would close the rail during a click or drag.
     fn mouse_over_rail(&mut self, over: bool, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         let free = event.pressed_button.is_none() && !cx.has_active_drag();
         if !free {
@@ -779,7 +798,6 @@ impl Workspace {
             }
             return;
         }
-        // Counts from the moment the pointer came in, however it moves in there.
         if self.rail_waits.is_none() {
             let rest = Duration::from_millis(self.settings.side_after);
             self.rail_waits = Some(cx.spawn(async move |this, cx| {
@@ -796,7 +814,6 @@ impl Workspace {
         }
     }
 
-    /// Nothing opens for a pointer that is gone, and what it held open closes.
     pub(super) fn mouse_left(&mut self, cx: &mut Context<Self>) {
         if cx.has_active_drag() {
             return;
@@ -818,11 +835,25 @@ impl Workspace {
         self.rail_open
     }
 
+    fn rail_icon(&self, icon: impl Into<Icon>, short: &'static str, cx: &App) -> Div {
+        let open = self.rail_open || self.searching || self.navigating;
+        v_flex()
+            .w(px(RAIL))
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            .child(icon.into())
+            .when(!open, |this| {
+                let name = div().text_size(px(11.)).line_height(px(13.));
+                this.child(name.text_color(cx.theme().muted_foreground).child(short))
+            })
+    }
+
     fn rail_button(
         &self,
         id: &'static str,
         icon: impl Into<Icon>,
-        label: &'static str,
+        (short, label): (&'static str, &'static str),
         shortcut: &'static str,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -831,12 +862,12 @@ impl Workspace {
             .role(Role::Button)
             .aria_label(label)
             .w(px(RAIL_OPEN))
-            .h(px(36.))
+            .h(px(RAIL_BUTTON))
             .flex_shrink_0()
             .cursor_pointer()
             .text_sm()
             .hover(|this| this.bg(cx.theme().sidebar_accent))
-            .child(h_flex().w(px(RAIL)).justify_center().child(icon.into()))
+            .child(self.rail_icon(icon, short, cx))
             .child(div().flex_1().child(label))
             .child(
                 div()
@@ -896,7 +927,6 @@ impl Workspace {
                 .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
                 .drag_over::<RowDrag>(move |this, _, _, _| this.bg(accent.opacity(0.35)))
                 .drag_over::<AreaDrag>(move |this, _, _, _| this.bg(accent.opacity(0.35)))
-                // Holding something over an area opens it, so it can go into a project there.
                 .on_drag_move(
                     cx.listener(move |this, event: &DragMoveEvent<RowDrag>, _, cx| {
                         if event.bounds.contains(&event.event.position) {
@@ -1038,55 +1068,132 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// What can be done with the row under the mouse, on its right end.
-    fn row_buttons(
-        &self,
-        group: &'static str,
-        row: Row,
-        pinned: bool,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let reached = self.navigating && self.cursor.as_ref() == Some(&row);
-        let project = match &row {
-            Row::Project(id) => Some(id.clone()),
-            _ => None,
-        };
-        h_flex()
-            .absolute()
-            .right_0()
-            .top_0()
-            .h_full()
-            .px_1()
-            .bg(cx.theme().sidebar_accent)
-            .when(!reached, |this| {
-                this.invisible().group_hover(group, |this| this.visible())
-            })
-            .child(
-                Button::new("pin")
-                    .ghost()
-                    .xsmall()
-                    .icon(pin_icon())
-                    .tooltip(match pinned {
-                        true => to_user::UNPIN,
-                        false => to_user::PIN,
+    fn row_menu(&self, row: &Row, cx: &mut Context<Self>) -> RowMenu {
+        let (masa, row) = (cx.entity(), row.clone());
+        Rc::new(move |menu, window, cx| {
+            let act =
+                |label: &'static str, act: fn(&mut Self, &Row, &mut Window, &mut Context<Self>)| {
+                    let (masa, row) = (masa.clone(), row.clone());
+                    PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                        let (masa, row) = (masa.clone(), row.clone());
+                        // Deferred: the closing menu restores the previous focus.
+                        window.defer(cx, move |window, cx| {
+                            masa.update(cx, |this, cx| act(this, &row, window, cx))
+                        });
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.toggle_pin(&row, cx)
-                    })),
-            )
-            .when_some(project, |this, project| {
-                this.child(
-                    Button::new("new-in-project")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Plus)
-                        .tooltip(to_user::NEW_JOB_HERE)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.new_job_in(&project, window, cx)
-                        })),
-                )
+                };
+            let pin = |pinned: bool| {
+                let label = if pinned { to_user::UNPIN } else { to_user::PIN };
+                act(label, |this, row, _, cx| this.toggle_pin(row, cx))
+            };
+            match &row {
+                Row::Project(id) => {
+                    let shelf = &masa.read(cx).shelf;
+                    let pinned = shelf.project(id).is_some_and(|p| p.pinned);
+                    menu.item(act(to_user::NEW_JOB_HERE, |this, row, window, cx| {
+                        if let Row::Project(id) = row {
+                            this.new_job_in(id, window, cx)
+                        }
+                    }))
+                    .item(pin(pinned))
+                    .item(act(to_user::RENAME, |this, row, window, cx| {
+                        if let Row::Project(id) = row {
+                            this.rename(Naming::Project(id.clone()), window, cx)
+                        }
+                    }))
+                    .item(act(
+                        to_user::REMOVE_PROJECT,
+                        |this, row, _, cx| {
+                            if let Row::Project(id) = row {
+                                this.remove_project(id, cx)
+                            }
+                        },
+                    ))
+                }
+                Row::Job(id) => {
+                    let this = masa.read(cx);
+                    let pinned = this.shelf.is_pinned(id);
+                    let own = this.project_of(id);
+                    let projects = this.shelf.current().projects.iter();
+                    let others = projects.filter(|p| own.as_ref() != Some(&p.id));
+                    let others: Vec<_> = others.map(|p| (p.id.clone(), p.name.clone())).collect();
+                    let menu = menu
+                        .item(act(to_user::PUT_IN_TRASH, |this, row, window, cx| {
+                            if let Row::Job(id) = row {
+                                this.trash(id, window, cx)
+                            }
+                        }))
+                        .item(pin(pinned));
+                    if others.is_empty() {
+                        return menu;
+                    }
+                    let (masa, row) = (masa.clone(), row.clone());
+                    menu.submenu(to_user::MOVE_TO, window, cx, move |menu, _, _| {
+                        others.iter().fold(menu, |menu, (id, name)| {
+                            let (masa, row, id) = (masa.clone(), row.clone(), id.clone());
+                            menu.item(PopupMenuItem::new(name.clone()).on_click(move |_, _, cx| {
+                                let onto = Some(Row::Project(id.clone()));
+                                masa.update(cx, |this, cx| this.drop_on(row.clone(), onto, cx))
+                            }))
+                        })
+                    })
+                }
+                _ => menu,
+            }
+        })
+    }
+
+    fn row_button(&self, menu: RowMenu) -> impl IntoElement + use<> {
+        let holds = div().id("more").on_click(|_, _, cx| cx.stop_propagation());
+        holds.flex_shrink_0().pr_1().child(
+            Button::new("more")
+                .ghost()
+                .xsmall()
+                .icon(IconName::Ellipsis)
+                .dropdown_menu_with_anchor(Anchor::TopRight, move |built, window, cx| {
+                    menu(built, window, cx)
+                }),
+        )
+    }
+
+    fn order_menu(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (masa, now) = (cx.entity(), self.shelf.sort);
+        let area = self.shelf.current().id.clone();
+        Button::new("sort")
+            .ghost()
+            .xsmall()
+            .label(to_user::ORDER)
+            .dropdown_caret(true)
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                let orders = [Sort::Manual, Sort::Recent, Sort::Name];
+                let menu = orders.into_iter().fold(menu, |menu, sort| {
+                    let masa = masa.clone();
+                    let item = PopupMenuItem::new(to_user::order(sort)).checked(sort == now);
+                    menu.item(item.on_click(move |_, _, cx| {
+                        masa.update(cx, |this, cx| this.sort_by(sort, cx))
+                    }))
+                });
+                let (named, area) = (masa.clone(), area.clone());
+                let added = masa.clone();
+                menu.separator()
+                    .item(PopupMenuItem::new(to_user::RENAME_AREA).on_click(
+                        move |_, window, cx| {
+                            let (masa, area) = (named.clone(), area.clone());
+                            window.defer(cx, move |window, cx| {
+                                masa.update(cx, |this, cx| {
+                                    this.rename(Naming::Area(area), window, cx)
+                                })
+                            });
+                        },
+                    ))
+                    .item(PopupMenuItem::new(to_user::NEW_AREA_KEY).on_click(
+                        move |_, window, cx| {
+                            let masa = added.clone();
+                            window.defer(cx, move |window, cx| {
+                                masa.update(cx, |this, cx| this.new_area(window, cx))
+                            });
+                        },
+                    ))
             })
     }
 
@@ -1119,14 +1226,19 @@ impl Workspace {
             name: project.name.clone().into(),
         };
         let (target, clicked) = (id.to_string(), id.to_string());
-        let (masa, menu_id) = (cx.entity(), id.to_string());
+        let menu = self.row_menu(&Row::Project(id.into()), cx);
         let pinned = project.pinned;
         row.role(Role::Button)
             .aria_label(project.name.clone())
             .cursor_pointer()
             .hover(|this| this.bg(cx.theme().sidebar_accent))
             .child(
-                whole_name("name", project.name.clone(), project.name.clone(), 16.)
+                div()
+                    .pr_1()
+                    .child(Icon::new(arrow).xsmall().text_color(muted)),
+            )
+            .child(
+                whole_name("name", project.name.clone(), project.name.clone(), 0.)
                     .flex_1()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
@@ -1145,40 +1257,17 @@ impl Workspace {
                     .child(jobs.len().to_string()),
             )
             .when(pinned, |this| this.child(pin_mark(muted).pr_1()))
-            .child(
-                div()
-                    .pr_3()
-                    .child(Icon::new(arrow).xsmall().text_color(muted)),
-            )
-            .child(self.row_buttons("project", Row::Project(id.into()), pinned, cx))
+            .child(self.row_button(menu.clone()))
             .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
             .drag_over::<RowDrag>(move |this, _, _, _| this.bg(accent.opacity(0.35)))
             .on_drop(cx.listener(move |this, drag: &RowDrag, _, cx| {
                 this.drop_on(drag.row.clone(), Some(Row::Project(target.clone())), cx)
             }))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_project(&clicked, cx)))
-            .context_menu(move |menu, _, _| {
-                let (masa, id) = (masa.clone(), menu_id.clone());
-                let (named, name) = (masa.clone(), Naming::Project(id.clone()));
-                menu.item(
-                    PopupMenuItem::new(to_user::RENAME).on_click(move |_, window, cx| {
-                        let (masa, name) = (named.clone(), name.clone());
-                        // The closing menu gives the keyboard back to what had it before.
-                        window.defer(cx, move |window, cx| {
-                            masa.update(cx, |this, cx| this.rename(name, window, cx))
-                        });
-                    }),
-                )
-                .item(
-                    PopupMenuItem::new(to_user::REMOVE_PROJECT).on_click(move |_, _, cx| {
-                        masa.update(cx, |this, cx| this.remove_project(&id, cx))
-                    }),
-                )
-            })
+            .context_menu(move |built, window, cx| menu(built, window, cx))
             .into_any_element()
     }
 
-    /// The list follows what is held near its top or bottom edge.
     fn scroll_while_dragging(&mut self, event: &DragMoveEvent<RowDrag>, cx: &mut Context<Self>) {
         let (at, bounds) = (event.event.position, event.bounds);
         if !bounds.contains(&at) {
@@ -1206,6 +1295,7 @@ impl Workspace {
         };
         let target = (!self.is_filtered(cx)).then(|| job.id.clone());
         let pinned = self.shelf.is_pinned(&job.id);
+        let menu = self.row_menu(&Row::Job(job.id.clone()), cx);
         let accent = cx.theme().primary;
         let selected = self.settings_page.is_none() && self.selected.as_ref() == Some(&job.id);
         let parked = job.is_parked();
@@ -1224,8 +1314,7 @@ impl Workspace {
             _ if days_left.is_some() => None,
             Some(Waiting::Asking) => Some(to_user::ASKING),
             Some(Waiting::Failed) => Some(to_user::FAILED),
-            // Its dot says it all.
-            Some(Waiting::Finished) => None,
+            Some(Waiting::Finished) => Some(to_user::FINISHED),
             None if running.is_some() => Some(to_user::WRITING),
             None if parked => Some(to_user::PARKED),
             None => None,
@@ -1249,7 +1338,7 @@ impl Workspace {
             })
             .hover(|this| this.bg(cx.theme().sidebar_accent))
             .child(
-                whole_name("name", job.title.clone(), job.whole_title(), 20.)
+                whole_name("name", job.title.clone(), job.whole_title(), 0.)
                     .flex_1()
                     .pr_3()
                     .when(!selected || !open, |this| this.text_color(muted)),
@@ -1283,7 +1372,7 @@ impl Workspace {
                     )
             })
             .when(open && days_left.is_none(), |this| {
-                this.child(self.row_buttons("job", Row::Job(job.id.clone()), pinned, cx))
+                this.child(self.row_button(menu.clone()))
             })
             .when(days_left.is_none(), |this| {
                 this.on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
@@ -1300,18 +1389,15 @@ impl Workspace {
         let masa = cx.entity();
         let menu_id = job.id.clone();
         let trashed = days_left.is_some();
-        let row = row.context_menu(move |menu, _, _| {
+        let row = row.context_menu(move |built, window, cx| {
+            if !trashed {
+                return menu(built, window, cx);
+            }
             let (masa, id) = (masa.clone(), menu_id.clone());
-            let name = match trashed {
-                true => to_user::RESTORE,
-                false => to_user::PUT_IN_TRASH,
-            };
-            menu.item(PopupMenuItem::new(name).on_click(move |_, window, cx| {
-                masa.update(cx, |this, cx| match trashed {
-                    true => this.restore(&id, cx),
-                    false => this.trash(&id, window, cx),
-                })
-            }))
+            let back = PopupMenuItem::new(to_user::RESTORE);
+            built.item(
+                back.on_click(move |_, _, cx| masa.update(cx, |this, cx| this.restore(&id, cx))),
+            )
         });
         row.with_animation(
             SharedString::from(format!("row-{}-{}", job.id, waiting.is_some())),
@@ -1321,8 +1407,7 @@ impl Workspace {
         .into_any_element()
     }
 
-    /// Which question of the job this is on the left, the one job worth looking at next on the right.
-    fn top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn top_bar(&self, beside: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.selected_job().map_or(0, |j| j.turns.len());
         let muted = cx.theme().muted_foreground;
         let turns = self.viewed_turn().filter(|_| count > 1).map(|now| {
@@ -1349,7 +1434,7 @@ impl Workspace {
                     first,
                     cx,
                 ))
-                .child(format!("{} / {count}", now + 1))
+                .child(to_user::question_of(now + 1, count))
                 .child(step(
                     "later",
                     IconName::ChevronRight,
@@ -1367,6 +1452,15 @@ impl Workspace {
             .px_6()
             .gap_4()
             .child(h_flex().flex_1().min_w_0().children(turns))
+            .child(
+                Button::new("recents-open")
+                    .ghost()
+                    .small()
+                    .when(beside, |this| this.mr(px(super::aside::PILL + 12.)))
+                    .icon(IconName::PanelRightOpen)
+                    .label(to_user::GROUP_RECENT)
+                    .on_click(cx.listener(|this, _, window, cx| this.open_recents(window, cx))),
+            )
     }
 
     pub(super) fn helper(&self, id: &'static str, size: f32) -> impl IntoElement {
@@ -1500,7 +1594,6 @@ impl Workspace {
             })
     }
 
-    /// What the agent did in one go. More than a few fold into a line that opens.
     fn steps_view(
         &self,
         key: &AnswerKey,
@@ -1577,14 +1670,19 @@ impl Workspace {
                 .when(step.running, |this| this.text_color(cx.theme().foreground))
                 .hover(|this| this.text_color(cx.theme().foreground))
                 .child(mark)
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .when(step.lines().is_none(), |this| this.flex_1())
-                        .child(to_user::step(tool, &step.what, step.running)),
-                )
+                .child(div().min_w_0().truncate().child(to_user::step(
+                    tool,
+                    &step.what,
+                    step.running,
+                )))
                 .children(step.lines().map(|lines| lines_view(lines, cx)))
+                .child(
+                    Icon::new(match open {
+                        true => IconName::ChevronDown,
+                        false => IconName::ChevronRight,
+                    })
+                    .xsmall(),
+                )
                 .when(step.behind, |this| {
                     let color = cx.theme().warning;
                     this.child(
@@ -1644,7 +1742,7 @@ impl Workspace {
                     .bg(ground)
                     .font_family(cx.theme().mono_font_family.clone())
                     .text_xs();
-                let whole = inner_scroll(SharedString::from(format!("whole-{id}-{ix}")), whole);
+                let whole = scroll_box(SharedString::from(format!("whole-{id}-{ix}")), whole);
                 div().ml_6().my_1().child(whole.on(ground, radius))
             });
             let last = step
@@ -1673,7 +1771,6 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// Always in the same place, so pressing again needs no aiming.
     fn step_button(
         &self,
         key: &DrawingKey,
@@ -1697,7 +1794,6 @@ impl Workspace {
             }))
     }
 
-    /// One figure that moves. `whole` is the version that fills the window.
     fn figure(
         &self,
         key: DrawingKey,
@@ -1788,7 +1884,6 @@ impl Workspace {
                 .child(on)
                 .children(steps)
         });
-        // Room for the longest sentence, so the buttons stay where they are.
         let lines = (longest as f32 / 85.).ceil();
         Some(
             v_flex()
@@ -1813,7 +1908,6 @@ impl Workspace {
         )
     }
 
-    /// One drawing with its steps. `whole` is the version that fills the window.
     fn picture(&self, key: DrawingKey, whole: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
         let drawing = self.drawing(&key)?;
         let count = drawing.pictures.len();
@@ -1940,8 +2034,6 @@ impl Workspace {
         )
     }
 
-    /// Goes along with the end of the answer until the user scrolls up. Says whether there is
-    /// more below, and whether any of it is new.
     fn follow_down(
         &mut self,
         key: &AnswerKey,
@@ -1950,7 +2042,6 @@ impl Workspace {
     ) -> (ScrollHandle, Option<bool>) {
         let place = self.places.entry(key.clone()).or_default();
         let size = answer.text.len() + answer.steps.len();
-        // Finished answers are compared from their first words on.
         if !single && place.size.is_none() && answer.status != AnswerStatus::Running {
             (place.loose, place.size) = (true, Some(size));
         }
@@ -1964,7 +2055,7 @@ impl Workspace {
                 place.changed = Some(Instant::now());
             }
             place.size = Some(size);
-            // Text and drawings take a few frames to reach their height.
+            // Text and drawings need a few frames to reach their final height.
             let settling = place.changed.is_some_and(|at| at.elapsed() < SETTLE);
             if settling || answer.status == AnswerStatus::Running {
                 place.scroll.scroll_to_bottom();
@@ -2131,7 +2222,7 @@ impl Workspace {
             }
             AnswerStatus::Running if answer.checks => Some(to_user::CHECKING.into()),
             AnswerStatus::Running if answer.text.is_empty() => Some(to_user::THINKING.to_string()),
-            AnswerStatus::Running if waits_behind(answer) => {
+            AnswerStatus::Running if only_background_left(answer) => {
                 Some(to_user::WAITS_FOR_COMMAND.into())
             }
             AnswerStatus::Running => Some(to_user::WRITING.into()),
@@ -2216,7 +2307,7 @@ impl Workspace {
                 )
             })
             .when(!state.single && !state.narrow, |this| {
-                let (icon, tip) = match state.open {
+                let (icon, label) = match state.open {
                     true => (IconName::Minimize, to_user::SHRINK),
                     false => (IconName::Maximize, to_user::ENLARGE),
                 };
@@ -2226,7 +2317,10 @@ impl Workspace {
                             .ghost()
                             .xsmall()
                             .icon(icon)
-                            .tooltip(tip)
+                            .map(|this| match window.viewport_size().width < px(NARROW) {
+                                true => this.tooltip(label),
+                                false => this.label(label),
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.toggle_card(card_ix, cx)
@@ -2238,7 +2332,6 @@ impl Workspace {
                 this.cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_card(card_ix, cx)))
             })
-            // The text can be selected, so only the header is a handle.
             .when(!state.narrow, |this| match drag.clone() {
                 Some(drag) => this.on_drag(drag, pick_up.clone()),
                 None => this,
@@ -2272,7 +2365,6 @@ impl Workspace {
                 }
                 cx.notify();
             }))
-            // Text must hold still under a pointer that is selecting it.
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, _| {
                 if event.dragging()
                     && let Some(place) = this.places.get_mut(&held)
@@ -2453,7 +2545,6 @@ impl Workspace {
             })
     }
 
-    /// Takes the composer's place while a card is held.
     fn drop_tray(&self, drag: &CardDrag, cx: &mut Context<Self>) -> Option<AnyElement> {
         let job = self.job(&drag.key.0)?;
         let answer = job.turns.get(drag.key.1)?.answers.get(drag.key.2)?;
@@ -2673,7 +2764,6 @@ impl Workspace {
                     .iter()
                     .map(|limit| {
                         let left = limit.resets.map(|at| at.saturating_sub(now));
-                        // What was read before the limit started over is no longer true.
                         let used = if left == Some(0) { 0 } else { limit.used };
                         let color = match used >= NEARLY_FULL {
                             true => cx.theme().danger,
@@ -2729,7 +2819,6 @@ impl Workspace {
             .children(columns)
     }
 
-    /// What to call the chosen model; nothing while the program picks by itself.
     fn model_name(&self, provider: Provider) -> Option<String> {
         let id = self.settings.model(provider);
         let known = self.models.get(&provider).and_then(|m| m.as_ref().ok());
@@ -2738,7 +2827,6 @@ impl Workspace {
         (!id.is_empty()).then_some(name)
     }
 
-    /// Opens above the agent's button while the pointer is on either.
     fn model_list(&self, provider: Provider, cx: &mut Context<Self>) -> impl IntoElement {
         let ix = Provider::ALL.iter().take_while(|p| **p != provider).count();
         let muted = cx.theme().muted_foreground;
@@ -2788,7 +2876,12 @@ impl Workspace {
             .id("models")
             .occlude()
             .absolute()
-            .left_0()
+            .map(
+                |this| match provider == Provider::ALL[Provider::ALL.len() - 1] {
+                    true => this.right_0(),
+                    false => this.left_0(),
+                },
+            )
             .w(px(270.))
             .p_1()
             .text_sm()
@@ -2825,23 +2918,37 @@ impl Workspace {
         deferred(list)
     }
 
-    /// Who answers and what each will do. Whatever is picked, nothing here moves: the pointer
-    /// stays on what it pressed.
-    fn agents_row(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let several = self.settings.targets.len() > 1;
+    fn agents_row(
+        &self,
+        narrow: bool,
+        hint: Option<SharedString>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let chips: Vec<_> = Provider::ALL
             .into_iter()
-            .map(|provider| self.agent_chip(provider, cx))
+            .map(|provider| self.agent_chip(provider, narrow, cx))
             .collect();
-        h_flex().w_full().gap_2().children(chips).child(
-            div()
-                .flex_shrink_0()
-                .when(!several, |this| this.invisible())
-                .child(self.ways(cx)),
-        )
+        v_flex()
+            .w_full()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(self.ways(cx))
+                    .children(hint.map(|hint| {
+                        let hint = div().flex_1().min_w_0().truncate().text_right().child(hint);
+                        hint.text_xs().text_color(cx.theme().muted_foreground)
+                    })),
+            )
+            .child(h_flex().w_full().gap_2().children(chips))
     }
 
-    fn agent_chip(&self, provider: Provider, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn agent_chip(
+        &self,
+        provider: Provider,
+        narrow: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let color = provider_color(provider);
         let muted = cx.theme().muted_foreground;
         let targets = &self.settings.targets;
@@ -2851,55 +2958,56 @@ impl Workspace {
             let short = name.strip_prefix(provider.name()).map(str::trim_start);
             short.map_or(name.clone(), String::from)
         });
-        let model = model.unwrap_or_else(|| to_user::OWN_MODEL.into());
-        let role = place.filter(|_| targets.len() > 1).map(|place| {
-            let does = place == 0;
-            let name = to_user::role(does, self.settings.others_check);
-            div()
-                .id("role")
-                .role(Role::Button)
-                .aria_label(name)
+        let model = match self.backend.agents.has(provider) {
+            true => model.unwrap_or_else(|| to_user::OWN_MODEL.into()),
+            false => to_user::NOT_INSTALLED.into(),
+        };
+        let check = self.settings.others_check;
+        let parts = (targets.len() > 1).then(|| {
+            let part = |id: &'static str, does: bool| {
+                let name = to_user::role(does, check);
+                div()
+                    .id(id)
+                    .role(Role::Button)
+                    .aria_label(name)
+                    .cursor_pointer()
+                    .map(|this| match narrow {
+                        true => this.flex_1(),
+                        false => this.w(px(if does { 50. } else { 54. })),
+                    })
+                    .text_center()
+                    .py_0p5()
+                    .rounded(cx.theme().radius)
+                    .map(|this| match place.map(|place| place == 0) == Some(does) {
+                        true => this.bg(color).text_color(gpui_kit::white()),
+                        false => this
+                            .text_color(muted)
+                            .hover(|this| this.bg(color.opacity(0.35))),
+                    })
+                    .child(name)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        match does {
+                            true => this.set_worker(provider, cx),
+                            false => this.let_help(provider, cx),
+                        }
+                    }))
+            };
+            h_flex()
                 .flex_shrink_0()
-                .w(px(66.))
-                .py_0p5()
-                .text_center()
-                .rounded(cx.theme().radius)
+                .when(narrow, |this| this.w_full())
+                .p_0p5()
                 .text_xs()
-                .border_1()
-                .border_color(color.opacity(0.6))
-                .map(|this| match does {
-                    true => this.bg(color).text_color(gpui_kit::white()),
-                    false => this
-                        .hover(|this| this.bg(color.opacity(0.35)))
-                        .tooltip(|window, cx| Tooltip::new(to_user::LET_DO).build(window, cx)),
-                })
-                .child(name)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.let_do(provider, cx)
-                }))
+                .rounded(cx.theme().radius)
+                .bg(cx.theme().secondary)
+                .child(part("does", true))
+                .child(part("helps", false))
         });
-        let chip = h_flex()
-            .id(provider.name())
-            .debug_selector(move || format!("chip-{}", provider.name()))
-            .role(Role::Button)
-            .aria_label(provider.name())
-            .w_full()
-            .h(px(44.))
-            .px_2p5()
+        let about = h_flex()
+            .flex_1()
+            .min_w_0()
+            .when(narrow, |this| this.w_full())
             .gap_2()
-            .rounded(cx.theme().radius * 1.5)
-            .border_1()
-            .cursor_pointer()
-            .map(|this| match on {
-                true => this
-                    .border_color(color.opacity(0.45))
-                    .bg(color.opacity(0.12)),
-                false => this
-                    .border_color(cx.theme().border)
-                    .text_color(muted)
-                    .hover(|this| this.bg(cx.theme().secondary)),
-            })
             .child(dot(color).opacity(if on { 1. } else { 0.4 }))
             .child(
                 v_flex()
@@ -2913,13 +3021,40 @@ impl Workspace {
                             .line_height(px(15.))
                             .text_color(muted)
                             .child(div().min_w_0().truncate().child(model))
-                            .children(self.nearly_full(provider).map(|used| {
+                            .child(Icon::new(IconName::ChevronDown).xsmall())
+                            .children(self.highest_limit(provider).map(|used| {
                                 let used = div().flex_shrink_0().child(format!("%{used}"));
                                 used.text_color(cx.theme().danger)
                             })),
                     ),
-            )
-            .children(role)
+            );
+        let chip = div()
+            .flex()
+            .id(provider.name())
+            .debug_selector(move || format!("chip-{}", provider.name()))
+            .role(Role::Button)
+            .aria_label(provider.name())
+            .w_full()
+            .px_2p5()
+            .map(|this| match narrow {
+                true => this.h(px(80.)).py_1p5().flex_col(),
+                false => this.h(px(44.)).items_center(),
+            })
+            .gap_2()
+            .rounded(cx.theme().radius * 1.5)
+            .border_1()
+            .cursor_pointer()
+            .map(|this| match on {
+                true => this
+                    .border_color(color.opacity(0.45))
+                    .bg(color.opacity(0.12)),
+                false => this
+                    .border_color(cx.theme().border)
+                    .text_color(muted)
+                    .hover(|this| this.bg(cx.theme().secondary)),
+            })
+            .child(about)
+            .children(parts)
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_target(provider, cx)));
         div()
             .id(SharedString::from(format!("point-{}", provider.name())))
@@ -2936,49 +3071,38 @@ impl Workspace {
             })
     }
 
-    /// One after the other, or each alone.
     fn ways(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let (check, muted) = (self.settings.others_check, cx.theme().muted_foreground);
-        let way = |id: &'static str, label: &'static str, tip: &'static str, checks: bool| {
+        let muted = cx.theme().muted_foreground;
+        let now = self.settings.way();
+        let ways = Way::ALL.map(|way| {
+            let label = to_user::way(way);
             div()
-                .id(id)
+                .id(label)
                 .role(Role::Button)
                 .aria_label(label)
                 .px_2p5()
-                .h(px(24.))
-                .flex()
-                .items_center()
-                .rounded_full()
+                .py_0p5()
+                .rounded(cx.theme().radius)
                 .text_sm()
                 .cursor_pointer()
-                .map(|this| match checks == check {
+                .map(|this| match way == now {
                     true => this.bg(cx.theme().background),
-                    false => this.text_color(muted),
+                    false => this
+                        .text_color(muted)
+                        .hover(|this| this.text_color(cx.theme().foreground)),
                 })
                 .child(label)
-                .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-                .on_click(cx.listener(move |this, _, _, cx| this.let_others_check(checks, cx)))
-        };
+                .on_click(cx.listener(move |this, _, _, cx| this.choose_way(way, cx)))
+        });
         h_flex()
             .flex_shrink_0()
             .p_0p5()
-            .rounded_full()
+            .rounded(cx.theme().radius * 1.5)
             .bg(cx.theme().secondary)
-            .child(way(
-                "one-does",
-                to_user::IN_TURN,
-                to_user::IN_TURN_TIP,
-                true,
-            ))
-            .child(way(
-                "each-answers",
-                to_user::APART,
-                to_user::APART_TIP,
-                false,
-            ))
+            .children(ways)
     }
 
-    fn composer_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn composer_bar(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.selected_job().is_some_and(Job::is_running);
         let empty = self.typed(cx).is_empty();
         let attached: Vec<_> = self
@@ -3053,6 +3177,7 @@ impl Workspace {
             (true, false) => (to_user::SAY_AFTER, to_user::ENTER_SAYS_AFTER.into()),
             (false, false) => (to_user::SEND, "Enter".into()),
         };
+        let hint = (busy && !empty).then(|| SharedString::from(tip.clone()));
         let send = Button::new("send")
             .primary()
             .small()
@@ -3079,10 +3204,9 @@ impl Workspace {
             .enumerate()
             .map(|(ix, (text, hint))| said(&format!("waiting-{ix}"), text, Some(hint), cx))
             .collect();
-        // However much was said, the answer above stays in sight.
         let waiting = (!waiting.is_empty()).then(|| {
             let waiting = v_flex().w_full().gap_2().max_h(px(240.)).children(waiting);
-            inner_scroll("waiting", waiting.debug_selector(|| "waiting".into()))
+            scroll_box("waiting", waiting.debug_selector(|| "waiting".into()))
         });
         v_flex()
             .w_full()
@@ -3130,7 +3254,7 @@ impl Workspace {
                                 .unwrap_or(false)
                         },
                     ))
-                    .child(self.agents_row(cx))
+                    .child(self.agents_row(narrow, hint, cx))
                     .child(
                         h_flex()
                             .items_end()
@@ -3167,7 +3291,6 @@ impl Workspace {
                                             ),
                                     ),
                             )
-                            // Keeps its place while hidden, so typing never moves the row.
                             .child(
                                 div()
                                     .flex_shrink_0()
@@ -3179,7 +3302,7 @@ impl Workspace {
                                             .label(to_user::PARK)
                                             .tooltip("⌘K")
                                             .on_click(cx.listener(|this, _, window, cx| {
-                                                this.park(window, cx)
+                                                this.defer_message(window, cx)
                                             })),
                                     ),
                             )
@@ -3203,7 +3326,6 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // The arrows belong to the drawing while it fills the window.
         let staged = self.stage_focus.is_focused(window);
         let covered = self.settings_page.is_some() || self.question().is_some();
         let writing = self.composer.focus_handle(cx).is_focused(window);
@@ -3243,7 +3365,7 @@ impl Render for Workspace {
             None => v_flex()
                 .size_full()
                 .relative()
-                .child(self.top_bar(cx))
+                .child(self.top_bar(pill.is_some(), cx))
                 .child(
                     v_flex()
                         .relative()
@@ -3256,7 +3378,10 @@ impl Render for Workspace {
                 .child(match (tray, self.question().cloned()) {
                     (Some(tray), _) => tray,
                     (None, Some(question)) => self.question_card(&question, cx).into_any_element(),
-                    (None, None) => self.composer_bar(cx).into_any_element(),
+                    (None, None) => {
+                        let narrow = window.viewport_size().width < px(NARROW);
+                        self.composer_bar(narrow, cx).into_any_element()
+                    }
                 })
                 .children(pill)
                 .child(self.recents_view(cx))
@@ -3276,9 +3401,7 @@ impl Render for Workspace {
                     let near = this.clone();
                     window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                         if phase == DispatchPhase::Capture {
-                            // A pointer on its way over a window behind means nothing by it.
-                            // Files dragged in from another app come as moves too.
-                            // The window that a script drives stays behind.
+                            // Files dragged from other apps also arrive as mouse moves.
                             if !cfg!(feature = "driver")
                                 && !window.is_window_active()
                                 && !cx.has_active_drag()
@@ -3338,11 +3461,11 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ListNextArea, _, cx| this.step_area(1, cx)))
             .on_action(cx.listener(|this, _: &ListPreviousArea, _, cx| this.step_area(-1, cx)))
             .on_action(cx.listener(|this, _: &ListHold, _, cx| this.hold(cx)))
-            .on_action(cx.listener(|this, _: &ListPutDown, _, cx| this.put_down(cx)))
-            .on_action(cx.listener(|this, _: &ListRaise, _, cx| this.nudge(-1, cx)))
-            .on_action(cx.listener(|this, _: &ListLower, _, cx| this.nudge(1, cx)))
-            .on_action(cx.listener(|this, _: &ListAreaLeft, _, cx| this.nudge_area(-1, cx)))
-            .on_action(cx.listener(|this, _: &ListAreaRight, _, cx| this.nudge_area(1, cx)))
+            .on_action(cx.listener(|this, _: &ListPutDown, _, cx| this.drop_held(cx)))
+            .on_action(cx.listener(|this, _: &ListRaise, _, cx| this.move_row(-1, cx)))
+            .on_action(cx.listener(|this, _: &ListLower, _, cx| this.move_row(1, cx)))
+            .on_action(cx.listener(|this, _: &ListAreaLeft, _, cx| this.move_area_by(-1, cx)))
+            .on_action(cx.listener(|this, _: &ListAreaRight, _, cx| this.move_area_by(1, cx)))
             .on_action(
                 cx.listener(|this, _: &ListRename, window, cx| this.rename_cursor(window, cx)),
             )
@@ -3403,7 +3526,9 @@ impl Render for Workspace {
                 this.modifiers_changed(event.modifiers, cx)
             }))
             .on_action(cx.listener(|this, _: &AllowAction, _, cx| this.answer_question(true, cx)))
-            .on_action(cx.listener(|this, _: &ParkThought, window, cx| this.park(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &ParkThought, window, cx| this.defer_message(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &PreviousTurn, _, cx| this.step_turn(-1, cx)))
             .on_action(cx.listener(|this, _: &EarlierTurn, _, cx| this.arrow_turn(-1, cx)))
             .on_action(cx.listener(|this, _: &LaterTurn, _, cx| this.arrow_turn(1, cx)))

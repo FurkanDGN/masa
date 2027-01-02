@@ -1,5 +1,4 @@
-//! A chain of shell commands told step by step: which ran, how long it took and what it gave.
-//! The chain still runs in one shell; every step only leaves a line behind it.
+//! Splits a shell command chain into steps and reports exit code, time and output of each.
 use crate::texts::to_model;
 use std::{
     collections::HashMap,
@@ -25,11 +24,8 @@ pub struct Part {
 pub enum End {
     Done,
     Failed(i32),
-    /// The one before it did not go the way this one waits for.
     Skipped,
-    /// The shell ended in it.
     Last,
-    /// Its line was cut out of a long output.
     Unknown,
 }
 
@@ -38,7 +34,6 @@ pub struct Ran {
     pub text: String,
     pub end: End,
     pub seconds: Option<f32>,
-    /// A stage of its pipeline failed although the step itself did not.
     pub hidden: bool,
     pub output: String,
 }
@@ -60,46 +55,36 @@ struct Splitter {
     text: Vec<char>,
     at: usize,
     open: Vec<Open>,
-    /// Start of the step being read.
     from: usize,
     join: Join,
     parts: Vec<Part>,
     word: String,
     quoted: bool,
-    /// Whether the next word is the name of a command.
     names: bool,
     said: bool,
     piped: bool,
     pipes: bool,
-    /// Here-documents whose text starts on the next line.
     waiting: Vec<(String, bool)>,
     breaks: Vec<Break>,
     inks: Vec<Option<Ink>>,
 }
 
-/// Where a line may end when the command is shown.
 struct Break {
     end: usize,
     next: usize,
     depth: usize,
-    /// Only between the stages of a pipeline that is too long for one line.
     pipe: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Ink {
-    /// The program that runs.
     Name,
-    /// `for`, `do`, `if`…
     Word,
-    /// A variable set for what follows.
     Set,
-    /// Between quotes.
     Text,
     Remark,
 }
 
-/// The steps of a chain and whether a pipeline is among them. None when unsure.
 fn split(command: &str) -> Option<(Vec<Part>, bool)> {
     let splitter = read(command)?;
     Some((splitter.parts, splitter.pipes))
@@ -278,9 +263,8 @@ impl Splitter {
     fn may_break(&mut self, end: usize, next: usize, pipe: bool) {
         use Open::*;
         let whole = |open: &Open| matches!(open, Brace | If | Loop | Case);
-        // Between the patterns of a case a bar means something else.
         let pattern = pipe && self.open.last() == Some(&Case);
-        // The text of a here-document has to follow on the very next line.
+        // A here-document body must start on the next line.
         if self.open.iter().all(whole) && !pattern && self.waiting.is_empty() {
             self.breaks.push(Break {
                 end,
@@ -333,7 +317,6 @@ impl Splitter {
         Some(())
     }
 
-    /// The mark after `<<`.
     fn here(&mut self) -> Option<()> {
         let tabs = self.peek(0) == Some('-');
         if tabs {
@@ -355,7 +338,6 @@ impl Splitter {
         (!mark.is_empty()).then_some(())
     }
 
-    /// Leaves `at` on the line break after the last mark, or at the end.
     fn skip_here(&mut self) -> Option<()> {
         for (mark, tabs) in std::mem::take(&mut self.waiting) {
             loop {
@@ -392,7 +374,6 @@ impl Splitter {
         (self.said, self.piped) = (true, false);
         let names = std::mem::take(&mut self.names);
         if quoted {
-            // An assignment may come before the command's name.
             self.names = names && word.contains('=');
             return Some(());
         }
@@ -452,26 +433,21 @@ impl Splitter {
         Some(())
     }
 
-    /// Ends a step here, unless it is inside something. `wide` is the length of what separates it,
-    /// `drop` how much of that is left out of the step.
     fn cut(&mut self, wide: usize, drop: usize, next: Join) -> Option<()> {
         let start = self.at;
         self.at += wide;
         self.names = true;
         if wide > 0 {
-            // `;;` ends a case, a single one says no more than the end of a line.
             let gone = wide == 1 && drop == 1;
             self.may_break(if gone { start } else { self.at }, self.at, false);
         }
         if !self.open.is_empty() {
             return Some(());
         }
-        // A here-document's text would end up in the wrong step.
         if !self.waiting.is_empty() {
             return None;
         }
         if !self.said {
-            // An empty line or a remark; what comes keeps waiting for the step before it.
             if next != Join::Then {
                 return None;
             }
@@ -488,13 +464,10 @@ impl Splitter {
     }
 }
 
-/// Longer than this and it is told line by line.
 const SHORT: usize = 72;
 const WIDE: usize = 92;
-/// Where a single long command is broken.
 const FOLD: usize = 80;
 
-/// Words as the shell sees them: what is quoted or inside `$( )` stays together.
 pub fn words(text: &str) -> Vec<&str> {
     let mut words = Vec::new();
     let (mut from, mut depth, mut quote) = (None, 0usize, None);
@@ -518,7 +491,6 @@ pub fn words(text: &str) -> Vec<&str> {
     words
 }
 
-/// A word without its quotes, as the program receives it.
 pub fn unquoted(word: &str) -> String {
     let (mut told, mut quote) = (String::new(), None);
     let mut chars = word.chars().peekable();
@@ -536,7 +508,6 @@ pub fn unquoted(word: &str) -> String {
     told
 }
 
-/// Whether a word gives a variable its value.
 pub fn is_set(word: &str) -> bool {
     word.split_once('=').is_some_and(|(name, _)| {
         !name.is_empty()
@@ -545,7 +516,6 @@ pub fn is_set(word: &str) -> bool {
     })
 }
 
-/// One long command on several lines: its variables first, an option never away from its value.
 fn fold(piece: &str, indent: usize) -> String {
     if piece.chars().count() <= FOLD || piece.contains(['\n', '#']) {
         return piece.into();
@@ -593,7 +563,6 @@ fn fold(piece: &str, indent: usize) -> String {
     lines.join(&format!(" \\\n{}", " ".repeat(indent)))
 }
 
-/// The files a command sends what it prints to, as far as the command itself tells.
 pub fn writes_to(command: &str, folder: &Path) -> Vec<PathBuf> {
     let mut known: HashMap<String, String> = HashMap::new();
     let mut folder = folder.to_path_buf();
@@ -647,8 +616,6 @@ pub fn writes_to(command: &str, folder: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// The same command as a person would write it into a file: a step a line, what is inside a loop
-/// further in. Unchanged when it is short or unclear.
 pub fn tidy(command: &str) -> String {
     let command = command.trim();
     if command.chars().count() <= SHORT {
@@ -709,7 +676,6 @@ pub fn tidy(command: &str) -> String {
     told
 }
 
-/// What to colour in a command, in bytes. Nothing when it is unclear.
 pub fn inks(command: &str) -> Vec<(Range<usize>, Ink)> {
     let Some(read) = read(command) else {
         return Vec::new();
@@ -726,7 +692,7 @@ pub fn inks(command: &str) -> Vec<(Range<usize>, Ink)> {
     inks
 }
 
-/// `$pipestatus` is only there right after the step, so it is read first.
+/// `$pipestatus` must be read before any other command.
 const TELLS: &str = r#"zmodload zsh/datetime 2>/dev/null
 __masa_b() { local r=$?; __masa_t=$EPOCHREALTIME; [[ -o errexit ]] && return 0; return $r; }
 __masa_e() {
@@ -738,10 +704,9 @@ __masa_e() {
 }
 "#;
 
-/// Agents write for bash, where `$K get pods` with `K="kubectl --context x"` is four words.
+/// bash word splitting: `K="kubectl --context x"; $K get pods`.
 pub const ZSH: [&str; 3] = ["-o", "shwordsplit", "-c"];
 
-/// The same chain, every step followed by a line about it. None when it is better left alone.
 pub fn wrap(command: &str) -> Option<String> {
     if command.starts_with("\\builtin") || command.contains("__masa_") {
         return None;
@@ -771,14 +736,13 @@ pub fn wrap(command: &str) -> Option<String> {
     Some(script)
 }
 
-/// What Claude hands to its shell: its own preparations and, inside `eval`, the command.
+/// Claude runs `<setup> && eval '<command>' <suffix>`.
 pub fn wrap_claude(line: &str) -> Option<String> {
     let (before, command, after) = claude_command(line)?;
     let traced = wrap(&command)?.replace('\'', "'\"'\"'");
     Some(format!("{before}&& eval '{traced}'{after}"))
 }
 
-/// What stands before the command, the command itself and what follows it.
 pub fn claude_command(line: &str) -> Option<(&str, String, &str)> {
     let (before, rest) = line.split_once("&& eval '")?;
     let mut command = String::new();
@@ -797,7 +761,6 @@ pub fn claude_command(line: &str) -> Option<(&str, String, &str)> {
     Some((before, command, after))
 }
 
-/// Reads a step's line: its number, how many there are, the exit code, the time and the rest.
 fn told(line: &str) -> Option<(usize, usize, i32, f32, bool)> {
     let (count, rest) = line.split_once(": ")?;
     let (now, all) = count.split_once('/')?;
@@ -813,11 +776,9 @@ fn told(line: &str) -> Option<(usize, usize, i32, f32, bool)> {
     ))
 }
 
-/// The steps of a finished command; empty when it was not a chain. The second is what the shell
-/// said after the last step.
 pub fn steps(command: &str, output: &str) -> (Vec<Ran>, String) {
     let mut seen = Vec::new();
-    // Claude puts the code of the whole in front, but every step tells its own.
+    // Claude prefixes the output with the overall exit code.
     let mut rest = match output.split_once('\n') {
         Some((first, rest)) if first.starts_with("Exit code ") => rest,
         _ => output,

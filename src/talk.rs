@@ -1,4 +1,4 @@
-//! A command in a terminal of its own, so that its questions can be answered.
+//! Runs interactive commands in a pseudo-terminal.
 use crate::agents::{Group, search_path};
 use anyhow::{Context, Result};
 use std::{
@@ -14,10 +14,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Silence after which the command is taken to wait for an answer.
 const QUIET: Duration = Duration::from_millis(1200);
 const LOOK: Duration = Duration::from_millis(100);
-/// How much of what it printed is kept, in bytes.
 const KEPT: usize = 256 * 1024;
 const COLUMNS: u16 = 160;
 const ROWS: u16 = 50;
@@ -80,7 +78,7 @@ impl Talk {
         // SAFETY: only makes system calls that are allowed between fork and exec.
         unsafe {
             shell.pre_exec(|| {
-                // Ctrl+C would do nothing if whoever started this ignores it.
+                // An ignored SIGINT is inherited and would disable Ctrl+C.
                 libc::signal(libc::SIGINT, libc::SIG_DFL);
                 libc::signal(libc::SIGQUIT, libc::SIG_DFL);
                 if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
@@ -90,7 +88,7 @@ impl Talk {
             })
         };
         let mut child = crate::alone(|| shell.spawn())?;
-        // Its copies of the terminal would keep the reading below from ending.
+        // Close our copy of the slave side so that the reader gets EOF.
         drop(shell);
         let group = Group(child.id() as i32);
         let heard = Arc::new(Mutex::new(Heard::default()));
@@ -109,7 +107,6 @@ impl Talk {
         let ends = heard.clone();
         std::thread::spawn(move || {
             let status = child.wait();
-            // What it said last may still be on its way.
             std::thread::sleep(LOOK);
             let code = status.map(|s| s.code().unwrap_or(128 + s.signal().unwrap_or(0)));
             ends.lock().unwrap().code = Some(code.unwrap_or(-1));
@@ -122,7 +119,6 @@ impl Talk {
         })
     }
 
-    /// Types it and presses Enter; `^C` and its like are pressed as keys.
     pub fn say(&self, text: &str) -> Result<()> {
         let key = text.strip_prefix('^').filter(|key| key.len() == 1);
         let bytes = match key.and_then(|key| key.bytes().next()) {
@@ -133,7 +129,6 @@ impl Talk {
         keyboard.write_all(&bytes).context("terminal")
     }
 
-    /// Waits until it has said something and gone quiet, or has ended, and takes what it said.
     pub async fn listen(
         &self,
         patience: Duration,
@@ -153,7 +148,6 @@ impl Talk {
     }
 }
 
-/// What a terminal would show in the end, without colors and overwritten lines.
 fn plain(text: &str) -> String {
     let mut lines = vec![Vec::new()];
     let mut column = 0;

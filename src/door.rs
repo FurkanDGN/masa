@@ -1,5 +1,4 @@
-//! `masa kapi`: the one MCP server every agent starts with. A few small tools stand in for
-//! hundreds, and everything that leaves the project folder passes the user first.
+//! `masa kapi`: the MCP server given to every agent.
 use crate::permits::Permit;
 use crate::texts::{to_model, to_user};
 use crate::{
@@ -37,13 +36,11 @@ use tokio::{
 };
 
 const OUTPUT: usize = 8000;
-/// How long a command that asks questions may stay silent; and the most an agent can ask for.
 const LISTEN: Duration = Duration::from_secs(10);
 const LONGEST_LISTEN: Duration = Duration::from_secs(10 * 60);
 const LOOK: Duration = Duration::from_millis(250);
 const LEARN: Duration = Duration::from_secs(40);
 const COMMAND: Duration = Duration::from_secs(20 * 60);
-/// These only read, so they run without asking.
 const READING: [&str; 11] = [
     "git fetch",
     "git ls-remote",
@@ -57,7 +54,6 @@ const READING: [&str; 11] = [
     "gh run list",
     "gh repo view",
 ];
-/// Cluster objects that hold no secrets.
 const CLUSTER: [&str; 34] = [
     "pod",
     "pods",
@@ -100,23 +96,16 @@ pub struct Door {
     folder: PathBuf,
     job: String,
     agent: String,
-    /// Another agent does the work; this one may only look.
     pub reads: bool,
     open: Mutex<HashMap<String, Slot>>,
-    /// What commands left running; it ends together with the door.
     left: Mutex<Vec<Group>>,
-    /// Seconds after which Claude no longer waits for a command.
     pub patience: Option<u64>,
-    /// Commands that ask questions, by the number the agent answers to.
     talks: Mutex<HashMap<u64, Arc<Talk>>>,
-    /// Commands that went to the background.
     behind: Mutex<JoinSet<()>>,
 }
 
-/// When the work itself started, after the user's yes.
 type Began = OnceLock<Instant>;
 
-/// Calls to one server wait for each other, calls to different ones do not.
 type Slot = Arc<tokio::sync::Mutex<Option<Connection>>>;
 
 impl Door {
@@ -148,7 +137,6 @@ impl Door {
         Ok(door)
     }
 
-    /// Answers side by side, so a long command does not hold up the rest.
     pub async fn serve(self) -> Result<()> {
         let door = Arc::new(self);
         let mut lines = BufReader::new(tokio::io::stdin()).lines();
@@ -219,7 +207,6 @@ impl Door {
         }
     }
 
-    /// Claude's own tools ask here when they reach outside the folder.
     async fn allow(&self, asked: &Value) -> Value {
         let input = &asked["input"];
         let field = |name: &str| input[name].as_str().map(String::from);
@@ -250,7 +237,6 @@ impl Door {
         self.work(tool, input, &Began::new()).await
     }
 
-    /// Like `call`, but a long one goes on behind; its result comes back through Masa.
     pub async fn call_or_leave(self: &Arc<Self>, tool: &str, input: &Value) -> Result<String> {
         let asked = SystemTime::now();
         let began = Arc::new(Began::new());
@@ -491,7 +477,6 @@ impl Door {
         })
     }
 
-    /// The end of a job: its last few questions with what was answered.
     fn read_job(&self, id: &str) -> Result<String> {
         let store = Store::open(self.root.clone())?;
         let (jobs, _) = store.jobs()?;
@@ -620,7 +605,6 @@ impl Door {
     async fn run(&self, command: &str, reason: String, began: &Began) -> Result<String> {
         self.may_run(command, reason).await?;
         began.set(Instant::now()).ok();
-        // What goes wrong is told under the step it belongs to.
         let traced = trace::wrap(command).map(|script| format!("exec 2>&1\n{script}"));
         let line = live::tell_own(traced.as_deref().unwrap_or(command), command);
         let child = crate::start(
@@ -651,7 +635,6 @@ impl Door {
         Ok(text)
     }
 
-    /// For whatever may change something.
     async fn permit(&self, reason: String, action: String, permit: Permit) -> Result<()> {
         if self.reads {
             bail!(to_model::ONLY_READS);
@@ -673,7 +656,6 @@ impl Door {
         Ok(())
     }
 
-    /// Long output goes to a file; the agent sees both ends of it.
     fn fit(&self, text: String) -> Result<String> {
         let length = text.chars().count();
         if length <= OUTPUT {
@@ -694,7 +676,6 @@ impl Door {
     }
 }
 
-/// The time in milliseconds, never the same twice.
 pub(crate) fn stamp() -> u64 {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let now = crate::model::now_millis();
@@ -713,7 +694,6 @@ async fn connect(root: &Path, name: &str, server: &Server) -> Result<Connection>
     Connection::open(&server).await
 }
 
-/// Asks every server for its tools once, so the agents can search them without starting any.
 pub async fn learn_tools(root: &Path) -> Result<()> {
     let mut catalog = Catalog::load(root);
     let mut asked = tokio::task::JoinSet::new();
@@ -741,7 +721,7 @@ fn only_reads(command: &str) -> bool {
     let plain = !command.contains([
         ';', '|', '&', '<', '>', '$', '`', '\n', '(', '"', '\'', '\\',
     ]);
-    // An option can turn a reading git command into one that runs a program.
+    // Some options make read-only git commands run other programs.
     let git_option = command.starts_with("git ") && command.contains(" -");
     if !plain || git_option || command.contains("ext::") {
         return false;
@@ -754,8 +734,7 @@ fn only_reads(command: &str) -> bool {
         })
 }
 
-/// A kubectl command that only looks. Unknown options fail, because some of them write, reach
-/// other servers or start programs.
+/// Unknown options are rejected: some write, change the server or start programs.
 fn reads_cluster(command: &str) -> bool {
     let mut words = command.split_whitespace();
     if words.next() != Some("kubectl") {
@@ -807,7 +786,7 @@ fn reads_cluster(command: &str) -> bool {
     }
 }
 
-/// `izin` is for the claude program itself, the model does not call it.
+/// `izin` is called by the claude CLI, not by the model.
 fn tools(asks: bool) -> Value {
     let text = |description: &str| json!({ "type": "string", "description": description });
     let tool = |name: &str, description: &str, fields: Value, required: &[&str]| {

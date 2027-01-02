@@ -1,11 +1,9 @@
-//! News from the other jobs, without leaving the one on the screen: a small pill that says
-//! how many work, and a card that slides in when one of them waits for the user.
 use super::view::{breathing_dot, dot, provider_color};
 use super::*;
 use crate::island::{Row, Shown};
 use gpui_kit::{
     component::{
-        ActiveTheme as _, IconName, Sizable as _,
+        ActiveTheme as _, Icon, IconName, Sizable as _,
         button::{Button, ButtonVariants as _},
         h_flex,
         input::Input,
@@ -16,9 +14,8 @@ use gpui_kit::{
 };
 
 const SLIDE: Duration = Duration::from_millis(260);
-/// News without a question leaves by itself after this.
 const LINGER: Duration = Duration::from_secs(15);
-const PILL: f32 = 225.;
+pub(super) const PILL: f32 = 225.;
 const PILL_OPEN: f32 = 380.;
 const LINE: f32 = 50.;
 const LINES: usize = 7;
@@ -26,7 +23,6 @@ const LINES: usize = 7;
 pub(super) struct Toast {
     pub(super) job: String,
     born: u64,
-    /// Last words of the answer, where the question is.
     words: Entity<TextViewState>,
 }
 
@@ -35,7 +31,6 @@ impl Workspace {
         self.toasts.first().map(|toast| toast.job.as_str())
     }
 
-    /// As if the last question had been asked somewhere else.
     #[doc(hidden)]
     pub fn forget_seen(&mut self, id: &str) {
         let sessions = self.job_mut(id).map(|job| job.sessions.values_mut());
@@ -46,8 +41,7 @@ impl Workspace {
         &self.reply_box
     }
 
-    /// Something in another job is ready for the user.
-    pub(super) fn tell_of(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(super) fn add_toast(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.selected.as_deref() == Some(id) && self.settings_page.is_none() {
             return;
         }
@@ -66,7 +60,7 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(LINGER).await;
-                let stays = this.update(cx, |this, cx| this.lingers(born, cx));
+                let stays = this.update(cx, |this, cx| this.toast_stays(born, cx));
                 if !stays.unwrap_or(false) {
                     return;
                 }
@@ -76,7 +70,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn lingers(&mut self, born: u64, cx: &mut Context<Self>) -> bool {
+    fn toast_stays(&mut self, born: u64, cx: &mut Context<Self>) -> bool {
         let Some(ix) = self.toasts.iter().position(|t| t.born == born) else {
             return false;
         };
@@ -92,7 +86,6 @@ impl Workspace {
         false
     }
 
-    /// Lets go of cards whose job was opened or went on.
     pub(super) fn tidy_toasts(&mut self) {
         let on_screen = self.settings_page.is_none();
         let open = self.selected.clone().filter(|_| on_screen);
@@ -119,7 +112,6 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The user's answer to an agent that stopped to ask; it goes on in the same place.
     pub fn reply_in(
         &mut self,
         id: &str,
@@ -293,7 +285,6 @@ impl Workspace {
         Some(card.into_any_element())
     }
 
-    /// Everything that works or waits, the job on the screen included.
     fn active(&self) -> Vec<&Job> {
         let order = view::rail_order(&self.jobs, "", false).into_iter();
         order
@@ -301,7 +292,6 @@ impl Workspace {
             .collect()
     }
 
-    /// What the menu bar shows; nothing while no job works or waits.
     pub fn island(&self) -> Option<Shown> {
         let jobs = self.active();
         let working = jobs.iter().filter(|j| j.is_running() && !j.asking).count();
@@ -324,7 +314,6 @@ impl Workspace {
         })
     }
 
-    /// The question of a job that can be answered with a press.
     pub(super) fn asked_by(&self, job: &Job) -> Option<island::Question> {
         if job.waiting() != Some(Waiting::Asking) {
             return None;
@@ -342,7 +331,6 @@ impl Workspace {
     pub(super) fn pill(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let jobs = self.active();
         let here = |job: &Job| self.selected.as_ref() == Some(&job.id);
-        // The summary already shows all of this.
         if self.selected.is_none() || jobs.iter().all(|j| here(j)) {
             return None;
         }
@@ -366,7 +354,16 @@ impl Workspace {
             .child(div().truncate().child(match open {
                 true => to_user::tables(jobs.len(), working, waiting),
                 false => to_user::busy(working, waiting),
-            }));
+            }))
+            .child(div().flex_1())
+            .child(
+                Icon::new(match open {
+                    true => IconName::ChevronUp,
+                    false => IconName::ChevronDown,
+                })
+                .xsmall()
+                .text_color(muted),
+            );
         let shown = jobs.len().min(LINES);
         let lines: Vec<_> = jobs
             .iter()

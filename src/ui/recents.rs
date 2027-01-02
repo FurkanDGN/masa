@@ -1,4 +1,3 @@
-//! What the user looked at last, waiting behind the right edge of the window.
 use super::view::{breathing_dot, dot, fades, provider_color, whole_name};
 use super::*;
 use gpui_kit::{
@@ -7,18 +6,14 @@ use gpui_kit::{
 };
 
 const SLIDE: Duration = Duration::from_millis(220);
-/// A pointer that slips off the list for a moment does not close it.
 const SLIP: Duration = Duration::from_millis(110);
 const EDGE: f32 = 24.;
 const WIDE: f32 = 340.;
 const KEPT: usize = 1000;
 const LINE: f32 = 30.;
-/// More lines come when less than this is left below.
 const AHEAD: Pixels = px(400.);
-/// One for each area. None of them already means an agent or a state.
 const AREAS: [u32; 5] = [0xA78BFA, 0x2DD4BF, 0xF472B6, 0xA3E635, 0x94A3B8];
 
-/// Where a job belongs, for the lists that mix all of them.
 #[derive(Clone, PartialEq)]
 pub(super) struct Place {
     pub(super) area: String,
@@ -32,18 +27,14 @@ fn area_color(at: usize) -> Hsla {
 
 #[derive(Default)]
 pub(super) struct Recents {
-    /// Jobs by when they were looked at, the latest first.
     looked: Vec<String>,
-    /// `None` until it first opens.
     open: Option<bool>,
     closed: Option<Instant>,
-    /// The pointer is at the edge or on the open list.
     near: bool,
     pointing: Option<Task<()>>,
-    /// How many jobs come at once, and how many times they came.
     page: usize,
     pages: usize,
-    /// The order it opened with. A click must not move the lines under the pointer.
+    /// Fixed while open so that rows do not move under the pointer.
     order: Vec<String>,
     scroll: ScrollHandle,
 }
@@ -78,11 +69,9 @@ impl Workspace {
         looked.retain(|old| old != id);
         looked.insert(0, id.into());
         looked.truncate(KEPT);
-        // Only the order is lost when this fails.
         self.backend.store.save_looked(looked).ok();
     }
 
-    /// Sorts by when the user looked, then by when something last happened.
     pub(super) fn look_order(&self, job: &Job) -> (usize, std::cmp::Reverse<u64>) {
         let place = self.recents.looked.iter().position(|id| *id == job.id);
         (
@@ -97,7 +86,6 @@ impl Workspace {
         let order = self.recents.order.iter().enumerate();
         let order: HashMap<_, _> = order.map(|(ix, id)| (id.as_str(), ix)).collect();
         jobs.sort_by_key(|job| {
-            // A job that came after it opened goes to the top.
             let kept = order.get(job.id.as_str()).map_or(0, |ix| ix + 1);
             (kept, self.look_order(job))
         });
@@ -114,8 +102,6 @@ impl Workspace {
         })
     }
 
-    /// The same by project, the project looked at last first. Every page has its own groups,
-    /// so that a page that comes later moves nothing above it.
     fn recent_groups(&self) -> Vec<(Place, Vec<&Job>)> {
         let mut groups: Vec<(Place, Vec<&Job>)> = Vec::new();
         let page = self.recents.page.max(1);
@@ -186,7 +172,6 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// Only the title, unless something goes on in there; the time shows under the pointer.
     fn recent_line(&self, job: &Job, cx: &mut Context<Self>) -> AnyElement {
         let id = job.id.clone();
         let here = self.settings_page.is_none() && self.selected.as_ref() == Some(&id);
@@ -198,6 +183,13 @@ impl Workspace {
                 let name = SharedString::from(format!("recent-works-{id}"));
                 Some(breathing_dot(name, provider_color(answer.provider)).into_any_element())
             }
+            (None, None) => None,
+        };
+        let state = match (job.waiting(), job.working()) {
+            (Some(Waiting::Asking), _) => Some(to_user::ASKING),
+            (Some(Waiting::Failed), _) => Some(to_user::FAILED),
+            (Some(Waiting::Finished), _) => Some(to_user::FINISHED),
+            (None, Some(_)) => Some(to_user::WRITING),
             (None, None) => None,
         };
         let ago = to_user::ago(now_millis().saturating_sub(job.updated_at));
@@ -221,6 +213,10 @@ impl Workspace {
             })
             .hover(|this| this.bg(cx.theme().secondary))
             .child(whole_name("name", job.title.clone(), job.whole_title(), 64.).flex_1())
+            .children(state.map(|state| {
+                let state = div().flex_shrink_0().child(state).text_xs();
+                state.text_color(cx.theme().muted_foreground)
+            }))
             .children(mark)
             .child(
                 h_flex()
@@ -247,7 +243,7 @@ impl Workspace {
         self.recents.open == Some(true)
     }
 
-    /// GPUI's own hover would still see a pointer that has left the window over the edge.
+    /// GPUI hover does not end when the pointer leaves the window.
     pub(super) fn mouse_near_edge(
         &mut self,
         event: &MouseMoveEvent,
@@ -264,12 +260,7 @@ impl Workspace {
         }
         self.recents.near = over;
         if over && !self.recents_open() {
-            // Enough to fill the window, so that there is something to scroll.
-            let lines = f32::from(window.viewport_size().height) / LINE;
-            (self.recents.page, self.recents.pages) = (lines as usize + 5, 1);
-            self.recents.scroll.set_offset(Point::default());
-            self.recents.order.clear();
-            self.recents.order = self.recents().iter().map(|job| job.id.clone()).collect();
+            self.reset_recents(window);
         }
         let rest = match over {
             true => Duration::from_millis(self.settings.side_after),
@@ -290,9 +281,25 @@ impl Workspace {
         }));
     }
 
+    fn reset_recents(&mut self, window: &Window) {
+        let lines = f32::from(window.viewport_size().height) / LINE;
+        (self.recents.page, self.recents.pages) = (lines as usize + 5, 1);
+        self.recents.scroll.set_offset(Point::default());
+        self.recents.order.clear();
+        self.recents.order = self.recents().iter().map(|job| job.id.clone()).collect();
+    }
+
+    pub(super) fn open_recents(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.recents_open() {
+            self.reset_recents(window);
+        }
+        (self.recents.near, self.recents.pointing) = (true, None);
+        (self.recents.open, self.recents.closed) = (Some(true), None);
+        cx.notify();
+    }
+
     pub(super) fn recents_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let open = self.recents_open();
-        // Once it has slid away it must not do so again when the page around it comes back.
         let closed = self.recents.closed;
         let slides = closed.is_some_and(|at| at.elapsed() < SLIDE);
         let list = (open || slides).then(|| {

@@ -27,7 +27,7 @@ use crate::{
     models::{self, Model},
     permits::{self, Permit, Permits, Refused},
     shelf::Shelf,
-    store::{Settings, Store},
+    store::{Settings, Store, Way},
     watch::{self, Watch},
 };
 use gpui_kit::{
@@ -124,32 +124,23 @@ actions!(
     ]
 );
 
-/// How often the menu bar may change.
 const ISLAND_APART: Duration = Duration::from_secs(1);
 const MODELS_APART: u64 = 6 * 60 * 60 * 1000;
-/// The pointer has to rest this long, and may be away this long.
 const HOVER: Duration = Duration::from_millis(180);
-/// How often Masa sees whether something it waits for is due.
 const WATCH: Duration = Duration::from_secs(3);
-/// Milliseconds after which an open list, or a finished answer, asks for the limits again.
+/// Milliseconds.
 const LIMITS_FRESH: u64 = 30 * 1000;
 const LIMITS_APART: u64 = 5 * 60 * 1000;
-/// From this percent on a limit is shown beside its agent.
 const NEARLY_FULL: u32 = 80;
-/// How often the helper checks whether it is time to look around.
 const CHECK: Duration = Duration::from_secs(60);
-/// Notification tag for what the helper says.
 const HELPER: &str = "maskot";
 const CHEER: Duration = Duration::from_secs(4);
-/// Longer than the pause before a held key starts repeating.
+/// Longer than the key repeat delay.
 const HELD: Duration = Duration::from_millis(600);
-/// Two presses of ⌘ within this time count as one gesture.
 const DOUBLE_TAP: Duration = Duration::from_millis(400);
 
-/// The list has the keyboard.
 const LIST: Option<&str> = Some("RailList");
 
-/// The library's own selection color is lost on the dark cards.
 pub fn follow_system(window: &mut Window, cx: &mut App) {
     Theme::sync_system_appearance(Some(window), cx);
     Theme::update(cx, |theme| theme.selection = hsla(0.6, 0.9, 0.6, 0.45));
@@ -161,6 +152,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-enter", AllowAction, None),
         KeyBinding::new("cmd-f", FindJob, None),
         KeyBinding::new("escape", Escape, None),
+        // Otherwise Escape stops the agent instead of closing the menu.
+        KeyBinding::new("escape", gpui_kit::base::actions::Cancel, Some("PopupMenu")),
         KeyBinding::new("cmd-shift-backspace", TrashJob, None),
         KeyBinding::new("cmd-l", ToggleList, None),
         KeyBinding::new("cmd-shift-n", NewProject, None),
@@ -209,7 +202,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-backspace", DropReminder, None),
         KeyBinding::new("cmd-/", ShowKeys, None),
         KeyBinding::new("cmd-k", ParkThought, None),
-        // In the text box these move the cursor, so there they step only while it is empty.
+        // Only while the text box is empty; otherwise these move the cursor.
         KeyBinding::new("cmd-left", EarlierTurn, None),
         KeyBinding::new("cmd-right", LaterTurn, None),
         KeyBinding::new("left", ArrowLeft, Some("Input")),
@@ -228,7 +221,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-j", NextWaiting, None),
         KeyBinding::new("cmd-[", PreviousJob, None),
         KeyBinding::new("cmd-]", NextJob, None),
-        // The same two keys on a Turkish Q keyboard.
+        // Same physical keys on a Turkish Q layout.
         KeyBinding::new("cmd-ğ", PreviousJob, None),
         KeyBinding::new("cmd-ü", NextJob, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
@@ -241,7 +234,6 @@ pub fn bind_keys(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| cx.quit());
 }
 
-/// Every agent knows what is ringing, in a line each.
 fn with_alarms(prompt: String, alarms: &[alarm::Alarm]) -> String {
     if alarms.is_empty() {
         return prompt;
@@ -250,14 +242,11 @@ fn with_alarms(prompt: String, alarms: &[alarm::Alarm]) -> String {
     to_model::with_alarms(&lines.join("\n"), &prompt)
 }
 
-/// Where the user is in a long answer.
 #[derive(Default)]
 struct Place {
     scroll: ScrollHandle,
-    /// The user went up to read; new text must not pull them down.
     loose: bool,
     moved: bool,
-    /// Size of the answer when its end was last on the screen.
     size: Option<usize>,
     changed: Option<Instant>,
 }
@@ -272,51 +261,40 @@ pub struct Backend {
     pub store: Store,
     pub agents: Agents,
     pub runtime: Handle,
-    /// Beyin vault already installed on this Mac.
     pub installed_vault: Option<PathBuf>,
 }
 
 /// Job id, turn index, answer index.
 type AnswerKey = (String, usize, usize);
-/// An answer and which of its drawings.
 type DrawingKey = (AnswerKey, usize);
 
-/// What an answer is made of, in the order it is read.
 #[derive(Clone)]
 enum Piece {
-    /// With how much of it is already on screen.
     Text(Entity<TextViewState>, usize),
     Figure(DrawingKey),
     Choices(Vec<String>),
-    /// Still being written.
     Unfinished,
-    /// What the agent did between two pieces of text.
     Did(Range<usize>),
-    /// The user's words, by step.
     Said(usize),
 }
 
 struct Running {
     task: AbortHandle,
-    /// Reaches the agent while it works.
     asides: async_channel::Sender<String>,
 }
 
-/// A job or a project held by the mouse.
 #[derive(Clone)]
 struct RowDrag {
     row: Row,
     name: SharedString,
 }
 
-/// An area held by the mouse.
 #[derive(Clone)]
 struct AreaDrag {
     id: String,
     name: SharedString,
 }
 
-/// An answer card held by the mouse.
 #[derive(Clone)]
 struct CardDrag {
     key: AnswerKey,
@@ -328,7 +306,6 @@ pub struct Workspace {
     pub settings: Settings,
     jobs: Vec<Job>,
     selected: Option<String>,
-    /// The long question is shown in full.
     whole_prompt: bool,
     escaped: Option<Instant>,
     composer: Entity<TextareaState>,
@@ -337,37 +314,25 @@ pub struct Workspace {
     permits: Permits,
     models: HashMap<Provider, Result<Vec<Model>, String>>,
     models_read_at: u64,
-    /// Whose models are on the screen.
     choosing: Option<Provider>,
     over_agent: Option<Provider>,
     over_models: bool,
-    /// Opens or closes the models a moment after the pointer moved.
     pointing: Option<Task<()>>,
     watches: Vec<Watch>,
-    /// Watches whose command runs right now.
     looking_at: HashSet<String>,
     show_limits: bool,
-    /// Pictures and files waiting beside the typed text.
     attached: Vec<PathBuf>,
     written: HashMap<AnswerKey, Vec<Piece>>,
     shows: HashMap<DrawingKey, Entity<Show>>,
-    /// Which figure is playing by itself.
     floor: show::Floor,
     running: HashMap<AnswerKey, Running>,
-    /// Groups of steps, and single steps, the user opened; by the step they start with.
     open_steps: HashSet<(AnswerKey, usize, bool)>,
-    /// Checks that wait for the answer they look at, with what the agent reads when it goes on.
     to_check: HashMap<AnswerKey, Option<String>>,
-    /// Jobs whose title is being thought of.
     being_named: HashSet<String>,
-    /// How far down the user is in each answer on the screen.
     places: HashMap<AnswerKey, Place>,
-    /// The job that was open when the agents were last picked by hand.
     picked_in: Option<String>,
-    /// Other jobs that wait for the user, oldest first.
     toasts: Vec<aside::Toast>,
     reply_box: Entity<InputState>,
-    /// The pointer is on the pill; `None` until it first was.
     peeking: Option<bool>,
     recents: recents::Recents,
     talk: desk::Talk,
@@ -376,60 +341,43 @@ pub struct Workspace {
     alarms: Vec<Alarm>,
     settings_page: Option<(Entity<SettingsPage>, Subscription)>,
     notice: Option<SharedString>,
-    /// Turn on screen; `None` is the latest one.
     viewing: Option<usize>,
     open_card: Option<usize>,
     previous_card: Option<usize>,
     rail_open: bool,
-    /// Projects whose every job shows in the list.
     whole: HashSet<String>,
-    /// Opens the rail if the pointer is still on it by then.
     rail_waits: Option<Task<()>>,
     shelf: Shelf,
-    /// The keyboard is in the list, which keeps the rail open.
     navigating: bool,
     cursor: Option<Row>,
-    /// Picked up with ⌘X, not put down yet.
     held: Option<Row>,
     naming: Option<Naming>,
     name: Entity<InputState>,
     rail_focus: FocusHandle,
     rail_scroll: UniformListScrollHandle,
+    desk_scroll: ScrollHandle,
     search: Entity<InputState>,
-    /// The rail stays open while the user searches.
     searching: bool,
     show_trash: bool,
-    /// Drawing that fills the window.
     stage: Option<DrawingKey>,
     stage_focus: FocusHandle,
-    /// Keeps the shortcuts alive while the text box is off the screen.
     desk_focus: FocusHandle,
-    /// Picture each drawing is showing.
     pictures: HashMap<DrawingKey, usize>,
-    /// Drawing the arrows move through; the first one until another is touched.
     touched: Option<DrawingKey>,
     follow: Follow,
-    /// The helper is looking for something right now.
     looking: bool,
-    /// Failed looks at the alarm list in a row; the user may be off the VPN.
     alarms_missed: u32,
     moods: HashMap<Mood, Arc<RenderImage>>,
     still: Option<Arc<RenderImage>>,
     happy: Option<Task<()>>,
-    /// Runs while the helper waves for a new question; then it stands still.
     waving: Option<Task<()>>,
     show_keys: bool,
-    /// Runs while ⌘ alone is held.
     modifiers: Modifiers,
-    /// When ⌘ was last pressed on its own.
     tapped: Option<Instant>,
     dragging: Option<CardDrag>,
-    /// Permission questions, oldest first.
     questions: Vec<Pending>,
     new_folder: Option<PathBuf>,
-    /// Project the next job goes into, when the user started it there.
     new_in: Option<String>,
-    /// Text typed before any job is selected.
     new_draft: String,
     installing_vault: bool,
     window_active: bool,
@@ -524,7 +472,7 @@ impl Workspace {
                 },
             ),
             cx.observe_keystrokes(|this, event, _, _| {
-                // GPUI reports ⌘ pressed and released on its own as a key of this name.
+                // GPUI reports a lone ⌘ press as a key named "platform".
                 if event.keystroke.key != "platform" {
                     this.tapped = None;
                 }
@@ -594,6 +542,7 @@ impl Workspace {
             name,
             rail_focus: cx.focus_handle(),
             rail_scroll: UniformListScrollHandle::new(),
+            desk_scroll: ScrollHandle::new(),
             search,
             searching: false,
             show_trash: false,
@@ -689,7 +638,6 @@ impl Workspace {
         .detach();
     }
 
-    /// Opens a drawing over the whole window, or closes it.
     fn toggle_stage(&mut self, cx: &mut Context<Self>) {
         self.stage = match self.stage {
             Some(_) => None,
@@ -709,7 +657,6 @@ impl Workspace {
         })
     }
 
-    /// Picture or step on show, and how many there are.
     fn frame(&self, key: &DrawingKey, cx: &App) -> Option<(usize, usize)> {
         if let Some(show) = self.shows.get(key).map(|show| show.read(cx)) {
             return Some((show.at, show.steps()));
@@ -728,7 +675,6 @@ impl Workspace {
             .get(*ix)
     }
 
-    /// Next or previous picture; past the end it goes on to the answer's next drawing.
     fn step_picture(&mut self, key: DrawingKey, by: isize, cx: &mut Context<Self>) {
         let (now, count) = self.frame(&key, cx).unwrap_or_default();
         match now.checked_add_signed(by) {
@@ -757,7 +703,6 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The drawing the arrows would move, if the question on screen has one.
     fn drawing_at_hand(&self, cx: &App) -> Option<DrawingKey> {
         let first = self.first_drawing(cx)?;
         let same_turn = |key: &DrawingKey| (&key.0.0, key.0.1) == (&first.0.0, first.0.1);
@@ -769,7 +714,6 @@ impl Workspace {
         )
     }
 
-    /// The plain arrows belong to the text box while something is written in it.
     fn arrow_picture(&mut self, by: isize, window: &Window, cx: &mut Context<Self>) {
         let writing = self.composer.focus_handle(cx).is_focused(window);
         match self.drawing_at_hand(cx) {
@@ -778,7 +722,6 @@ impl Workspace {
         }
     }
 
-    /// Picture the first drawing of the question on screen is showing.
     pub fn shown_picture(&self, cx: &App) -> Option<usize> {
         Some(self.frame(&self.first_drawing(cx)?, cx)?.0)
     }
@@ -796,7 +739,6 @@ impl Workspace {
     fn question_arrived(&mut self, pending: Pending, cx: &mut Context<Self>) {
         let ask_first = self.settings.ask_first;
         let allowed = self.permits.allows(&pending.question.permit);
-        // Dropping the question answers it with no.
         let Some(job) = self.job_mut(&pending.question.job) else {
             return;
         };
@@ -812,7 +754,7 @@ impl Workspace {
         self.notify_user(Some(&pending.question.job), &text, cx);
         let id = pending.question.job.clone();
         self.questions.push(pending);
-        self.tell_of(&id, cx);
+        self.add_toast(&id, cx);
         cx.notify();
     }
 
@@ -844,7 +786,6 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Keeps the place in the menu bar up to date and does what is pressed there.
     pub fn start_island(&self, window: &Window, cx: &mut Context<Self>) {
         let (tx, presses) = async_channel::unbounded();
         let Some(mut island) = Island::open(tx) else {
@@ -877,7 +818,6 @@ impl Workspace {
             window.activate_window();
             return self.select(job, window, cx);
         }
-        // What was on the screen when it was pressed may have been settled since.
         let asked = self.job(&press.job).and_then(|job| self.asked_by(job));
         let known = asked.is_some_and(|asked| {
             asked.kind == press.kind
@@ -915,7 +855,6 @@ impl Workspace {
         self.permits_changed(cx);
     }
 
-    /// Lets it through from now on, or asks again when `yes` is false.
     pub fn allow_for_good(&mut self, permit: &Permit, yes: bool, cx: &mut Context<Self>) {
         match yes {
             true => self.permits.allow(permit),
@@ -963,7 +902,7 @@ impl Workspace {
                     .filter(|j| j.folder.as_ref() != Some(&folder))
                 {
                     job.folder = Some(folder);
-                    // A session belongs to the folder it started in.
+                    // Sessions are bound to the folder they started in.
                     job.sessions.clear();
                 }
                 self.save_job(&id, cx);
@@ -977,7 +916,6 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Folders become the job's folder, everything else goes along with the next message.
     pub fn take_in(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
         let (folders, files): (Vec<_>, Vec<_>) = paths.iter().partition(|p| p.is_dir());
         if let (Some(folder), true) = (folders.first(), files.is_empty()) {
@@ -998,7 +936,6 @@ impl Workspace {
         cx.notify();
     }
 
-    /// False leaves the clipboard to the text box.
     fn paste(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
         let mut pictures = Vec::new();
         for entry in item.entries() {
@@ -1011,7 +948,7 @@ impl Workspace {
                 _ => {}
             }
         }
-        // Copied text often brings a picture of itself.
+        // Copied text often includes an image of itself.
         if pictures.is_empty() || item.text().is_some_and(|text| !text.trim().is_empty()) {
             return false;
         }
@@ -1031,7 +968,6 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Asks every agent, unless that was done less than `apart` milliseconds ago.
     fn read_models(&mut self, cx: &mut Context<Self>) {
         if now_millis() < self.models_read_at.saturating_add(MODELS_APART) {
             return;
@@ -1047,7 +983,6 @@ impl Workspace {
                 let models = work.await.map_err(Into::into).flatten();
                 let models = models.map_err(|error: anyhow::Error| format!("{error:#}"));
                 this.update(cx, |this, cx| {
-                    // A list that could not be read again is still better than none.
                     if models.is_ok() || !matches!(this.models.get(&provider), Some(Ok(_))) {
                         if let Some((page, _)) = &this.settings_page {
                             let models = models.clone();
@@ -1063,7 +998,6 @@ impl Workspace {
         }
     }
 
-    /// The pointer came over an agent's button, or left it.
     pub fn point_at(&mut self, provider: Provider, over: bool, cx: &mut Context<Self>) {
         if over {
             self.over_agent = Some(provider);
@@ -1071,17 +1005,16 @@ impl Workspace {
         } else if self.over_agent == Some(provider) {
             self.over_agent = None;
         }
-        self.settle_models(cx);
+        self.update_model_menu(cx);
     }
 
-    /// The same for the open list of models.
     pub fn point_at_models(&mut self, over: bool, cx: &mut Context<Self>) {
         self.over_models = over;
-        self.settle_models(cx);
+        self.update_model_menu(cx);
     }
 
-    /// Button and list tell of the pointer in any order, so only where it rests counts.
-    fn settle_models(&mut self, cx: &mut Context<Self>) {
+    /// Hover events of the button and the list arrive in any order.
+    fn update_model_menu(&mut self, cx: &mut Context<Self>) {
         self.pointing = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(HOVER).await;
             this.update(cx, |this, cx| {
@@ -1101,7 +1034,6 @@ impl Workspace {
         self.choosing
     }
 
-    /// Whoever picks a model wants its answer too.
     pub fn choose_model(&mut self, provider: Provider, id: String, cx: &mut Context<Self>) {
         if !self.settings.targets.contains(&provider) {
             self.settings.targets.push(provider);
@@ -1145,8 +1077,7 @@ impl Workspace {
         }
     }
 
-    /// The fullest limit, once it is worth knowing without asking.
-    fn nearly_full(&self, provider: Provider) -> Option<u32> {
+    fn highest_limit(&self, provider: Provider) -> Option<u32> {
         let limits = self.limits.get(&provider)?.as_ref().ok()?;
         let now = now_millis() / 1000;
         let current = limits.iter().filter(|l| l.resets.is_none_or(|at| at > now));
@@ -1156,13 +1087,11 @@ impl Workspace {
             .filter(|used| *used >= NEARLY_FULL)
     }
 
-    /// Looks at everything agents wait for, and wakes them when there is something.
     pub fn watch(&mut self, cx: &mut Context<Self>) {
         let root = self.backend.store.root().to_path_buf();
         let watches = watch::all(&root);
         for watch in &watches {
             let job = self.job(&watch.job);
-            // Its file could not be read this time; that is no reason to forget the watch.
             if job.is_none() && self.backend.store.has_job(&watch.job) {
                 continue;
             }
@@ -1186,9 +1115,9 @@ impl Workspace {
                 self.look_at(watch, cx);
             }
         }
-        if let Some(text) = self.follow.ring() {
+        if let Some(text) = self.follow.take_due() {
             self.notify_user(None, &text, cx);
-            self.wave(cx);
+            self.start_waving(cx);
             self.save_follow(cx);
             cx.notify();
         }
@@ -1229,7 +1158,7 @@ impl Workspace {
     fn wake_agent(&mut self, mut watch: Watch, cx: &mut Context<Self>) {
         let output = watch.found.take().unwrap_or_default();
         let goes_on = watch.goes_on();
-        // Kept first, so that nothing wakes the agent twice.
+        // Saved first so that the agent is not woken twice.
         match goes_on {
             true => self.keep_watch(&watch, cx),
             false => watch::end(self.backend.store.root(), &watch.id),
@@ -1256,8 +1185,7 @@ impl Workspace {
         }
     }
 
-    /// The agent goes on by itself once its limit starts over.
-    fn rest_until(&mut self, job: &str, agent: Provider, resets: u64, cx: &mut Context<Self>) {
+    fn resume_at_reset(&mut self, job: &str, agent: Provider, resets: u64, cx: &mut Context<Self>) {
         let watch = Watch::for_limit(job, agent, to_user::GOES_ON_AT_RESET, resets);
         self.watches.retain(|kept| kept.id != watch.id);
         match watch.add(self.backend.store.root()) {
@@ -1267,8 +1195,7 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The agent did not say when its limit starts over, so its program is asked.
-    fn rest_when_known(&mut self, key: &AnswerKey, agent: Provider, cx: &mut Context<Self>) {
+    fn look_up_reset(&mut self, key: &AnswerKey, agent: Provider, cx: &mut Context<Self>) {
         let (agents, key) = (self.backend.agents.clone(), key.clone());
         let work = self.backend.runtime.spawn(async move {
             let limits = limits::read(&agents, agent).await.ok()?;
@@ -1282,7 +1209,7 @@ impl Workspace {
                 let last = this.job(&key.0).is_some_and(|j| j.turns.len() == key.1 + 1);
                 let failed = this.answer_mut(&key).map(|a| a.status) == Some(AnswerStatus::Failed);
                 if last && failed && this.settings.go_on_at_reset {
-                    this.rest_until(&key.0, agent, resets, cx);
+                    this.resume_at_reset(&key.0, agent, resets, cx);
                 }
             })
             .ok();
@@ -1290,7 +1217,7 @@ impl Workspace {
         .detach();
     }
 
-    fn end_rests(&mut self, over: impl Fn(&Watch) -> bool) {
+    fn cancel_limit_watches(&mut self, over: impl Fn(&Watch) -> bool) {
         let root = self.backend.store.root();
         self.watches.retain(|watch| {
             let ends = watch.limit && over(watch);
@@ -1359,13 +1286,11 @@ impl Workspace {
         .detach();
     }
 
-    /// Where the agents of this job work.
     fn folder_of(&self, job: &Job) -> PathBuf {
         let own = || self.backend.store.root().join("calisma");
         job.folder.clone().unwrap_or_else(own)
     }
 
-    /// Opens a link of an answer; `id` is the job it was written in.
     pub fn open_link(&mut self, link: &str, id: Option<&str>, cx: &mut Context<Self>) {
         let folder = match id.and_then(|id| self.job(id)) {
             Some(job) => self.folder_of(job),
@@ -1509,8 +1434,7 @@ impl Workspace {
         }
     }
 
-    /// Puts the typed text aside as its own job, without leaving the current one.
-    pub fn park(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn defer_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.typed(cx);
         if text.is_empty() {
             return;
@@ -1525,7 +1449,7 @@ impl Workspace {
         let id = job.id.clone();
         self.jobs.insert(0, job);
         self.save_job(&id, cx);
-        self.place_new(&id, cx);
+        self.add_to_shelf(&id, cx);
         self.attached.clear();
         self.set_draft(String::new(), cx);
         self.composer
@@ -1533,7 +1457,6 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Deleted for good after thirty days; until then it can be taken back.
     pub fn trash(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.job(id).is_some_and(Job::is_running) {
             self.show_notice(to_user::STILL_RUNNING, cx);
@@ -1550,8 +1473,7 @@ impl Workspace {
         self.settle(id, cx);
     }
 
-    /// Going on with a job in the trash takes it out of there.
-    fn take_back(&mut self, id: &str, cx: &mut Context<Self>) {
+    fn restore_if_trashed(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.job(id).is_some_and(|j| j.trashed_at.is_some()) {
             self.restore(id, cx);
         }
@@ -1587,7 +1509,6 @@ impl Workspace {
         self.select(Some(id), window, cx);
     }
 
-    /// ⌘ pressed twice in a row, with nothing in between, opens and closes the shortcut sheet.
     fn modifiers_changed(&mut self, modifiers: Modifiers, cx: &mut Context<Self>) {
         let before = std::mem::replace(&mut self.modifiers, modifiers);
         if modifiers == Modifiers::none() {
@@ -1606,7 +1527,6 @@ impl Workspace {
         }
     }
 
-    /// The open card, or the first one with something to use.
     fn focused_answer(&self) -> Option<(AnswerKey, &Answer)> {
         let (turn, job) = (self.viewed_turn()?, self.selected_job()?);
         let answers = &job.turns[turn].answers;
@@ -1617,7 +1537,6 @@ impl Workspace {
         Some(((job.id.clone(), turn, ix), &answers[ix]))
     }
 
-    /// Asking about answers only works on the latest, finished question.
     fn can_ask(&self) -> bool {
         self.selected_job().is_some_and(|job| {
             !job.is_running() && self.viewed_turn().is_some_and(|t| t + 1 == job.turns.len())
@@ -1694,8 +1613,6 @@ impl Workspace {
         }
     }
 
-    /// Escape closes what is on top; a waiting question gets a no; with nothing
-    /// on top it stops the running answers.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.reply_box.focus_handle(cx).is_focused(window) {
             self.dismiss_toast(window, cx);
@@ -1705,7 +1622,7 @@ impl Workspace {
             cx.notify();
             return;
         }
-        // A held key repeats: the press that closed something must not go on to stop the work.
+        // Ignore key repeat: one press must not both close a panel and stop the agent.
         let held = self.escaped.replace(Instant::now());
         let held = held.is_some_and(|at| at.elapsed() < HELD);
         if self.show_keys || self.stage.is_some() {
@@ -1721,12 +1638,11 @@ impl Workspace {
             self.leave_search(window, cx);
         } else if self.navigating {
             self.close_list(window, cx);
-        } else if !held && self.settings_page.is_none() && self.question().is_some() {
+        } else if self.settings_page.is_some() {
+            self.close_settings(window, cx);
+        } else if !held && self.question().is_some() {
             self.answer_question(false, cx);
-        } else if !held
-            && self.settings_page.is_none()
-            && self.selected_job().is_some_and(Job::is_running)
-        {
+        } else if !held && self.selected_job().is_some_and(Job::is_running) {
             self.stop("Esc", cx);
         } else if !held && self.selected.is_none() && self.is_talking() {
             self.stop_talking(cx);
@@ -1761,7 +1677,6 @@ impl Workspace {
         }
     }
 
-    /// The arrows with ⌘ belong to the text while there is some.
     fn arrows_are_free(&self, cx: &App) -> bool {
         !self.searching
             && self.settings_page.is_none()
@@ -1784,8 +1699,7 @@ impl Workspace {
         }
     }
 
-    /// The helper wakes up with the window: it draws itself, then keeps an eye on things.
-    pub fn wake_helper(&mut self, cx: &mut Context<Self>) {
+    pub fn start_helper(&mut self, cx: &mut Context<Self>) {
         let drawing = self.backend.runtime.spawn_blocking(mascot::still);
         cx.spawn(async move |this, cx| {
             if let Ok(image) = drawing.await {
@@ -1798,7 +1712,7 @@ impl Workspace {
         })
         .detach();
         let runtime = self.backend.runtime.clone();
-        // One after another: together they would take the whole computer for a moment.
+        // Sequential to limit CPU load.
         cx.spawn(async move |this, cx| {
             for mood in Mood::ALL {
                 let drawing = runtime.spawn_blocking(move || mascot::animate(mood));
@@ -1859,7 +1773,7 @@ impl Workspace {
                         this.alarms = alarms.clone();
                         if let Some(text) = this.follow.hear(&alarms) {
                             this.notify_user(None, &text, cx);
-                            this.wave(cx);
+                            this.start_waving(cx);
                         }
                     }
                     Err(_) => this.alarms_missed += 1,
@@ -1873,7 +1787,6 @@ impl Workspace {
         .detach();
     }
 
-    /// Looks into new alarms by itself, so the user gets a cause and not just a name.
     fn explain_alarms(&mut self, cx: &mut Context<Self>) {
         let Some(provider) = self.helper_agent().filter(|_| !self.looking) else {
             return;
@@ -1893,7 +1806,7 @@ impl Workspace {
                 this.looking = false;
                 if let Ok(Some(found)) = found {
                     this.notify_user(None, &found.text, cx);
-                    this.wave(cx);
+                    this.start_waving(cx);
                     this.follow.explain(found);
                     this.save_follow(cx);
                 }
@@ -1924,7 +1837,7 @@ impl Workspace {
         self.follow.current().is_some() || self.jobs.iter().any(|j| j.asking)
     }
 
-    fn wave(&mut self, cx: &mut Context<Self>) {
+    fn start_waving(&mut self, cx: &mut Context<Self>) {
         self.waving = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(CHEER).await;
             this.update(cx, |this, cx| {
@@ -1935,7 +1848,7 @@ impl Workspace {
         }));
     }
 
-    fn cheer(&mut self, cx: &mut Context<Self>) {
+    fn show_happy(&mut self, cx: &mut Context<Self>) {
         self.happy = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(CHEER).await;
             this.update(cx, |this, cx| {
@@ -1947,7 +1860,6 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Goes to the empty desk, ready to talk to the helper.
     fn ask_helper(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.select(None, window, cx);
         self.talk_box
@@ -1984,7 +1896,7 @@ impl Workspace {
                 match found {
                     Ok(Some(reminder)) => {
                         this.notify_user(None, &reminder.text, cx);
-                        this.wave(cx);
+                        this.start_waving(cx);
                         this.follow.add(reminder);
                         this.save_follow(cx);
                     }
@@ -2012,7 +1924,6 @@ impl Workspace {
         &mut self.follow
     }
 
-    /// Continues the job the reminder is about, or starts one for it.
     pub fn choose(&mut self, choice: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(reminder) = self.follow.current().cloned() else {
             return;
@@ -2024,12 +1935,11 @@ impl Workspace {
         self.select(job, window, cx);
         let prompt = [&choice.prompt, to_model::CONTEXT, &reminder.text].concat();
         if self.start_with_one(prompt, choice.label.clone(), choice.folder.clone(), cx) {
-            // Going on with its job may have taken it away already.
             if self.follow.current() == Some(&reminder) {
                 self.follow.take();
             }
             self.save_follow(cx);
-            self.cheer(cx);
+            self.show_happy(cx);
         }
     }
 
@@ -2045,8 +1955,6 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Tells the user through macOS, only while Masa is not in front. `job` opens on click;
-    /// without one the helper does.
     fn notify_user(&self, job: Option<&str>, text: &str, cx: &App) {
         if self.window_active {
             return;
@@ -2059,7 +1967,6 @@ impl Workspace {
         });
     }
 
-    /// Clicking a notification brings the window forward with what it was about.
     pub fn listen_for_clicks(&self, window: &Window, cx: &mut Context<Self>) {
         let (handle, this) = (window.window_handle(), cx.entity().downgrade());
         cx.on_system_notification_response(move |response, cx| {
@@ -2105,7 +2012,6 @@ impl Workspace {
         }
     }
 
-    /// Back is towards older jobs, further down the list; forward is towards newer ones.
     fn step(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
         let places = self.shelf.places();
         let here = |job: &&Job| places.of(job).is_some_and(|spot| spot.0 == self.shelf.area);
@@ -2129,30 +2035,49 @@ impl Workspace {
 
     pub fn toggle_target(&mut self, provider: Provider, cx: &mut Context<Self>) {
         let targets = &mut self.settings.targets;
-        if let Some(ix) = targets.iter().position(|p| *p == provider) {
-            targets.remove(ix);
-        } else {
-            targets.push(provider);
+        match targets.iter().position(|p| *p == provider) {
+            _ if targets.len() < 2 => *targets = vec![provider],
+            Some(ix) => _ = targets.remove(ix),
+            None => targets.push(provider),
         }
+        self.picked(cx);
+    }
+
+    fn picked(&mut self, cx: &mut Context<Self>) {
         self.picked_in = self.selected.clone();
         self.save_settings(cx);
         cx.notify();
     }
 
-    /// Picks who does the work; the others check it or only read.
-    pub fn let_do(&mut self, provider: Provider, cx: &mut Context<Self>) {
+    pub fn set_worker(&mut self, provider: Provider, cx: &mut Context<Self>) {
         let targets = &mut self.settings.targets;
-        if let Some(ix) = targets.iter().position(|p| *p == provider) {
-            targets[..=ix].rotate_right(1);
-        }
-        self.save_settings(cx);
-        cx.notify();
+        targets.retain(|p| *p != provider);
+        targets.insert(0, provider);
+        self.picked(cx);
     }
 
-    pub fn let_others_check(&mut self, check: bool, cx: &mut Context<Self>) {
-        self.settings.others_check = check;
-        self.save_settings(cx);
-        cx.notify();
+    pub fn let_help(&mut self, provider: Provider, cx: &mut Context<Self>) {
+        let targets = &mut self.settings.targets;
+        targets.retain(|p| *p != provider);
+        targets.push(provider);
+        self.picked(cx);
+    }
+
+    pub fn choose_way(&mut self, way: Way, cx: &mut Context<Self>) {
+        if way == Way::Alone {
+            self.settings.targets.truncate(1);
+            return self.picked(cx);
+        }
+        if self.settings.targets.len() < 2 {
+            let mut others = Provider::ALL.into_iter();
+            let second = others.find(|p| !self.settings.targets.contains(p) && self.has_agent(*p));
+            let Some(second) = second else {
+                return self.show_notice(to_user::NO_SECOND, cx);
+            };
+            self.settings.targets.push(second);
+        }
+        self.settings.others_check = way == Way::Checked;
+        self.picked(cx);
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2169,7 +2094,6 @@ impl Workspace {
         }
     }
 
-    /// Returns false when nothing was sent, so the caller keeps the user's text.
     pub fn send(&mut self, prompt: String, targets: Vec<Provider>, cx: &mut Context<Self>) -> bool {
         self.send_as(prompt, None, targets, cx)
     }
@@ -2185,14 +2109,12 @@ impl Workspace {
             return self.hand_over(prompt, label, targets, cx);
         }
         if self.selected_job().is_some_and(Job::is_running) {
-            self.say_meanwhile(prompt, cx);
+            self.send_while_running(prompt, cx);
             return true;
         }
         self.ask(self.selected.clone(), prompt, label, targets, cx)
     }
 
-    /// The agents were changed here while another one works. The choice is shared by all jobs,
-    /// so one made elsewhere must not stop anybody.
     fn hands_over(&self, targets: &[Provider]) -> bool {
         let Some(job) = self.selected_job().filter(|job| job.is_running()) else {
             return false;
@@ -2212,7 +2134,6 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> bool {
         let job = self.selected.clone();
-        // Without the agent, asking only says so; nobody is stopped for that.
         if targets.iter().any(|agent| !self.has_agent(*agent)) {
             return self.ask(job, prompt, label, targets, cx);
         }
@@ -2223,7 +2144,6 @@ impl Workspace {
         self.ask(job, attach::merge(&said), label, targets, cx)
     }
 
-    /// `job` is where the question goes; a new one without it.
     fn ask(
         &mut self,
         job: Option<String>,
@@ -2252,7 +2172,7 @@ impl Workspace {
             .iter()
             .enumerate()
             .map(|(ix, p)| Answer {
-                // They share one folder, so only the first may change it; the others check it.
+                // Agents share the folder; only the first may write.
                 reads: ix > 0,
                 checks: ix > 0 && self.settings.others_check,
                 ..Answer::running(*p, self.settings.model(*p))
@@ -2273,7 +2193,7 @@ impl Workspace {
                 job.folder = self.new_folder.clone();
                 let id = job.id.clone();
                 self.jobs.insert(0, job);
-                self.place_new(&id, cx);
+                self.add_to_shelf(&id, cx);
                 self.new_in = None;
                 self.show_place(&id, cx);
                 self.has_looked(&id);
@@ -2281,14 +2201,13 @@ impl Workspace {
                 id
             }
         };
-        self.take_back(&id, cx);
+        self.restore_if_trashed(&id, cx);
         let Some(job) = self.job_mut(&id) else {
             return false;
         };
         if job.is_parked() {
             job.title = title_from(&title);
         }
-        // Whoever wrote a label has already said what it is about.
         job.named |= labelled && job.turns.is_empty();
         job.turns.push(turn);
         job.unread = false;
@@ -2313,7 +2232,6 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let notes = notes.await;
             this.update(cx, |this, cx| {
-                // Stopped and gone on with while the notes were looked for.
                 let mut running = this.running.keys();
                 if running.any(|key| key.0 == id && key.1 == turn_ix) {
                     return;
@@ -2342,7 +2260,6 @@ impl Workspace {
         }
     }
 
-    /// `more` is what the agent reads when it goes on with an answer.
     fn start_answer(&mut self, key: AnswerKey, more: Option<String>, cx: &mut Context<Self>) {
         let Some(answer) = self
             .answer_mut(&key)
@@ -2358,13 +2275,14 @@ impl Workspace {
             return;
         }
         let checked = checked.map(|a| (a.provider, a.told()));
-        // Whoever goes on, or was left out of a newer question, no longer waits for its limit.
         let beside: Vec<_> = self
             .job(&key.0)
             .and_then(|job| job.turns.get(key.1))
             .map(|turn| turn.answers.iter().map(|a| a.provider).collect())
             .unwrap_or_default();
-        self.end_rests(|w| w.job == key.0 && (w.agent == provider || !beside.contains(&w.agent)));
+        self.cancel_limit_watches(|w| {
+            w.job == key.0 && (w.agent == provider || !beside.contains(&w.agent))
+        });
         let Some(answer) = self.answer_mut(&key) else {
             return;
         };
@@ -2379,7 +2297,6 @@ impl Workspace {
                 files.extend(attach::split(&more).1);
                 more
             }
-            // Asked once more: what was added on the way belongs to the question.
             None => {
                 files.extend(said.iter().flat_map(|text| attach::split(text).1));
                 let said = said.iter().map(|text| to_model::said_meanwhile(text));
@@ -2421,7 +2338,6 @@ impl Workspace {
             reads: writer.is_some(),
             patience: self.settings.patience(),
         };
-        // Every agent of this question is started before the note goes.
         let last = job
             .turns
             .get(key.1)
@@ -2442,7 +2358,6 @@ impl Workspace {
             asides: say,
         };
         self.running.insert(key.clone(), running);
-        // Said before the agent had even started.
         if self.is_heard(&key.0) {
             let waiting = self.job(&key.0).map(|job| job.queue.clone());
             let running = &self.running[&key];
@@ -2474,21 +2389,18 @@ impl Workspace {
         .detach();
     }
 
-    /// The one that may change things, for an answer that only reads.
     fn writer_beside(&self, key: &AnswerKey) -> Option<&Answer> {
         let answers = &self.job(&key.0)?.turns.get(key.1)?.answers;
         answers.get(key.2).filter(|a| a.reads)?;
         answers.iter().find(|a| !a.reads)
     }
 
-    /// The answer that this one looks at.
     fn checked_by(&self, key: &AnswerKey) -> Option<&Answer> {
         let answers = &self.job(&key.0)?.turns.get(key.1)?.answers;
         answers.get(key.2).filter(|a| a.checks)?;
         self.writer_beside(key)
     }
 
-    /// Starts the checks that waited for this answer, unless it left nothing to check.
     fn let_check(&mut self, done: &AnswerKey, cx: &mut Context<Self>) {
         let Some(turn) = self.job(&done.0).and_then(|job| job.turns.get(done.1)) else {
             return;
@@ -2515,7 +2427,7 @@ impl Workspace {
         }
     }
 
-    /// A stopped run may still speak after the same answer has gone on with a new one.
+    /// Ignores events from a previous run of the same answer.
     fn hear(
         &mut self,
         key: &AnswerKey,
@@ -2571,7 +2483,6 @@ impl Workspace {
                 Event::Output { id, text, failed } => {
                     let mut steps = answer.steps.iter_mut().rev();
                     if let Some(step) = steps.find(|s| s.running && s.id == id) {
-                        // All it printed went to a file, whose end is known already.
                         let text = match text.trim().is_empty() {
                             true => std::mem::take(&mut step.output),
                             false => text,
@@ -2601,7 +2512,6 @@ impl Workspace {
                     answer.error = Some(error);
                     lost_session = true;
                 }
-                // The session is still good, it only met its limit.
                 Event::Limited { error, resets } => {
                     answer.status = AnswerStatus::Failed;
                     answer.error = Some(error);
@@ -2639,8 +2549,8 @@ impl Workspace {
             self.rewrite(key, cx);
         }
         match limited.filter(|_| self.settings.go_on_at_reset) {
-            Some(Some(resets)) => self.rest_until(&key.0, provider, resets, cx),
-            Some(None) => self.rest_when_known(key, provider, cx),
+            Some(Some(resets)) => self.resume_at_reset(&key.0, provider, resets, cx),
+            Some(None) => self.look_up_reset(key, provider, cx),
             None => {}
         }
         if finished {
@@ -2655,7 +2565,6 @@ impl Workspace {
         if !self.job(&key.0).is_some_and(Job::is_running) {
             self.drop_questions(&key.0);
         }
-        // Zero means nobody has looked at the limits yet.
         if self.limits_read_at > 0 {
             self.read_limits(LIMITS_APART, cx);
         }
@@ -2665,7 +2574,6 @@ impl Workspace {
         let rests = self.watches.iter().any(|w| w.limit && w.job == key.0);
         if let Some(job) = self.job_mut(&key.0).filter(|j| !j.is_running()) {
             job.updated_at = now_millis();
-            // Alone and resting, it needs nothing from the user.
             let rests = rests && job.turns.last().is_some_and(|t| t.answers.len() == 1);
             job.unread = !rests;
             let text = match job.waiting() {
@@ -2674,8 +2582,8 @@ impl Workspace {
                 _ => to_user::job_finished(&job.title),
             };
             self.notify_user(Some(&key.0), &text, cx);
-            self.tell_of(&key.0, cx);
-            self.cheer(cx);
+            self.add_toast(&key.0, cx);
+            self.show_happy(cx);
         }
         self.save_job(&key.0, cx);
         self.name_job(&key.0, cx);
@@ -2684,7 +2592,6 @@ impl Workspace {
         }
     }
 
-    /// Gives a job a title that says what it is about, from the agent it already talks to.
     fn name_job(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(job) = self.job(id).filter(|job| !job.named && !job.archived) else {
             return;
@@ -2710,7 +2617,6 @@ impl Workspace {
             let name = work.await.map_err(Into::into).flatten();
             this.update(cx, |this, cx| {
                 this.being_named.remove(&id);
-                // Without a name the job keeps its first words, and the next message tries again.
                 if let (Ok(Some(name)), Some(job)) = (name, this.job_mut(&id)) {
                     (job.title, job.named) = (name, true);
                     this.save_job(&id, cx);
@@ -2722,7 +2628,6 @@ impl Workspace {
         .detach();
     }
 
-    /// Asks what the user said meanwhile, once nobody is answering any more.
     fn send_queue(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
         let Some(job) = self.job_mut(id).filter(|j| !j.is_running()) else {
             return false;
@@ -2735,7 +2640,6 @@ impl Workspace {
         self.go_on(id, None, steps.collect(), attach::merge(&said), cx)
     }
 
-    /// Goes on with the last answers, or with one agent's, instead of opening a new question.
     fn go_on(
         &mut self,
         id: &str,
@@ -2744,7 +2648,7 @@ impl Workspace {
         prompt: String,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.take_back(id, cx);
+        self.restore_if_trashed(id, cx);
         let models = Provider::ALL.map(|p| (p, self.settings.model(p)));
         let Some(job) = self.job_mut(id) else {
             return false;
@@ -2776,11 +2680,10 @@ impl Workspace {
         let prompts: Vec<_> = going
             .into_iter()
             .map(|(key, provider, story, cut)| {
-                // What the agent has not seen yet goes along.
                 let seen = job.sessions.get(&provider).map_or(0, |s| s.turns);
                 let prompt = match seen >= job.turns.len() {
-                    true if cut.is_empty() => job.beside(provider) + &prompt,
-                    true => format!("{}{cut}\n\n{prompt}", job.beside(provider)),
+                    true if cut.is_empty() => job.other_answers(provider) + &prompt,
+                    true => format!("{}{cut}\n\n{prompt}", job.other_answers(provider)),
                     false => to_model::so_far(&job.news(provider), &story, &prompt),
                 };
                 (key, prompt)
@@ -2796,8 +2699,7 @@ impl Workspace {
         true
     }
 
-    /// Claude and Gemini hear it while they work; for ChatGPT it waits until the answer ends.
-    fn say_meanwhile(&mut self, prompt: String, cx: &mut Context<Self>) {
+    fn send_while_running(&mut self, prompt: String, cx: &mut Context<Self>) {
         let Some(job) = self.selected.clone().and_then(|id| self.job_mut(&id)) else {
             return;
         };
@@ -2813,7 +2715,6 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Whether the agent at work can be spoken to: not ChatGPT, and nobody beside it.
     fn is_heard(&self, id: &str) -> bool {
         let turns = self.job(id).map_or(&[][..], |job| &job.turns);
         let answers = turns.last().into_iter().flat_map(|turn| &turn.answers);
@@ -2866,9 +2767,8 @@ impl Workspace {
             self.show_notice(to_user::agent_missing_now(provider), cx);
             return;
         }
-        self.take_back(&key.0, cx);
+        self.restore_if_trashed(&key.0, cx);
         let model = self.settings.model(provider);
-        // The old session already holds this question, so the agent starts over.
         if let Some(job) = self.job_mut(&key.0) {
             job.sessions.remove(&provider);
         }
@@ -2895,7 +2795,6 @@ impl Workspace {
         self.send(prompt, vec![checker], cx);
     }
 
-    /// `by` writes one answer out of the latest answers of `authors`.
     pub fn merge(&mut self, authors: &[Provider], by: Provider, cx: &mut Context<Self>) {
         let prompt = to_model::merge_answers(authors);
         self.send(prompt, vec![by], cx);
@@ -3004,6 +2903,11 @@ impl Workspace {
         .detach();
     }
 
+    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let selected = self.selected.clone();
+        self.select(selected, window, cx);
+    }
+
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.read_models(cx);
         let page = cx.new(|cx| {
@@ -3042,7 +2946,7 @@ impl Workspace {
                     this.settings.go_on_at_reset = *on;
                     this.save_settings(cx);
                     if !on {
-                        this.end_rests(|_| true);
+                        this.cancel_limit_watches(|_| true);
                     }
                 }
                 SettingsEvent::Model(provider, model) => {
@@ -3054,17 +2958,13 @@ impl Workspace {
                 SettingsEvent::Permit(permit, yes) => this.allow_for_good(permit, *yes, cx),
                 SettingsEvent::InstallVault => this.install_vault(cx),
                 SettingsEvent::SignIn(name, url) => this.sign_in(name.clone(), url.clone(), cx),
-                SettingsEvent::Close => {
-                    let selected = this.selected.clone();
-                    this.select(selected, window, cx);
-                }
+                SettingsEvent::Close => this.close_settings(window, cx),
             });
         self.settings_page = Some((page, subscription));
         self.notice = None;
         cx.notify();
     }
 
-    /// Brings what is on screen in line with an answer that has grown.
     fn rewrite(&mut self, key: &AnswerKey, cx: &mut Context<Self>) {
         let Some(old) = self.written.remove(key) else {
             return;
@@ -3130,7 +3030,6 @@ impl Workspace {
         self.written.insert(key.clone(), pieces);
     }
 
-    /// While text is being written the key stays with the text box.
     fn go_to_end(&mut self, cx: &mut Context<Self>) {
         if self.selected.is_none() || !self.arrows_are_free(cx) {
             cx.propagate();
@@ -3149,7 +3048,6 @@ impl Workspace {
         if let Some(place) = self.places.get_mut(&steps.0) {
             let most = place.scroll.max_offset().y;
             let at_end = most + place.scroll.offset().y <= px(view::AT_END);
-            // At the end it opens upwards. Elsewhere it must not run away from under the pointer.
             place.loose = !(at_end && (running || most > px(0.)));
             place.changed = Some(Instant::now());
         }

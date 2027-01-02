@@ -1,4 +1,3 @@
-//! Looks for what the user forgot, prepares it, and brings back one decision at a time.
 use crate::texts::{to_model, to_user};
 use crate::{
     agents::{self, Agents, Event, Request},
@@ -21,17 +20,14 @@ const MINUTE: u64 = 60 * 1000;
 const HOUR: u64 = 60 * MINUTE;
 const DAY: u64 = 24 * HOUR;
 const SNOOZE: [u64; 4] = [HOUR, DAY, 3 * DAY, 7 * DAY];
-/// Background questions cost the user's subscription, so they are rationed.
+/// Background checks consume the user's quota.
 const PER_DAY: u32 = 6;
 const APART: u64 = 90 * MINUTE;
 const LOOK_BACK: u64 = 14 * DAY;
 const JOBS: usize = 20;
 const LISTED: usize = 30;
-/// Earlier questions of a job told in short, so that a topic is seen wherever it was talked about.
 const EARLIER: usize = 8;
-/// Alarms the helper looks into by itself in one day; the rest are only shown.
 const CHECKS_PER_DAY: u32 = 10;
-/// An alarm that comes back within this time is the same trouble.
 const SAME_TROUBLE: u64 = HOUR;
 const PAST: usize = 40;
 const LIMIT: Duration = Duration::from_secs(10 * 60);
@@ -54,23 +50,18 @@ pub struct Reminder {
     pub choices: Vec<Choice>,
     #[serde(rename = "is", default)]
     pub job: Option<String>,
-    /// When the helper read the jobs; what happened later is unknown to it.
     #[serde(default)]
     pub seen: u64,
     #[serde(default)]
     due: u64,
     #[serde(default)]
     snoozed: usize,
-    /// The user asked to be told when it is due.
     #[serde(default)]
     ring: bool,
-    /// The user wanted this one, so going on with its job does not settle it.
     #[serde(default)]
     asked_for: bool,
-    /// Alarms this is about; empty for everything else.
     #[serde(default)]
     pub alarms: Vec<Alarm>,
-    /// The helper has already looked into these alarms.
     #[serde(default)]
     checked: bool,
 }
@@ -84,15 +75,12 @@ pub struct Follow {
     day: u64,
     asked_today: u32,
     checked_today: u32,
-    /// Alarms already told, and when each was last heard.
     heard: BTreeMap<String, u64>,
-    /// How to look into alarms on this user's servers.
     #[serde(skip)]
     pub guide: String,
 }
 
 impl Reminder {
-    /// The question as the user sees it, for the helper that asked it.
     pub fn told(&self) -> String {
         let choices = self.choices.iter();
         let choices: Vec<_> = choices
@@ -102,7 +90,6 @@ impl Reminder {
         to_model::shown_question(&self.text, job, &choices.join("\n"))
     }
 
-    /// The user has gone on with the job by themselves, or thrown it away.
     pub fn is_stale(&self, jobs: &[Job]) -> bool {
         let job = jobs.iter().find(|j| self.job.as_ref() == Some(&j.id));
         if self.asked_for {
@@ -124,12 +111,10 @@ impl Follow {
         write_json(&root.join("takip.json"), self)
     }
 
-    /// The one thing to show now.
     pub fn current(&self) -> Option<&Reminder> {
         self.due().map(|ix| &self.reminders[ix])
     }
 
-    /// Alarms come before everything else.
     fn due(&self) -> Option<usize> {
         let now = now_millis();
         let due = self
@@ -141,7 +126,6 @@ impl Follow {
             .map(|(ix, _)| ix)
     }
 
-    /// Takes in what is ringing now. Returns what to tell the user, if anything is new.
     pub fn hear(&mut self, ringing: &[Alarm]) -> Option<String> {
         let now = now_millis();
         let rings = |id: &str| ringing.iter().any(|a| a.id == id);
@@ -192,7 +176,6 @@ impl Follow {
         Some(text)
     }
 
-    /// The task for looking into new alarms, once per batch.
     pub fn alarm_brief(&mut self) -> Option<String> {
         self.new_day();
         if self.checked_today >= CHECKS_PER_DAY {
@@ -205,7 +188,6 @@ impl Follow {
         Some(to_model::alarm_task(&lines(&reminder.alarms), &self.guide))
     }
 
-    /// Puts the helper's findings where the bare alarm was, if it still rings.
     pub fn explain(&mut self, found: Reminder) {
         let mut reminders = self.reminders.iter_mut();
         if let Some(reminder) = reminders.find(|r| r.checked && !r.alarms.is_empty()) {
@@ -245,7 +227,6 @@ impl Follow {
         self.reminders.push(reminder);
     }
 
-    /// Something the user wants to hear about later.
     pub fn remind(&mut self, remind: Remind) {
         self.reminders.push(Reminder {
             text: remind.text.clone(),
@@ -265,8 +246,7 @@ impl Follow {
         });
     }
 
-    /// What has just come due, once.
-    pub fn ring(&mut self) -> Option<String> {
+    pub fn take_due(&mut self) -> Option<String> {
         let now = now_millis();
         let mut reminders = self.reminders.iter_mut();
         let reminder = reminders.find(|r| r.ring && r.due <= now)?;
@@ -274,20 +254,17 @@ impl Follow {
         Some(reminder.text.clone())
     }
 
-    /// Lets go of what the user has already dealt with. True when something went.
     pub fn drop_stale(&mut self, jobs: &[Job]) -> bool {
         let before = self.reminders.len();
         self.reminders.retain(|r| !r.is_stale(jobs));
         self.reminders.len() != before
     }
 
-    /// Takes the shown reminder away for good.
     pub fn take(&mut self) -> Option<Reminder> {
         let ix = self.due()?;
         Some(self.reminders.remove(ix))
     }
 
-    /// Takes the shown reminder away for good and remembers what the user said to it.
     pub fn settle(&mut self, words: &str) {
         if let Some(reminder) = self.take() {
             self.past.retain(|past| *past != reminder.text);
@@ -297,7 +274,6 @@ impl Follow {
         }
     }
 
-    /// An ignored reminder comes back later and later, but it does come back.
     pub fn snooze(&mut self) {
         if let Some(mut reminder) = self.take() {
             reminder.due = now_millis() + SNOOZE[reminder.snoozed.min(SNOOZE.len() - 1)];
@@ -306,7 +282,6 @@ impl Follow {
         }
     }
 
-    /// Everything the agent needs to know, in a few thousand tokens.
     pub fn brief(&self, jobs: &[Job], store: &Store) -> String {
         let since = now_millis().saturating_sub(LOOK_BACK);
         let mut parts = vec![to_model::HELPER_TASK.to_string()];
@@ -314,7 +289,7 @@ impl Follow {
             .iter()
             .filter(|j| j.trashed_at.is_none() && !j.is_running());
         for job in live
-            .filter(|j| j.is_parked() || (j.updated_at > since && !was_let_go(j)))
+            .filter(|j| j.is_parked() || (j.updated_at > since && !stopped_by_user(j)))
             .take(JOBS)
         {
             let whole = match job.archived {
@@ -335,8 +310,7 @@ fn lines(alarms: &[Alarm]) -> String {
     lines.join("\n")
 }
 
-/// The user stopped its last answer and left it there.
-fn was_let_go(job: &Job) -> bool {
+fn stopped_by_user(job: &Job) -> bool {
     let last = job.turns.last();
     last.is_some_and(|turn| {
         let mut answers = turn.answers.iter();
@@ -380,7 +354,6 @@ fn tail(text: &str, limit: usize) -> String {
         .collect()
 }
 
-/// Something the helper offers to do; the user presses it.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Offer {
     #[serde(rename = "ad")]
@@ -412,10 +385,8 @@ pub struct Reply {
     pub offers: Vec<Offer>,
     #[serde(rename = "hatirlat")]
     pub remind: Option<Remind>,
-    /// The user gave a clear order; the first offer starts without a press.
     #[serde(rename = "hemen")]
     pub now: bool,
-    /// The question on the screen is settled.
     #[serde(rename = "soru_bitti")]
     pub settled: bool,
 }
@@ -431,7 +402,6 @@ fn split(text: &str) -> (&str, &str) {
     (words.trim(), rest)
 }
 
-/// The words of a reply without the line meant for Masa.
 pub fn shown(text: &str) -> &str {
     split(text).0
 }
@@ -441,12 +411,10 @@ pub fn reply(text: &str) -> Reply {
     let mut values = serde_json::Deserializer::from_str(rest).into_iter::<Reply>();
     let mut reply = values.next().and_then(Result::ok).unwrap_or_default();
     reply.offers.truncate(3);
-    // Agents write the mark on the offer as often as beside it.
     reply.now |= reply.offers.first().is_some_and(|offer| offer.now);
     reply
 }
 
-/// What is going on in Masa right now, a line each.
 pub fn state(jobs: &[Job], watches: &[Watch], alarms: &[Alarm], limits: &str) -> String {
     let now = now_millis();
     let mut live: Vec<_> = jobs.iter().filter(|j| j.trashed_at.is_none()).collect();
@@ -479,7 +447,6 @@ pub fn state(jobs: &[Job], watches: &[Watch], alarms: &[Alarm], limits: &str) ->
     )
 }
 
-/// One turn of the talk on the empty desk.
 pub async fn talk(
     agents: Agents,
     provider: Provider,
@@ -508,7 +475,6 @@ pub async fn talk(
     agents::run(agents, request, silent, events).await;
 }
 
-/// Runs in its own folder; anything that would need permission is refused.
 pub async fn look(
     agents: Agents,
     provider: Provider,
@@ -519,10 +485,8 @@ pub async fn look(
 }
 
 const NAMING: Duration = Duration::from_secs(90);
-/// How much of each side of a talk its name is made from.
 const TOLD: usize = 1200;
 
-/// What the job is about in a few words; `None` while that is not clear yet.
 pub async fn name(
     agents: Agents,
     provider: Provider,
@@ -543,7 +507,6 @@ fn name_in(text: &str) -> Option<String> {
     (!name.is_empty() && name.chars().count() <= 70).then(|| name.to_string())
 }
 
-/// The beginning of a job and where it is now.
 pub fn talk_to_name(job: &Job) -> String {
     let cut = |text: &str| text.chars().take(TOLD).collect::<String>();
     let mut turns: Vec<_> = job.turns.iter().collect();
@@ -739,10 +702,10 @@ mod reply_tests {
         assert_eq!(reply.offers[0].job.as_deref(), Some("7"));
         let mut follow = Follow::default();
         follow.remind(reply.remind.unwrap());
-        assert!(follow.current().is_none() && follow.ring().is_none());
+        assert!(follow.current().is_none() && follow.take_due().is_none());
         follow.reminders[0].due = 0;
-        assert_eq!(follow.ring().as_deref(), Some("maile bak"));
-        assert!(follow.ring().is_none());
+        assert_eq!(follow.take_due().as_deref(), Some("maile bak"));
+        assert!(follow.take_due().is_none());
         assert_eq!(follow.current().unwrap().text, "maile bak");
         assert_eq!(super::reply("yalnız söz"), Reply::default());
         assert!(super::reply("{\"secenekler\":[{\"ad\":\"Yap\",\"hemen\":true}]}").now);

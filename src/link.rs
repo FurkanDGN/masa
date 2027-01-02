@@ -1,4 +1,3 @@
-//! Links in an answer: a web address, or a file the agent named from its own folder.
 use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
@@ -6,7 +5,7 @@ use std::{
 };
 use tokio::process::Command;
 
-/// Opening one of these would run it.
+/// Executable types are revealed in Finder, not opened.
 const RUNS: [&str; 12] = [
     "app",
     "command",
@@ -56,7 +55,6 @@ fn absolute(path: &str, folder: &Path) -> PathBuf {
     path.components().collect()
 }
 
-/// Drops a line number: `a.rs:12:3` or `a.rs#L12`.
 fn without_place(path: &str) -> &str {
     let mut path = path.split_once('#').map_or(path, |(path, _)| path);
     while let Some((rest, end)) = path.rsplit_once(':') {
@@ -92,7 +90,6 @@ fn would_run(path: &Path) -> bool {
     marked || RUNS.contains(&kind.as_str())
 }
 
-/// Opens the file in its app, as text when it has none, and else shows where it is.
 pub async fn open(path: PathBuf) -> bool {
     let ways: &[&[&str]] = match would_run(&path) {
         true => &[&["-R"]],

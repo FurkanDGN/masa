@@ -1,5 +1,3 @@
-//! What a step did and gave, in a form that is easy to read on the screen.
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
     Same,
@@ -7,10 +5,9 @@ pub enum Side {
     New,
 }
 
-/// Comparing more pairs of lines than this takes too long to do while drawing.
+/// Line diff is quadratic; larger inputs are not compared.
 const PAIRS: usize = 250_000;
 
-/// The file and, when it was changed and not written anew, its lines before and after.
 pub fn change(detail: &str) -> Option<(&str, Vec<(Side, String)>)> {
     let (file, lines) = detail.split_once("\n\n")?;
     let (mut old, mut new) = (Vec::new(), Vec::new());
@@ -52,7 +49,6 @@ pub fn change(detail: &str) -> Option<(&str, Vec<(Side, String)>)> {
     Some((file, blocks))
 }
 
-/// How many lines of a file a step wrote.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lines {
     Changed { new: usize, gone: usize },
@@ -79,7 +75,6 @@ fn compare<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<(Side, &'a str)> {
         told.extend(new.iter().map(|line| (Side::New, *line)));
         return told;
     }
-    // How many lines the rest of both have in common.
     let mut common = vec![vec![0u32; new.len() + 1]; old.len() + 1];
     for i in (0..old.len()).rev() {
         for j in (0..new.len()).rev() {
@@ -105,7 +100,6 @@ fn compare<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<(Side, &'a str)> {
     told
 }
 
-/// An `echo` whose output only says again what already stands in the command.
 pub fn says_itself(command: &str, output: &str) -> bool {
     let Some(said) = command.trim().strip_prefix("echo ") else {
         return false;
@@ -117,13 +111,11 @@ pub fn says_itself(command: &str, output: &str) -> bool {
     bare.unwrap_or(said) == output.trim()
 }
 
-/// Output in parts; true for a table, whose columns are brought close together.
 pub fn parts(output: &str) -> Vec<(bool, String)> {
     let mut parts: Vec<(bool, Vec<&str>)> = Vec::new();
     for line in output.lines() {
         let line = line.trim_end();
         let table = line.trim_start().contains("   ") && !line.contains('\t');
-        // A row whose cells happen to fill their columns still belongs to its table.
         let row = table || line.trim_start().contains("  ");
         match parts.last_mut() {
             Some((true, lines)) if row => lines.push(line),

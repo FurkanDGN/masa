@@ -26,43 +26,34 @@ use gpui_kit::{
 };
 use std::{collections::HashMap, path::PathBuf};
 
-/// Seconds to choose from.
 const PATIENCE: [u32; 6] = [5, 10, 15, 30, 60, 120];
 const SCAN_DEPTHS: [u32; 5] = [2, 3, 4, 6, 8];
 const SCAN_ROWS: [u64; 5] = [100, 1000, 5000, 10_000, 100_000];
-/// The longest wait at a side, in milliseconds.
 const SIDE_MOST: u64 = 1000;
 
 pub enum SettingsEvent {
     AskFirst(bool),
-    /// Whether long commands go to the background, and after how many seconds.
     Background(bool, u32),
     SideAfter(u64),
     GoOnAtReset(bool),
-    /// Whether wide scans of disks and tables are stopped, and how far they may still go.
     Scans((bool, u32), (bool, u64)),
-    /// Allowed for good, or no longer.
     Permit(Permit, bool),
     Model(Provider, String),
     Vault(Option<PathBuf>),
     InstallVault,
-    /// Server name and address.
     SignIn(String, String),
     Close,
 }
 
-/// The models a program offers, or why they are not known.
 pub type Offer = Result<Vec<Model>, String>;
 
 struct Row {
     provider: Provider,
-    /// Empty means the program picks by itself.
     model: String,
     models: Option<Offer>,
     found: bool,
 }
 
-/// A remote MCP server that uses a sign-in instead of a fixed key.
 struct Link {
     name: String,
     url: String,
@@ -363,7 +354,6 @@ impl SettingsPage {
         line(name, None, model, cx)
     }
 
-    /// A title with what it means, and its switch on the right.
     fn set_background(&mut self, on: bool, after: u32, cx: &mut Context<Self>) {
         (self.to_background, self.background_after) = (on, after);
         cx.emit(SettingsEvent::Background(on, after));
@@ -453,7 +443,6 @@ impl SettingsPage {
     }
 }
 
-/// One setting: what it is, what it does now, and the thing to change it with.
 fn line(
     title: impl IntoElement,
     about: Option<AnyElement>,
@@ -574,7 +563,6 @@ impl SettingsPage {
         ]
     }
 
-    /// A switch with a menu of amounts beside it while it is on.
     fn scan_line<T: Copy + PartialEq + 'static>(
         &self,
         id: &'static str,

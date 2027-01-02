@@ -1,4 +1,3 @@
-//! The symbols and brand logos a figure can use by name.
 use crate::catalog::fold;
 use crate::texts::to_model;
 use std::{collections::HashMap, sync::LazyLock};
@@ -29,7 +28,7 @@ static ICONS: LazyLock<Vec<Icon>> = LazyLock::new(|| {
     LIBRARY.lines().filter_map(read).collect()
 });
 
-/// Logos also answer to `logo/<name>`, for the names a symbol has too.
+/// `logo/<name>` selects the logo when a symbol has the same name.
 static NAMES: LazyLock<HashMap<String, Icon>> = LazyLock::new(|| {
     let mut names = HashMap::new();
     for icon in ICONS.iter() {
@@ -59,7 +58,6 @@ impl Icon {
         format!("{}/{}", if self.logo { "logo" } else { "simge" }, self.name)
     }
 
-    /// The brand's own color, unless it would vanish on dark paper.
     pub fn color(&self) -> Option<[f32; 4]> {
         let part = |ix: usize| u8::from_str_radix(self.hex.get(ix..ix + 2)?, 16).ok();
         let [r, g, b] = [part(0)?, part(2)?, part(4)?].map(|c| c as f32 / 255.);
@@ -81,7 +79,6 @@ pub fn find(name: &str) -> Option<Icon> {
     ICONS.iter().filter(|icon| !icon.logo).find(calls).copied()
 }
 
-/// Names that fit a word, the closest first.
 pub fn search(query: &str) -> String {
     let query = fold(query.trim()).replace(' ', "-");
     let mut found: Vec<_> = ICONS

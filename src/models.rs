@@ -1,4 +1,3 @@
-//! The models each subscription offers, as its own program lists them. Asking costs nothing.
 use crate::agents::Agents;
 use crate::limits::{claude_talk, codex_talk, helper};
 use crate::model::Provider;
@@ -11,7 +10,6 @@ const PATIENCE: Duration = Duration::from_secs(25);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Model {
-    /// Empty for the one the program picks by itself.
     pub id: String,
     pub name: String,
 }
@@ -84,7 +82,6 @@ fn chatgpt(models: &Value) -> Vec<Model> {
     std::iter::once(own).chain(rest).collect()
 }
 
-/// Lines of: name for the command, name for people.
 fn gemini(text: &str) -> Vec<Model> {
     let rest = text.lines().filter_map(|line| {
         let (id, name) = line.split_once('\t')?;

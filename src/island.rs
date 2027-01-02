@@ -1,4 +1,3 @@
-//! The place macOS gives apps in the menu bar. The Swift half in `ada/` draws it.
 use crate::texts::to_user;
 use async_channel::Sender;
 use serde::Serialize;
@@ -8,10 +7,9 @@ use std::{
     sync::OnceLock,
 };
 
-/// macOS refuses more than 4 KB, so every text is short.
+/// ActivityKit limits the payload to 4 KB.
 const LINE: usize = 60;
 const TEXT: usize = 220;
-/// A command that does not fit whole is not for answering here.
 const ACTION: usize = 160;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -19,7 +17,7 @@ pub struct Row {
     pub job: String,
     pub title: String,
     pub line: String,
-    /// Like D97757.
+    /// Hex, e.g. D97757.
     pub color: String,
 }
 
@@ -28,10 +26,8 @@ pub struct Question {
     pub job: String,
     pub title: String,
     pub text: String,
-    /// What a yes would run; empty when the agent only asks.
     pub action: String,
     pub kind: &'static str,
-    /// Tells this question from a later one of the same job.
     pub token: String,
     pub choices: Vec<String>,
 }
@@ -50,7 +46,6 @@ pub struct Shown {
 }
 
 impl Shown {
-    /// The Swift half shows this for a moment before it takes the place away.
     fn quiet() -> Self {
         Self {
             working: 0,
@@ -88,7 +83,6 @@ impl Question {
         }
     }
 
-    /// `words` is Markdown; the question stands in its last paragraph.
     pub fn choice(job: &str, title: &str, words: &str, choices: Vec<String>) -> Self {
         let last = words.trim().rsplit("\n\n").next().unwrap_or_default();
         let plain = last.replace(['*', '`', '#'], "");
@@ -150,7 +144,6 @@ pub struct Island {
 }
 
 impl Island {
-    /// `None` outside the installed app and on a macOS without that place.
     pub fn open(presses: Sender<Press>) -> Option<Self> {
         let program = std::env::current_exe().ok()?;
         let library = program.parent()?.parent()?.join("Frameworks/libada.dylib");

@@ -9,7 +9,7 @@ use std::{
 };
 use tokio::process::Command;
 
-// Beyin accepts only a fixed list of client names; "openbot" is its plain CLI client.
+// Beyin accepts a fixed list of client names; "openbot" is its CLI client.
 const CLIENT: &str = "openbot";
 const MAX_QUERY_CHARS: usize = 2000;
 
@@ -23,7 +23,7 @@ pub fn is_vault(path: &Path) -> bool {
     path.join("beyin.py").is_file()
 }
 
-/// Finder starts apps with a short PATH, where `python3` is Apple's older build.
+/// Finder's PATH resolves `python3` to Apple's older build.
 fn python() -> PathBuf {
     ["/opt/homebrew/bin/python3", "/usr/local/bin/python3"]
         .into_iter()
@@ -52,7 +52,6 @@ async fn run(vault: &Path, args: &[String]) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-/// Beyin wraps its reasons in JSON; only the sentence is for people.
 fn reason(said: &str) -> String {
     let told = serde_json::from_str::<serde_json::Value>(said.trim()).ok();
     let told = told.and_then(|told| Some(told["message"].as_str()?.to_string()));
@@ -61,7 +60,6 @@ fn reason(said: &str) -> String {
 }
 
 pub async fn context(vault: &Path, query: &str) -> Result<Vec<Note>> {
-    // A message may be only a picture.
     if query.trim().is_empty() {
         return Ok(Vec::new());
     }
@@ -105,7 +103,6 @@ pub async fn save(vault: &Path, event_id: &str, summary: &str, notes: &[Note]) -
 const RELEASES: &str = "https://api.github.com/repos/avenoxai/avenoxbeyin/releases/latest";
 const DOWNLOADS: &str = "https://github.com/avenoxai/avenoxbeyin/releases/download/";
 
-/// Beyin records each vault it installs on this Mac. Returns the most recently updated one.
 pub fn find_installed() -> Option<PathBuf> {
     newest_vault(&dirs::data_dir()?.join("beyin-v3"))
 }
@@ -127,7 +124,6 @@ fn newest_vault(records: &Path) -> Option<PathBuf> {
         .map(|(_, vault)| vault)
 }
 
-/// Installs the latest official release into `~/Beynim`.
 pub async fn install() -> Result<PathBuf> {
     let vault = dirs::home_dir().context(to_user::NO_HOME)?.join("Beynim");
     let occupied = std::fs::read_dir(&vault).is_ok_and(|mut files| files.next().is_some());

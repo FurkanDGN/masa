@@ -13,37 +13,37 @@ use std::{
     time::Duration,
 };
 
-/// How long the whole of a long output is kept.
 const KEPT: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub vault: Option<PathBuf>,
-    /// The user removed the vault, so it is not picked again automatically.
     pub vault_off: bool,
     pub models: BTreeMap<Provider, String>,
-    /// Who answers; the first one does the work.
     pub targets: Vec<Provider>,
-    /// Whether the others check the first one's answer instead of answering by themselves.
     pub others_check: bool,
-    /// Folder of the last job; new jobs start there.
     pub folder: Option<PathBuf>,
-    /// Whether agents wait for a yes before they reach outside their folder.
     pub ask_first: bool,
-    /// Whether Claude stops waiting for a command after a while, and after how many seconds.
     pub to_background: bool,
     pub background_after: u32,
-    /// Whether work cut short by a limit goes on by itself once the limit starts over.
     pub go_on_at_reset: bool,
-    /// How long the pointer rests at a side before its list opens, in milliseconds.
     pub side_after: u64,
-    /// Whether commands that read a whole disk are stopped; so many folders deep they may go.
     pub stop_disk_scans: bool,
     pub scan_depth: u32,
-    /// The same for queries that read a whole table, and how many rows they may ask for.
     pub stop_table_scans: bool,
     pub scan_rows: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Way {
+    Alone,
+    Checked,
+    Apart,
+}
+
+impl Way {
+    pub const ALL: [Self; 3] = [Self::Alone, Self::Checked, Self::Apart];
 }
 
 impl Default for Settings {
@@ -69,14 +69,20 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// As they are saved right now, for the programs that agents start.
+    pub fn way(&self) -> Way {
+        match (self.targets.len() > 1, self.others_check) {
+            (false, _) => Way::Alone,
+            (true, true) => Way::Checked,
+            (true, false) => Way::Apart,
+        }
+    }
+
     pub fn at(root: &Path) -> Self {
         let text = fs::read(root.join("settings.json")).ok();
         let saved = text.and_then(|text| serde_json::from_slice(&text).ok());
         saved.unwrap_or_default()
     }
 
-    /// Empty means the agent's own default.
     pub fn model(&self, provider: Provider) -> String {
         self.models.get(&provider).cloned().unwrap_or_default()
     }
@@ -91,12 +97,10 @@ pub struct Store {
     root: PathBuf,
 }
 
-/// How the user wants to be spoken to, in their own words.
 pub fn manners(root: &Path) -> Option<String> {
     own_words(&root.join("konusma.md"))
 }
 
-/// What the user wants to hold in every job.
 pub fn rules(root: &Path) -> Option<String> {
     own_words(&root.join("kurallar.md"))
 }
@@ -116,8 +120,7 @@ impl Store {
         &self.root
     }
 
-    /// Only one Masa works on a folder at a time. None when another one already does; the folder
-    /// is free again once the file is dropped.
+    /// Exclusive lock; released when the file is dropped.
     pub fn claim(&self) -> Result<Option<File>> {
         let path = self.root.join("masa.lock");
         let file = File::options().create(true).append(true).open(&path);
@@ -129,9 +132,7 @@ impl Store {
         }
     }
 
-    /// Clears away the long outputs nobody has needed for a while.
     pub fn tidy(&self) {
-        // No agent outlives Masa, so nobody waits for these any more.
         fs::remove_dir_all(crate::behind::folder(&self.root)).ok();
         let outputs = fs::read_dir(self.root.join("ciktilar"));
         for output in outputs.into_iter().flatten().flatten() {
@@ -180,7 +181,6 @@ impl Store {
         write_json(&path, shelf)
     }
 
-    /// Jobs by when the user looked at them, the latest first.
     pub fn looked(&self) -> Vec<String> {
         read_json(&self.root.join("bakilanlar.json")).unwrap_or_default()
     }
@@ -189,7 +189,6 @@ impl Store {
         write_json(&self.root.join("bakilanlar.json"), &looked)
     }
 
-    /// Returns readable jobs, newest first, and the files that could not be read.
     pub fn jobs(&self) -> Result<(Vec<Job>, Vec<PathBuf>)> {
         let (mut jobs, mut unreadable) = (Vec::new(), Vec::new());
         for entry in fs::read_dir(self.root.join("jobs"))? {
@@ -226,7 +225,6 @@ impl Store {
             }
         }
         for job in jobs.extract_if(.., |j| j.days_left() == Some(0)) {
-            // What cannot be removed now is tried again next time.
             if self.remove_job(&job.id).is_ok() {
                 attach::forget(&self.root, &job.files(0));
             }
@@ -239,7 +237,6 @@ impl Store {
         self.root.join("arsiv").join(format!("{id}.json"))
     }
 
-    /// Whether the job is on disk, even if its file cannot be read.
     pub fn has_job(&self, id: &str) -> bool {
         self.job_file(id).exists() || self.archive(id).exists()
     }
@@ -248,7 +245,6 @@ impl Store {
         self.root.join("jobs").join(format!("{id}.json"))
     }
 
-    /// The whole of a job whose title came from the archive.
     pub fn archived_job(&self, id: &str) -> Result<Job> {
         let mut job: Job = read_json(&self.archive(id))?;
         job.archived = false;
@@ -265,7 +261,7 @@ impl Store {
                 fs::remove_file(&path).with_context(|| to_user::not_deleted(&path))?;
             }
         }
-        // An id that is not one plain name would reach other folders.
+        // Ids are used as file names; reject path separators.
         if Path::new(id).file_name() == Some(id.as_ref()) {
             fs::remove_dir_all(self.root.join("gemini").join(id)).ok();
         }
@@ -278,7 +274,7 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     serde_json::from_slice(&bytes).with_context(|| to_user::broken(path))
 }
 
-/// Moves a file that cannot be read out of the way, so that writing never destroys it.
+/// Renames an unreadable file so it is not overwritten.
 fn keep_broken<T: DeserializeOwned>(path: &Path) -> Result<()> {
     if !path.exists() || read_json::<T>(path).is_ok() {
         return Ok(());
@@ -352,7 +348,7 @@ mod tests {
         assert!(first.is_some());
         assert!(store.claim().unwrap().is_none());
         drop(first);
-        // A process another test is starting holds a copy of the lock for a moment.
+        // A child spawned by a parallel test may briefly hold the inherited lock.
         let free = (0..50).any(|_| {
             std::thread::sleep(Duration::from_millis(20));
             store.claim().unwrap().is_some()

@@ -1,10 +1,9 @@
-//! The desk when no job is open: what is going on, and the helper to talk to.
-use super::scroll::{inner_scroll, page_scrolls};
+use super::scroll::{page_scrolls, scroll_box};
 use super::view::{breathing_dot, dot, provider_color, whole_name};
 use super::*;
 use gpui_kit::{
     component::{
-        ActiveTheme as _, Disableable as _, IconName, Sizable as _,
+        ActiveTheme as _, Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         h_flex,
         input::Input,
@@ -16,7 +15,6 @@ use gpui_kit::{
 
 const SHORT: usize = 4;
 
-/// One line of the talk with the helper.
 pub(super) struct Line {
     mine: bool,
     text: String,
@@ -36,7 +34,6 @@ pub(super) struct Talk {
     session: Option<String>,
     offers: Vec<Offer>,
     task: Option<AbortHandle>,
-    /// The session does not hold the lines on the screen.
     forgot: bool,
     pub(super) scroll: ScrollHandle,
 }
@@ -71,7 +68,6 @@ impl Workspace {
         &self.talk_box
     }
 
-    /// What was said, the user's lines marked.
     pub fn talked(&self) -> Vec<(bool, &str)> {
         let lines = self.talk.lines.iter();
         lines.map(|line| (line.mine, line.text.as_str())).collect()
@@ -99,7 +95,6 @@ impl Workspace {
         cx.notify();
     }
 
-    /// An empty line asks what was forgotten.
     pub(super) fn submit_talk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.talk_box.read(cx).value().trim().to_string();
         if text.is_empty() {
@@ -183,7 +178,6 @@ impl Workspace {
                 }
             }
             this.update_in(cx, |this, window, cx| {
-                // The user may have stopped it by now.
                 if this.talk.task.take().is_none() {
                     return;
                 }
@@ -208,7 +202,6 @@ impl Workspace {
                         this.save_follow(cx);
                     }
                     this.talk.offers = reply.offers;
-                    // Whoever went elsewhere meanwhile keeps their screen.
                     if reply.now && this.selected.is_none() && this.settings_page.is_none() {
                         this.take_offer(0, window, cx);
                     }
@@ -223,7 +216,6 @@ impl Workspace {
         true
     }
 
-    /// Opens the job the helper meant, or starts the work it offered.
     pub fn take_offer(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(offer) = self.talk.offers.get(ix).cloned() else {
             return;
@@ -240,7 +232,6 @@ impl Workspace {
         }
     }
 
-    /// One agent takes it on, in `folder` when that starts a new job.
     pub(super) fn start_with_one(
         &mut self,
         prompt: String,
@@ -259,7 +250,6 @@ impl Workspace {
         sent
     }
 
-    /// Words of the helper that did not come from the talk itself.
     pub(super) fn helper_says(&mut self, text: &str, cx: &mut Context<Self>) {
         if self.is_talking() {
             return self.show_notice(text.to_string(), cx);
@@ -328,7 +318,6 @@ impl Workspace {
             Group::Recent,
             Group::Limits,
         ];
-        // Whoever starts a job in a project only needs the text box.
         let cards: Vec<_> = match self.new_in {
             Some(_) => Vec::new(),
             None => groups
@@ -336,12 +325,11 @@ impl Workspace {
                 .filter_map(|group| self.group_card(group, cx))
                 .collect(),
         };
-        div()
+        let list = div()
             .id("summary")
-            .flex_1()
-            .min_h_0()
-            .w_full()
+            .size_full()
             .overflow_y_scroll()
+            .track_scroll(&self.desk_scroll)
             .on_scroll(|event, window, _| page_scrolls(event, window))
             .child(
                 v_flex()
@@ -362,6 +350,17 @@ impl Workspace {
                             .gap_3()
                             .children(cards),
                     ),
+            );
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(list)
+            .children(
+                view::fades(&self.desk_scroll, cx.theme().background)
+                    .into_iter()
+                    .flatten(),
             )
             .into_any_element()
     }
@@ -510,7 +509,7 @@ impl Workspace {
         v_flex()
             .gap_3()
             .child(
-                inner_scroll("talk", v_flex().max_h(px(280.)).gap_2().children(lines))
+                scroll_box("talk", v_flex().max_h(px(280.)).gap_2().children(lines))
                     .track(&self.talk.scroll),
             )
             .when(!offers.is_empty(), |this| {
@@ -642,7 +641,6 @@ impl Workspace {
         let working = job.working();
         let place = self.place(job).filter(|_| group == Group::Recent);
         let color = match (job.waiting(), working) {
-            _ if place.is_some() => place.as_ref().map_or(muted, |place| place.color),
             (Some(Waiting::Asking), _) => cx.theme().warning,
             (Some(Waiting::Failed), _) => cx.theme().danger,
             (Some(Waiting::Finished), _) => cx.theme().primary,
@@ -660,6 +658,7 @@ impl Workspace {
         let done = group == Group::Waiting && !job.asking;
         self.row(format!("desk-{id}"), job.title.clone(), cx)
             .map(|this| match group {
+                Group::Recent => this,
                 Group::Running => this.child(breathing_dot(
                     SharedString::from(format!("run-{id}")),
                     color,
@@ -670,6 +669,7 @@ impl Workspace {
             .when_some(place, |this, place| {
                 let name = div().flex_shrink_0().max_w(px(110.)).truncate();
                 this.child(name.text_xs().text_color(muted).child(place.project))
+                    .child(div().text_xs().text_color(muted).child(place.area))
             })
             .when(group != Group::Recent, |this| {
                 this.child(
@@ -687,8 +687,7 @@ impl Workspace {
                     Button::new(SharedString::from(format!("seen-{seen}")))
                         .ghost()
                         .xsmall()
-                        .icon(IconName::Check)
-                        .tooltip(to_user::PUT_AWAY)
+                        .label(to_user::PUT_AWAY)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.put_away(&seen, cx)
@@ -721,8 +720,7 @@ impl Workspace {
                 Button::new(SharedString::from(format!("desk-end-{id}")))
                     .ghost()
                     .xsmall()
-                    .icon(IconName::Close)
-                    .tooltip(to_user::STOP_WATCHING)
+                    .label(to_user::STOP_WATCHING)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.stop_watching(&id, cx)
@@ -780,6 +778,8 @@ impl Workspace {
                     true => cx.theme().danger,
                     false => provider_color(provider),
                 };
+                let own = format!("{}, ", provider.name());
+                let short = to_user::capital(name.strip_prefix(&own).unwrap_or(&name));
                 let part = relative(used.min(100) as f32 / 100.);
                 self.row(format!("desk-limit-{}", provider.name()), name.clone(), cx)
                     .child(dot(provider_color(provider)))
@@ -794,10 +794,13 @@ impl Workspace {
                     )
                     .child(
                         div()
+                            .w(px(104.))
                             .flex_shrink_0()
+                            .truncate()
+                            .text_right()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child(format!("{name} %{used}")),
+                            .child(format!("{short} %{used}")),
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_limits(cx)))
                     .into_any_element()

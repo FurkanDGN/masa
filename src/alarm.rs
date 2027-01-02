@@ -1,4 +1,3 @@
-//! Alarms ringing on the user's servers, read from Alertmanager without any agent.
 use crate::texts::to_user;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -9,8 +8,7 @@ use tokio::process::Command;
 const LIMIT: Duration = Duration::from_secs(20);
 const SHORT: usize = 160;
 
-/// `alarm.json`: the command that prints Alertmanager's list of alerts, and what agents should
-/// know before looking into one.
+/// `alarm.json`: command that prints the Alertmanager alert list, plus optional instructions.
 #[derive(Deserialize)]
 struct Source {
     komut: Vec<String>,
@@ -37,7 +35,6 @@ impl Alarm {
     }
 }
 
-/// `None` when no source is set up on this Mac.
 pub async fn ringing(root: &Path) -> Result<Option<Vec<Alarm>>> {
     let file = root.join("alarm.json");
     if !file.exists() {
@@ -68,13 +65,11 @@ pub async fn ringing(root: &Path) -> Result<Option<Vec<Alarm>>> {
     Ok(Some(alarms))
 }
 
-/// The user's own words on how to look into alarms, empty when there are none.
 pub fn guide(root: &Path) -> String {
     let data = fs::read(root.join("alarm.json")).unwrap_or_default();
     serde_json::from_slice::<Source>(&data).map_or_else(|_| String::new(), |source| source.talimat)
 }
 
-/// What was ringing at the last look.
 pub fn known(root: &Path) -> Vec<Alarm> {
     let data = fs::read(root.join("alarmlar.json")).unwrap_or_default();
     serde_json::from_slice(&data).unwrap_or_default()

@@ -1,4 +1,3 @@
-//! How much of each subscription is used. Asking costs nothing.
 use crate::agents::{Agents, search_path};
 use crate::model::Provider;
 use crate::texts::to_user;
@@ -11,19 +10,17 @@ use tokio::{
 };
 
 const PATIENCE: Duration = Duration::from_secs(20);
-/// The programs round what they report, so a little less than all counts as full.
+/// Providers round the percentage, so slightly below 100 counts as full.
 const FULL: u32 = 98;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Limit {
     pub name: String,
-    /// In percent.
     pub used: u32,
-    /// Seconds since 1970.
+    /// Unix timestamp in seconds.
     pub resets: Option<u64>,
 }
 
-/// When the limit that stopped an agent starts over: the fullest one's time.
 pub fn starts_over(limits: &[Limit]) -> Option<u64> {
     let full = limits
         .iter()
@@ -31,7 +28,6 @@ pub fn starts_over(limits: &[Limit]) -> Option<u64> {
     full.max_by_key(|l| (l.used, l.resets))?.resets
 }
 
-/// Whether an agent's last words say that its limit has run out.
 pub fn ran_out(error: &str) -> bool {
     let error = error.to_lowercase();
     let signs = [
@@ -68,7 +64,6 @@ async fn ask(agents: &Agents, provider: Provider) -> Result<Vec<Limit>> {
     }
 }
 
-/// The agent's program, started only to be asked about itself.
 pub(crate) fn helper(agents: &Agents, provider: Provider) -> Result<Command> {
     let program = agents.programs.get(&provider);
     let program = program.with_context(|| to_user::not_on_this_mac(provider.name()))?;
@@ -115,7 +110,6 @@ pub(crate) async fn codex_talk(mut command: Command, method: &str, params: Value
     Ok(answer.await?["result"].take())
 }
 
-/// Sends the lines and waits for the one that answers.
 async fn talk(
     mut command: Command,
     lines: &[Value],
@@ -177,7 +171,7 @@ fn chatgpt(answer: &Value) -> Vec<Limit> {
     limits.collect()
 }
 
-/// Lines of: models, limit, percent left, reset time.
+/// Line format: models, limit, percent left, reset time.
 fn gemini(text: &str) -> Vec<Limit> {
     let limits = text.lines().filter_map(|line| {
         let mut parts = line.split('\t').map(str::trim);
@@ -197,7 +191,7 @@ fn gemini(text: &str) -> Vec<Limit> {
     limits.collect()
 }
 
-/// Reads a UTC time like 2026-12-29T21:40:00Z.
+/// Parses `2026-12-29T21:40:00Z`.
 fn seconds(time: &str) -> Option<u64> {
     let (date, clock) = time.split_once('T')?;
     let mut date = date.split('-').map(|part| part.parse::<i64>().ok());
@@ -207,7 +201,7 @@ fn seconds(time: &str) -> Option<u64> {
         .split(':')
         .map(|part| part.parse::<i64>().ok());
     let (hour, minute, second) = (clock.next()??, clock.next()??, clock.next()??);
-    // Years start in March here, so a leap day comes last.
+    // Years start in March so that the leap day is last.
     let year = if month > 2 { year } else { year - 1 };
     let days =
         365 * year + year / 4 - year / 100 + year / 400 + (153 * ((month + 9) % 12) + 2) / 5 + day

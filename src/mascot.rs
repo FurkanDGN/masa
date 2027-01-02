@@ -1,4 +1,4 @@
-//! The little helper: a soft 3D character ray-marched into short loops, no model files needed.
+//! Procedurally rendered mascot (ray marching), no model files.
 use gpui_kit::RenderImage;
 use image::{Delay, Frame, RgbaImage};
 use std::{f32::consts::TAU, sync::Arc, time::Duration};
@@ -50,7 +50,6 @@ fn smooth(from: f32, to: f32, x: f32) -> f32 {
     let t = ((x - from) / (to - from)).clamp(0., 1.);
     t * t * (3. - 2. * t)
 }
-/// Joins two shapes with a soft seam.
 fn blend(a: f32, b: f32, k: f32) -> f32 {
     let h = (k - (a - b).abs()).max(0.) / k;
     a.min(b) - h * h * k * 0.25
@@ -86,7 +85,6 @@ struct Pose {
 }
 
 impl Pose {
-    /// `t` runs from 0 to 1 and joins up with itself.
     fn at(mood: Mood, t: f32) -> Self {
         let wave = |turns: f32| (t * TAU * turns).sin();
         let blink = |at: f32| 1. - smooth(0., 0.035, (t - at).abs());
@@ -147,14 +145,12 @@ impl Pose {
         [self.sway * 1.6, 0.98, 0.02]
     }
 
-    /// Into the character's own space: lift, lean and squash undone.
     fn local(&self, p: V) -> V {
         let (x, y) = turn(p[0], p[1] - self.lift + 0.62, self.lean);
         let tall = 1. + self.squash;
         [x * tall.sqrt(), y / tall - 0.62, p[2] * tall.sqrt()]
     }
 
-    /// Distance to the surface and which part it is: 0 body, 1 lamp.
     fn scene(&self, p: V) -> (f32, u8) {
         let p = self.local(p);
         let mut body = blend(
@@ -188,7 +184,6 @@ impl Pose {
         ])
     }
 
-    /// The face is painted on the front of the body.
     fn paint(&self, p: V) -> (V, f32) {
         let p = self.local(p);
         let belly = smooth(0.36, 0.26, length([p[0], (p[1] + 0.30) * 0.95, 0.]));
@@ -297,14 +292,13 @@ fn render(mood: Mood, t: f32, size: u32) -> RgbaImage {
     })
 }
 
-/// The calm version for the corner of the eye.
 pub fn still() -> Arc<RenderImage> {
     let mut image = render(Mood::Idle, 0., SIZE);
     image.pixels_mut().for_each(|p| p.0.swap(0, 2));
     Arc::new(RenderImage::new(vec![Frame::new(image)]))
 }
 
-/// One endless loop, in the blue-first order the window wants.
+/// Frames in BGRA order, as GPUI expects.
 pub fn animate(mood: Mood) -> Arc<RenderImage> {
     let workers = 6;
     let mut frames: Vec<(usize, RgbaImage)> = std::thread::scope(|scope| {
@@ -333,7 +327,6 @@ pub fn animate(mood: Mood) -> Arc<RenderImage> {
     Arc::new(RenderImage::new(frames))
 }
 
-/// The app icon: the character on a dark tile, in the shape macOS expects.
 pub fn icon() -> RgbaImage {
     const FULL: u32 = 1024;
     const TILE: f32 = 824.;
