@@ -3351,8 +3351,8 @@ impl Workspace {
                             .relative()
                             .flex_wrap()
                             .gap_1()
-                            .child(self.attach_button(cx))
                             .child(self.folder_button(cx))
+                            .child(self.attach_button(cx))
                             .child(
                                 h_flex()
                                     .ml_auto()

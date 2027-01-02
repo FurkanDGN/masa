@@ -407,9 +407,20 @@ pub const NO_SECOND: &str = "Bu Mac'te kurulu ikinci bir ajan yok";
 
 pub fn way(way: Way) -> &'static str {
     match way {
-        Way::Alone => "Tek ajan",
+        Way::Alone => "Yok",
         Way::Checked => "Kontrol etsin",
         Way::Apart => "O da cevaplasın",
+    }
+}
+
+pub fn what_happens(targets: &[Provider], way: Way) -> String {
+    let writer = targets.first().map_or(PICK_WHO, |p| p.name());
+    match (way, targets) {
+        (Way::Alone, _) => format!("Yalnız {writer} cevaplar"),
+        (Way::Checked, [_, second]) => format!("{writer} yazar, {} kontrol eder", second.name()),
+        (Way::Checked, _) => format!("{writer} yazar, {} ajan kontrol eder", targets.len() - 1),
+        (Way::Apart, [_, second]) => format!("{writer} ve {} ayrı ayrı cevaplar", second.name()),
+        (Way::Apart, _) => format!("{} ajan ayrı ayrı cevaplar", targets.len()),
     }
 }
 

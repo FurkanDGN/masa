@@ -1,6 +1,7 @@
 mod aside;
 mod desk;
 mod engine;
+mod glide;
 mod list;
 mod notes;
 mod recents;
@@ -47,9 +48,11 @@ use notes::{NotesEvent, NotesPage};
 use settings::{SettingsEvent, SettingsPage};
 use show::Show;
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
     ops::Range,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -362,7 +365,8 @@ pub struct Workspace {
     engine_page: EnginePage,
     engine_of: Option<Provider>,
     /// Where the knob of the effort stood before.
-    slid_from: Option<f32>,
+    engine_turn: f32,
+    engine_height: Rc<Cell<f32>>,
     /// Opened with a click: stays until a click elsewhere.
     menu_held: bool,
     menu: Option<Menu>,
@@ -569,7 +573,8 @@ impl Workspace {
             models_read_at: 0,
             engine_page: EnginePage::Effort,
             engine_of: None,
-            slid_from: None,
+            engine_turn: 0.,
+            engine_height: Rc::default(),
             menu_held: false,
             menu: None,
             folder_tab: 0,
@@ -1095,7 +1100,8 @@ impl Workspace {
             Menu::Files => self.read_recent_files(cx),
             Menu::Engine => {
                 (self.engine_page, self.engine_of) = (EnginePage::Effort, None);
-                self.slid_from = None;
+                self.engine_turn = 0.;
+                self.engine_height.set(0.);
                 self.read_models(cx);
                 self.read_limits(LIMITS_FRESH, cx);
             }
