@@ -12,7 +12,7 @@ use masa::{
     approval::{self, Question},
     model::{AnswerStatus, Provider, Waiting},
     store::{Store, Way},
-    ui::{self, Backend, Workspace},
+    ui::{self, Backend, Menu, Workspace},
     watch::{self, Watch},
 };
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, time::Duration};
@@ -486,6 +486,76 @@ fn the_models_stay_open_on_the_way_to_them(cx: &mut TestAppContext) {
     assert_eq!(rest(cx), Some(chatgpt));
     workspace.update(cx, |w, cx| w.point_at_models(false, cx));
     assert_eq!(rest(cx), None);
+}
+
+#[gpui_kit::test]
+fn the_folder_button_lists_the_folders_of_every_area(cx: &mut TestAppContext) {
+    let (world, workspace, cx) = open(cx, ANSWERS, &[Provider::Chatgpt]);
+    let web = world.store.root().join("web");
+    fs::create_dir(&web).unwrap();
+    workspace.update(cx, |w, cx| {
+        w.set_folder(web.clone(), cx);
+        assert!(w.send("bir".into(), vec![Provider::Chatgpt], cx));
+    });
+    settle(&workspace, cx);
+    cx.update(|window, cx| workspace.update(cx, |w, cx| w.select(None, window, cx)));
+    let rest = |cx: &mut VisualTestContext| {
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        workspace.read_with(cx, |w, _| w.menu())
+    };
+    workspace.update(cx, |w, cx| w.point_at_button(Menu::Folders, true, cx));
+    assert_eq!(rest(cx), Some(Menu::Folders));
+    workspace.read_with(cx, |w, _| {
+        assert_eq!(w.folder_choices().len(), 2);
+        let mut areas = w.folder_choices().iter();
+        assert!(areas.any(|(_, folders)| folders.contains(&web)));
+    });
+    workspace.update(cx, |w, cx| {
+        w.point_at_menu(true, cx);
+        w.point_at_button(Menu::Folders, false, cx);
+    });
+    assert_eq!(rest(cx), Some(Menu::Folders));
+    workspace.update(cx, |w, cx| w.choose_folder(web.clone(), cx));
+    assert_eq!(rest(cx), None);
+}
+
+#[gpui_kit::test]
+fn the_attach_button_lists_files_and_a_second_click_takes_one_back(cx: &mut TestAppContext) {
+    let (world, workspace, cx) = open(cx, ANSWERS, &[Provider::Chatgpt]);
+    let (full, gone) = (
+        world.store.root().join("inen"),
+        world.store.root().join("yok"),
+    );
+    fs::create_dir(&full).unwrap();
+    let picture = full.join("a.png");
+    for file in ["a.png", ".gizli"] {
+        fs::write(full.join(file), "x").unwrap();
+    }
+    workspace.update(cx, |w, cx| {
+        w.settings.file_folders = vec![full.clone(), gone.clone()];
+        w.point_at_button(Menu::Files, true, cx);
+    });
+    for _ in 0..500 {
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        if workspace.read_with(cx, |w, _| w.recent_files().is_some()) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    workspace.update(cx, |w, cx| {
+        let files = w.recent_files().unwrap();
+        let listed = files[0].1.as_ref().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].0, picture);
+        assert!(files[1].1.is_none());
+        w.toggle_file(picture.clone(), cx);
+        assert!(w.is_picked(&picture));
+        w.toggle_file(picture.clone(), cx);
+        assert!(!w.is_picked(&picture));
+        assert_eq!(w.menu(), Some(Menu::Files));
+    });
 }
 
 #[gpui_kit::test]

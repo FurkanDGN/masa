@@ -35,6 +35,7 @@ pub enum SettingsEvent {
     AskFirst(bool),
     Background(bool, u32),
     SideAfter(u64),
+    FileFolders(Vec<PathBuf>),
     GoOnAtReset(bool),
     Scans((bool, u32), (bool, u64)),
     Permit(Permit, bool),
@@ -81,6 +82,7 @@ pub struct SettingsPage {
     disk_scans: (bool, u32),
     table_scans: (bool, u64),
     side_after: u64,
+    file_folders: Vec<PathBuf>,
     side_slider: Entity<SliderState>,
     side_input: Entity<InputState>,
     _sides: [Subscription; 2],
@@ -173,6 +175,7 @@ impl SettingsPage {
             disk_scans: (settings.stop_disk_scans, settings.scan_depth),
             table_scans: (settings.stop_table_scans, settings.scan_rows),
             side_after: after,
+            file_folders: settings.file_folders,
             side_slider,
             side_input,
             _sides: sides,
@@ -182,6 +185,42 @@ impl SettingsPage {
             installed_vault,
             installing,
         }
+    }
+
+    pub fn show_window_tab(&mut self, cx: &mut Context<Self>) {
+        self.tab = Tab::Window;
+        cx.notify();
+    }
+
+    fn set_file_folders(&mut self, folders: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.file_folders = folders.clone();
+        cx.emit(SettingsEvent::FileFolders(folders));
+        cx.notify();
+    }
+
+    fn add_file_folders(&mut self, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: Some(to_user::PICK.into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                let mut folders = this.file_folders.clone();
+                for path in paths {
+                    if !folders.contains(&path) {
+                        folders.push(path);
+                    }
+                }
+                this.set_file_folders(folders, cx)
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn pick_vault(&mut self, cx: &mut Context<Self>) {
@@ -729,7 +768,31 @@ impl SettingsPage {
             self.side_control(cx),
             cx,
         );
-        vec![part(to_user::SIDES, None, vec![sides], cx)]
+        let folders = self.file_folders.iter().enumerate().map(|(ix, folder)| {
+            let remove = Button::new(("remove-file-folder", ix))
+                .ghost()
+                .label(to_user::REMOVE)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let mut folders = this.file_folders.clone();
+                    folders.remove(ix);
+                    this.set_file_folders(folders, cx)
+                }));
+            let path = div().truncate().child(folder.display().to_string());
+            line(path, None, remove, cx)
+        });
+        let mut folders: Vec<_> = folders.collect();
+        let add = Button::new("add-file-folder")
+            .label(to_user::ADD_FOLDER)
+            .on_click(cx.listener(|this, _, _, cx| this.add_file_folders(cx)));
+        let note = match self.file_folders.is_empty() {
+            true => to_user::NO_FILE_FOLDERS,
+            false => "",
+        };
+        folders.push(line(note, None, add, cx));
+        vec![
+            part(to_user::FILE_FOLDERS, None, folders, cx),
+            part(to_user::SIDES, None, vec![sides], cx),
+        ]
     }
 }
 
