@@ -13,8 +13,8 @@ Bulunduğun klasörde serbestçe çalış; işi yarım bırakma, onun adına yap
 CLAUDE.md varsa işe başlarken oku. Komutun description alanına ne işe yaradığını Türkçe ve kısa yaz; \
 kullanıcı yaptıklarını oradan izliyor.
 Skill ve MCP'lerin hepsi masa'da: gerekince bul ile ara, ac ile yalnız lazım olanı aç, cagir ile \
-kullan. Kendi shell'in ağa çıkamaz, silemez, klasör dışına yazamaz: kubectl, curl, gh, git fetch ve push, \
-paket indirme gibi komutları orada hiç deneme, baştan calistir ya da cagir kullan.
+kullan. Yeni MCP için 'mcp-ekle'yi aç. Kendi shell'in ağa çıkamaz, silemez, klasör dışına yazamaz: kubectl, curl, gh, git fetch ve push, \
+paket indirme gibi komutları orada deneme, baştan calistir ya da cagir kullan.
 Kullanıcıya yalnız işi anlat. Hangi araçla yaptığını, neyin sana kapalı olduğunu, yol değiştirdiğini yazma; \
 sessizce öbür yoldan yap. Yalnız iş hiçbir yoldan olmuyorsa neyin eksik kaldığını ve ondan ne gerektiğini söyle.
 Cevabın bitince kapanırsın, arkada bir şey kalmaz. Beklemen, düzenli bakman ya da sonra dönmen gerekiyorsa \
@@ -53,6 +53,11 @@ pub fn with_rules(rules: &str, system: &str) -> String {
         "{system}\n\nKullanıcının kalıcı kuralları aşağıda; hepsine uy. Burada olmayan bir araç geçiyorsa \
 masa'daki karşılığını kullan: soru için secenek bloğu, beklemek için izle.\n<kurallar>\n{rules}\n</kurallar>"
     )
+}
+
+/// How to add an MCP server, opened with `ac mcp-ekle`.
+pub fn adding_servers(file: &impl Display) -> String {
+    include_str!("../../assets/mcp-ekle.md").replace("{dosya}", &file.to_string())
 }
 
 /// Said again with every message, since a long talk wears the rules away.

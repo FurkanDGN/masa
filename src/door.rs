@@ -423,6 +423,10 @@ impl Door {
         if let Some(id) = name.strip_prefix("is/") {
             return self.read_job(id);
         }
+        if name == "mcp-ekle" {
+            let file = self.root.join("mcp.json");
+            return Ok(to_model::adding_servers(&file.display()));
+        }
         if name == "cizim" {
             return Ok(to_model::DRAWING_GUIDE.into());
         }
