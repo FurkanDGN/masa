@@ -20,7 +20,7 @@ const GAP: f32 = 0.5;
 const WIDTH: f32 = 400.;
 
 struct Arc {
-    used: f32,
+    left: f32,
     color: Hsla,
 }
 
@@ -45,10 +45,10 @@ impl Workspace {
         let open = self.menu() == Some(Menu::Limits);
         let here = Provider::ALL.into_iter().filter(|p| self.has_agent(*p));
         let arcs = here.map(|provider| {
-            let used = self.fullest(provider).unwrap_or(0);
+            let used = self.fullest(provider);
             Arc {
-                used: used.min(100) as f32 / 100.,
-                color: self.limit_color(provider, used, cx),
+                left: used.map_or(0., |used| left_of(used) as f32 / 100.),
+                color: self.limit_color(provider, used.unwrap_or(0), cx),
             }
         });
         let arcs: Vec<_> = arcs.collect();
@@ -61,7 +61,7 @@ impl Workspace {
             Animation::new(FILL).with_easing(ease_out_quint()),
             move |this, delta| {
                 let arcs = arcs.iter().map(|arc| Arc {
-                    used: arc.used * delta,
+                    left: arc.left * delta,
                     color: arc.color,
                 });
                 this.child(ring(arcs.collect(), track))
@@ -83,7 +83,7 @@ impl Workspace {
                                 true => self.limit_color(writer, used, cx),
                                 false => cx.theme().muted_foreground,
                             })
-                            .child(format!("%{used}"))
+                            .child(format!("%{}", left_of(used)))
                     })),
             )
             .on_click(cx.listener(|this, _, _, cx| this.toggle_limits(cx)));
@@ -173,7 +173,7 @@ impl Workspace {
                 let rows = limits.iter().map(|limit| {
                     let left = limit.resets.map(|at| at.saturating_sub(now));
                     let used = if left == Some(0) { 0 } else { limit.used };
-                    let part = relative(used.min(100) as f32 / 100.);
+                    let part = relative(left_of(used) as f32 / 100.);
                     let color = self.limit_color(provider, used, cx);
                     let name = limit.name.strip_prefix(&own).unwrap_or(&limit.name);
                     let left = left.filter(|left| *left > 0).map(to_user::time_left);
@@ -200,7 +200,7 @@ impl Workspace {
                                 .w(px(38.))
                                 .flex_shrink_0()
                                 .text_right()
-                                .child(format!("%{used}")),
+                                .child(format!("%{}", left_of(used))),
                         )
                         .child(
                             div()
@@ -227,7 +227,11 @@ impl Workspace {
     }
 }
 
-/// One arc for each agent, filled as far as its limit is used.
+pub(super) fn left_of(used: u32) -> u32 {
+    100 - used.min(100)
+}
+
+/// One arc for each agent, filled as far as its limit is left.
 fn ring(arcs: Vec<Arc>, track: Hsla) -> impl IntoElement {
     canvas(
         |_, _, _| {},
@@ -253,8 +257,8 @@ fn ring(arcs: Vec<Arc>, track: Hsla) -> impl IntoElement {
             for (ix, arc) in arcs.iter().enumerate() {
                 let (from, length) = (share * ix as f32 + gap / 2., share - gap);
                 draw(from, length, track);
-                if arc.used > 0. {
-                    draw(from, length * arc.used.max(0.08), arc.color);
+                if arc.left > 0. {
+                    draw(from, length * arc.left.max(0.08), arc.color);
                 }
             }
         },
