@@ -454,8 +454,8 @@ impl SettingsPage {
         let known = models.iter().find(|model| model.id == chosen);
         let label = match known {
             Some(model) => model.name.clone(),
-            None if chosen.is_empty() => to_user::own_choice(None),
-            None => chosen.clone(),
+            None if chosen.is_empty() => to_user::NO_MODEL.into(),
+            None => crate::models::label(&chosen),
         };
         let page = cx.entity().downgrade();
         Button::new(provider.name())

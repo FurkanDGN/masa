@@ -2319,12 +2319,13 @@ impl Workspace {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(provider.name()),
             )
-            .when(state.open, |this| {
+            .when(!state.narrow && !answer.model.is_empty(), |this| {
                 this.child(
                     div()
+                        .flex_shrink_0()
                         .text_xs()
                         .text_color(muted)
-                        .child(answer.model.clone()),
+                        .child(self.model_name(provider, &answer.model)),
                 )
             })
             .when(answer.reads && status.is_none() && !state.narrow, |this| {

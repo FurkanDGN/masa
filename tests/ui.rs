@@ -637,6 +637,25 @@ fn search_also_finds_what_was_said_and_opens_that_question(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
+fn claude_is_asked_for_a_model_and_the_one_that_answers_is_kept(cx: &mut TestAppContext) {
+    const CLAUDE: &str = r#"echo "$*" >> "$(dirname "$0")/istek"
+read -r question
+echo '{"type":"system","subtype":"init","session_id":"s","model":"claude-opus-9-1"}'
+echo '{"type":"stream_event","event":{"delta":{"text":"evet"}}}'
+echo '{"type":"result","subtype":"success","result":"evet"}'"#;
+    let (world, workspace, cx) = open(cx, CLAUDE, &[Provider::Claude]);
+    workspace.update(cx, |w, cx| {
+        assert!(w.send("selam".into(), vec![Provider::Claude], cx));
+    });
+    settle(&workspace, cx);
+    let asked = fs::read_to_string(world.store.root().join("istek")).unwrap();
+    assert!(asked.contains("--model opus"), "{asked}");
+    workspace.read_with(cx, |w, _| {
+        assert_eq!(w.jobs()[0].turns[0].answers[0].model, "claude-opus-9-1");
+    });
+}
+
+#[gpui_kit::test]
 fn the_right_edge_opens_what_was_looked_at_last(cx: &mut TestAppContext) {
     let (world, workspace, cx) = open(cx, ANSWERS, &[Provider::Chatgpt]);
     for prompt in ["bir", "iki", "üç"] {

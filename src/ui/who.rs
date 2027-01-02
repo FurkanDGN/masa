@@ -17,16 +17,18 @@ const HEIGHT: f32 = 252.;
 
 impl Workspace {
     fn short_model(&self, provider: Provider) -> String {
-        if !self.has_agent(provider) {
-            return to_user::NOT_INSTALLED.into();
-        }
         let id = self.settings.model(provider);
-        if id.is_empty() {
-            return to_user::OWN_MODEL.into();
+        match self.has_agent(provider) {
+            false => to_user::NOT_INSTALLED.into(),
+            true if id.is_empty() => to_user::NO_MODEL.into(),
+            true => self.model_name(provider, &id),
         }
+    }
+
+    pub(super) fn model_name(&self, provider: Provider, id: &str) -> String {
         let known = self.models.get(&provider).and_then(|m| m.as_ref().ok());
         let known = known.into_iter().flatten().find(|m| m.id == id);
-        let name = known.map_or(id, |m| m.name.clone());
+        let name = known.map_or_else(|| models::label(id), |m| m.name.clone());
         let short = name.strip_prefix(provider.name()).map(str::trim_start);
         short.map_or(name.clone(), String::from)
     }

@@ -1044,6 +1044,10 @@ impl Workspace {
                 let models = work.await.map_err(Into::into).flatten();
                 let models = models.map_err(|error: anyhow::Error| format!("{error:#}"));
                 this.update(cx, |this, cx| {
+                    let own = models.iter().flatten().find(|model| model.own);
+                    if let Some(own) = own.filter(|_| this.settings.model(provider).is_empty()) {
+                        this.set_model(provider, own.id.clone(), cx);
+                    }
                     if models.is_ok() || !matches!(this.models.get(&provider), Some(Ok(_))) {
                         if let Some((page, _)) = &this.settings_page {
                             let models = models.clone();
@@ -2636,6 +2640,7 @@ impl Workspace {
                     added = true;
                 }
                 Event::Session(id) => session = Some(id),
+                Event::Model(id) => answer.model = id,
                 Event::Done => answer.status = AnswerStatus::Done,
                 Event::Failed(error) => {
                     answer.status = AnswerStatus::Failed;
