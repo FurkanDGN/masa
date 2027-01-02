@@ -551,3 +551,15 @@ pub fn reads_beside(writer: Provider, prompt: &str) -> String {
         writer.name()
     )
 }
+
+/// Goes before the question of an agent that looks for mistakes in another's answer.
+pub fn checks(writer: Provider, told: &str, prompt: &str) -> String {
+    format!(
+        "<bilgi>\nBu soruyu {name} yanıtladı, cevabı aşağıda. Senin işin onu denetlemek: söylediklerini ve \
+         yaptıklarını kendin bakıp doğrula. Yanlış, eksik ya da şüpheli yer varsa yalnız onları nedeniyle söyle; \
+         yoksa doğru olduğunu tek cümleyle söyle. Soruyu baştan yanıtlama. Dosyaları ve dış sistemleri değiştirme, \
+         düzeltme gerekiyorsa öner.\n</bilgi>\n\n{prompt}\n\n{answer}",
+        name = writer.name(),
+        answer = answer(writer, told),
+    )
+}

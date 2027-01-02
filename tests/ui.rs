@@ -656,6 +656,57 @@ fn only_the_first_of_several_may_write(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_second_checks_what_the_first_has_answered(cx: &mut TestAppContext) {
+    const CHECKS: &str = r#"here=$(dirname "$0")
+case "$*" in *acp*) ;; *) cat > /dev/null
+[ -e "$here/bozuk" ] && exit 1
+echo '{"type":"thread.started","thread_id":"t1"}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"yedi elma"}}'
+echo '{"type":"turn.completed"}'; exit;; esac
+read -r hello; read -r open; echo '{"id":2,"result":{"sessionId":"c1"}}'
+read -r question; echo "$question" > "$here/denetim"; echo '{"id":10,"result":{"stopReason":"end_turn"}}'; sleep 20"#;
+    let both = [Provider::Chatgpt, Provider::Gemini];
+    let (world, workspace, cx) = open(cx, CHECKS, &both);
+    let root = world.store.root().to_path_buf();
+    workspace.update(cx, |w, cx| {
+        assert!(w.send("kaç elma".into(), both.to_vec(), cx))
+    });
+    settle(&workspace, cx);
+    let asked = fs::read_to_string(root.join("denetim")).unwrap();
+    assert!(
+        asked.contains("yedi elma") && asked.contains("kaç elma"),
+        "{asked}"
+    );
+    fs::remove_file(root.join("denetim")).unwrap();
+
+    fs::write(root.join("bozuk"), "").unwrap();
+    workspace.update(cx, |w, cx| {
+        assert!(w.send("bir daha".into(), both.to_vec(), cx))
+    });
+    settle(&workspace, cx);
+    workspace.read_with(cx, |w, _| {
+        let answers = &w.jobs()[0].turns[1].answers;
+        assert_eq!(answers[0].status, AnswerStatus::Failed);
+        assert!(answers[1].has_not_begun(), "denetleyecek cevap yok");
+    });
+    assert!(!root.join("denetim").exists());
+
+    workspace.update(cx, |w, cx| {
+        w.settings.targets = both.to_vec();
+        w.let_others_check(false, cx);
+        assert!(w.send("ayrı".into(), w.settings.targets.clone(), cx))
+    });
+    settle(&workspace, cx);
+    let asked = fs::read_to_string(root.join("denetim")).unwrap();
+    assert!(asked.contains("aynı anda yanıtlıyorsun"), "{asked}");
+
+    workspace.update(cx, |w, cx| {
+        w.let_do(Provider::Gemini, cx);
+        assert_eq!(w.settings.targets, [Provider::Gemini, Provider::Chatgpt]);
+    });
+}
+
+#[gpui_kit::test]
 fn a_refused_thing_can_be_allowed_for_good(cx: &mut TestAppContext) {
     let (world, workspace, cx) = open(cx, HANGS, &[Provider::Chatgpt]);
     let id = workspace.update(cx, |w, cx| {

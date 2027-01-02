@@ -1399,12 +1399,14 @@ impl Workspace {
         let open = self.open_card.filter(|ix| *ix < count);
         let can_ask = turn_ix + 1 == job.turns.len() && !job.is_running();
         let answered = turn.answers.iter().filter(|a| a.is_shareable()).count();
-        let merge = (can_ask && answered > 1).then(|| {
+        let by = self.focused_answer().map(|(_, answer)| answer.provider);
+        let by = by.filter(|_| can_ask && answered > 1);
+        let merge = by.map(|by| {
             let all = Button::new("merge-all")
                 .outline()
                 .small()
-                .label(to_user::MERGE_ALL)
-                .tooltip("⌘B")
+                .label(to_user::let_merge(by))
+                .tooltip(to_user::MERGE_TIP)
                 .on_click(cx.listener(|this, _, _, cx| this.merge_focused(cx)));
             h_flex().flex_shrink_0().justify_center().child(all)
         });
@@ -2121,12 +2123,19 @@ impl Workspace {
                 ),
             })
             .collect();
+        let held = self.to_check.contains_key(&key);
         let status = match answer.status {
+            AnswerStatus::Running if held => {
+                let writer = turn.answers.iter().find(|a| !a.reads);
+                writer.map(|a| to_user::waits_to_check(a.provider))
+            }
+            AnswerStatus::Running if answer.checks => Some(to_user::CHECKING.into()),
             AnswerStatus::Running if answer.text.is_empty() => Some(to_user::THINKING.to_string()),
             AnswerStatus::Running if waits_behind(answer) => {
                 Some(to_user::WAITS_FOR_COMMAND.into())
             }
             AnswerStatus::Running => Some(to_user::WRITING.into()),
+            AnswerStatus::Stopped if answer.has_not_begun() => Some(to_user::NOT_CHECKED.into()),
             AnswerStatus::Stopped => Some(match &answer.stopped_by {
                 Some(by) => to_user::stopped_by(by),
                 None => to_user::STOPPED.into(),
@@ -2134,9 +2143,9 @@ impl Workspace {
             AnswerStatus::Failed => Some(to_user::FAILED.into()),
             AnswerStatus::Done => None,
         };
-        let held = self.dragging.as_ref().map(|d| d.key.clone());
-        let is_held = held.as_ref() == Some(&key);
-        let accepts = held.is_some()
+        let dragged = self.dragging.as_ref().map(|d| d.key.clone());
+        let is_held = dragged.as_ref() == Some(&key);
+        let accepts = dragged.is_some()
             && !is_held
             && state.can_ask
             && answer.is_shareable()
@@ -2162,7 +2171,7 @@ impl Workspace {
             .px_4()
             .py_3()
             .text_sm()
-            .map(|this| match running {
+            .map(|this| match running && !held {
                 true => this.child(breathing_dot("breath", color)),
                 false => this.child(dot(color)),
             })
@@ -2186,7 +2195,10 @@ impl Workspace {
                         .truncate()
                         .text_xs()
                         .text_color(muted)
-                        .child(to_user::ONLY_READ),
+                        .child(match answer.checks {
+                            true => to_user::CHECKED,
+                            false => to_user::ONLY_READ,
+                        }),
                 )
             })
             .when_some(status, |this, status| {
@@ -2372,6 +2384,11 @@ impl Workspace {
         let checkers: Vec<_> = Provider::ALL
             .into_iter()
             .filter(|p| *p != author && self.has_agent(*p))
+            .filter(|p| {
+                let done = |a: &Answer| a.checks && a.status == AnswerStatus::Done;
+                let mut others = turn.answers.iter().filter(|a| a.provider == *p);
+                answer.reads || !others.any(done)
+            })
             .collect();
         h_flex()
             .flex_shrink_0()
@@ -2422,20 +2439,12 @@ impl Workspace {
                 )
             })
             .when(done && has_text && state.can_ask, |this| {
-                let muted = cx.theme().muted_foreground;
-                let label = div().pl_1().text_xs().text_color(muted);
-                this.when(!state.open && !checkers.is_empty(), |this| {
-                    this.child(label.child(to_user::LET_CHECK))
-                })
-                .children(checkers.into_iter().map(|checker| {
+                this.children(checkers.into_iter().map(|checker| {
                     Button::new(checker.name())
                         .ghost()
                         .xsmall()
-                        .tooltip(to_user::let_check(checker))
-                        .label(match state.open {
-                            true => to_user::let_check(checker),
-                            false => checker.name().into(),
-                        })
+                        .tooltip(to_user::CHECK_TIP)
+                        .label(to_user::let_check(checker))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.ask_to_check(author, checker, cx)
@@ -2820,6 +2829,95 @@ impl Workspace {
         deferred(list)
     }
 
+    /// Says what Enter will do, and lets the user change it before it happens.
+    fn plan_view(
+        &self,
+        busy: bool,
+        over: bool,
+        typed: bool,
+        heard: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let muted = cx.theme().muted_foreground;
+        let check = self.settings.others_check;
+        let (doer, others) = self.settings.targets.split_first()?;
+        let told = match (busy, over) {
+            (true, false) if !typed => return None,
+            (true, false) if heard => to_user::ENTER_SAYS_NOW.to_string(),
+            (true, false) => to_user::ENTER_SAYS_AFTER.to_string(),
+            _ if others.is_empty() && !over => return None,
+            _ => {
+                let plan = (!others.is_empty()).then(|| to_user::plan(*doer, others, check));
+                let working = self.selected_job().filter(|_| over).into_iter();
+                let working = working.flat_map(|job| &job.turns).flat_map(|t| &t.answers);
+                let working: Vec<_> = working
+                    .filter(|a| a.status == AnswerStatus::Running)
+                    .map(|a| a.provider)
+                    .collect();
+                let change =
+                    over.then(|| to_user::plan_handing_over(&working, &self.settings.targets));
+                let told: Vec<_> = change.into_iter().chain(plan).collect();
+                told.join(" ")
+            }
+        };
+        let choices = (!others.is_empty() && (!busy || over)).then(|| {
+            let way = |id: &'static str, label: &'static str, on: bool| {
+                Button::new(id)
+                    .small()
+                    .label(label)
+                    .map(|this| if on { this.outline() } else { this.ghost() })
+                    .selected(on)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.let_others_check(id == "one-does", cx)
+                    }))
+            };
+            let ways = h_flex()
+                .gap_1()
+                .child(way("one-does", to_user::ONE_DOES, check))
+                .child(way("each-answers", to_user::EACH_ANSWERS, !check));
+            let who = Provider::ALL
+                .into_iter()
+                .filter(|p| self.settings.targets.contains(p));
+            let who = who.map(|provider| {
+                let on = provider == *doer;
+                Button::new(SharedString::from(format!("doer-{}", provider.name())))
+                    .small()
+                    .map(|this| if on { this.outline() } else { this.ghost() })
+                    .selected(on)
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .child(dot(provider_color(provider)))
+                            .child(provider.name()),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| this.let_do(provider, cx)))
+            });
+            let asks = match check {
+                true => to_user::WHO_DOES,
+                false => to_user::WHO_CHANGES,
+            };
+            h_flex()
+                .flex_wrap()
+                .justify_between()
+                .gap_2()
+                .child(ways)
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(div().text_sm().text_color(muted).child(asks))
+                        .children(who),
+                )
+        });
+        Some(
+            v_flex()
+                .w_full()
+                .px_2()
+                .gap_2()
+                .children(choices)
+                .child(div().text_sm().child(told)),
+        )
+    }
+
     fn composer_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.selected_job().is_some_and(Job::is_running);
         let empty = self.typed(cx).is_empty();
@@ -2883,14 +2981,6 @@ impl Workspace {
         let targets = Provider::ALL.into_iter().enumerate().map(|(ix, provider)| {
             let on = self.settings.targets.contains(&provider);
             let name = self.model_name(provider);
-            let targets = &self.settings.targets;
-            let place = targets.iter().position(|p| *p == provider);
-            let part = place
-                .filter(|_| targets.len() > 1)
-                .map(|place| match place {
-                    0 => to_user::WRITES,
-                    _ => to_user::READS,
-                });
             let button = Button::new(provider.name())
                 .small()
                 .map(|this| if on { this.outline() } else { this.ghost() })
@@ -2903,10 +2993,6 @@ impl Workspace {
                         .children(name.map(|name| {
                             let name = div().max_w(px(130.)).truncate().text_xs().child(name);
                             name.text_color(cx.theme().muted_foreground)
-                        }))
-                        .children(part.map(|part| {
-                            let part = div().text_xs().child(part);
-                            part.text_color(cx.theme().muted_foreground)
                         }))
                         .children(self.nearly_full(provider).map(|used| {
                             let used = div().text_xs().child(format!("%{used}"));
@@ -2939,12 +3025,28 @@ impl Workspace {
                 .small()
                 .label(match over {
                     true => to_user::let_go_on(&self.settings.targets),
-                    false => to_user::SEND.into(),
+                    false => match self.settings.targets.as_slice() {
+                        [one] => to_user::send_to(*one).into(),
+                        _ => to_user::SEND.into(),
+                    },
                 })
                 .tooltip("Enter")
                 .disabled(empty)
                 .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
         };
+        let heard = self.selected.as_ref().is_some_and(|id| self.is_heard(id));
+        let meanwhile = (busy && !over && !empty).then(|| {
+            Button::new("meanwhile")
+                .primary()
+                .small()
+                .label(match heard {
+                    true => to_user::SAY_NOW,
+                    false => to_user::SAY_AFTER,
+                })
+                .tooltip("Enter")
+                .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
+        });
+        let plan = self.plan_view(busy, over, !empty, heard, cx);
         let waiting: Vec<_> = self
             .selected_job()
             .into_iter()
@@ -3009,6 +3111,7 @@ impl Workspace {
                                 .unwrap_or(false)
                         },
                     ))
+                    .children(plan)
                     .child(
                         h_flex()
                             .items_end()
@@ -3062,7 +3165,8 @@ impl Workspace {
                                             })),
                                     ),
                             )
-                            .child(div().flex_shrink_0().child(action)),
+                            .child(div().flex_shrink_0().child(action))
+                            .children(meanwhile.map(|button| div().flex_shrink_0().child(button))),
                     ),
             )
     }
