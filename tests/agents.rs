@@ -1,7 +1,8 @@
 use masa::{
-    agents::{self, Agents, Event, Reader, Request},
+    agents::{self, Agents, Event, Reader, Request, Team},
     approval, behind,
-    door::Door,
+    board::Board,
+    door::{Door, Seat},
     gemini::Talk,
     model::{Provider, Tool},
     texts::to_model,
@@ -256,6 +257,7 @@ sleep 20"#,
         folder: dir.path().join("is"),
         reads: false,
         patience: None,
+        team: Team::Alone,
     };
     let (tx, rx) = async_channel::unbounded();
     let (say, asides) = async_channel::unbounded();
@@ -312,6 +314,7 @@ sleep 20"#,
         folder: dir.path().join("is"),
         reads: false,
         patience: None,
+        team: Team::Alone,
     };
     let (tx, rx) = async_channel::unbounded();
     let (say, asides) = async_channel::unbounded();
@@ -350,6 +353,7 @@ async fn a_crashing_agent_reports_what_it_said() {
         folder: dir.path().join("is"),
         reads: false,
         patience: None,
+        team: Team::Alone,
     };
     let (tx, rx) = async_channel::unbounded();
     let (_say, asides) = async_channel::unbounded();
@@ -365,7 +369,7 @@ async fn answer_with(root: &Path, yes: bool) -> async_channel::Receiver<approval
     let (seen_tx, seen_rx) = async_channel::unbounded();
     tokio::spawn(approval::listen(root.into(), tx));
     tokio::spawn(async move {
-        while let Ok(pending) = rx.recv().await {
+        while let Ok(approval::Arrived::Question(pending)) = rx.recv().await {
             seen_tx.send(pending.question).await.unwrap();
             pending.reply.send(yes).unwrap();
         }
@@ -694,6 +698,7 @@ fn claude_request(root: &Path) -> Request {
         folder: root.join("is"),
         reads: false,
         patience: Some(15),
+        team: Team::Alone,
     }
 }
 
@@ -804,4 +809,72 @@ async fn a_command_that_asks_is_answered() {
     seen.recv().await.unwrap();
     assert!(seen.recv().await.unwrap().action.ends_with("← evet"));
     assert!(door.call("yaz", &answer).await.is_err(), "bitti");
+}
+
+#[tokio::test]
+async fn agents_of_a_swarm_talk_on_the_board() {
+    let dir = tempfile::tempdir().unwrap();
+    let seated = |name: &str| {
+        let mut door = door(dir.path());
+        door.seat = Some(Seat {
+            board: Board::of(dir.path(), "s1"),
+            name: name.into(),
+        });
+        door
+    };
+    let (one, two) = (seated("Claude 1"), seated("Gemini 1"));
+    let hello = json!({ "metin": "Ben testleri alırım", "kime": "Gemini 1" });
+    let told = one.call("pano_yaz", &hello).await.unwrap();
+    assert!(told.contains("#1"), "{told}");
+    let read = two.call("pano_oku", &json!({})).await.unwrap();
+    assert_eq!(read, "#1 Claude 1 → Gemini 1: Ben testleri alırım");
+    let (waits, answers) = tokio::join!(
+        async { one.call("pano_oku", &json!({ "saniye": 20 })).await },
+        async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let answer = json!({ "metin": "Olur", "yanit": "#1" });
+            two.call("pano_yaz", &answer).await
+        }
+    );
+    assert!(answers.is_ok());
+    assert_eq!(waits.unwrap(), "#2 Gemini 1 (#1 için): Olur");
+
+    let add = json!({ "yap": "ekle", "is": "testler" });
+    assert!(one.call("gorev", &add).await.is_ok());
+    let take = json!({ "yap": "al", "no": 1 });
+    assert!(one.call("gorev", &take).await.is_ok());
+    let taken = two.call("gorev", &take).await.unwrap_err();
+    assert!(taken.to_string().contains("Claude 1"), "{taken}");
+    assert!(door(dir.path()).call("pano_yaz", &hello).await.is_err());
+}
+
+#[tokio::test]
+async fn sub_agents_work_while_their_chief_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, rx) = async_channel::unbounded();
+    tokio::spawn(approval::listen(dir.path().into(), tx));
+    while !approval::socket(dir.path()).exists() {
+        tokio::task::yield_now().await;
+    }
+    let mut chief = door(dir.path());
+    let work = json!({ "isler": [{ "ad": "Testler", "gorev": "testleri oku", "kim": "Gemini" }] });
+    assert!(chief.call("ajan", &work).await.is_err());
+    chief.leads = true;
+    let chief = Arc::new(chief);
+    let told = chief.call_or_leave("ajan", &work).await.unwrap();
+    let id = behind::moved(&told).unwrap();
+    let Ok(approval::Arrived::Errand(sent)) = rx.recv().await else {
+        panic!("iş gelmedi");
+    };
+    assert_eq!(sent.errand.tasks[0].agent.as_deref(), Some("Gemini"));
+    sent.reply.send("iki satırlık\ncevap".into()).unwrap();
+    for _ in 0..200 {
+        if let Some(outcome) = behind::take(dir.path(), id) {
+            assert!(!outcome.failed);
+            assert_eq!(outcome.text, "iki satırlık\ncevap");
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("cevap gelmedi");
 }

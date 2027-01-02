@@ -539,6 +539,8 @@ pub fn step(tool: Tool, what: &str, running: bool) -> String {
         Tool::Find => ("araç arıyor", "araç aradı"),
         Tool::Open => ("açıyor", "açtı"),
         Tool::Use => ("kullanıyor", "kullandı"),
+        Tool::Board if !what.is_empty() => return what.into(),
+        Tool::Board => return if running { READS_BOARD } else { READ_BOARD }.into(),
         Tool::Run | Tool::Other => return what.into(),
     };
     let verb = if running { now } else { done };
@@ -565,6 +567,7 @@ pub fn steps(tools: &[Tool]) -> String {
             count(&[Tool::Find, Tool::Open, Tool::Use, Tool::Other]),
             "araç kullandı",
         ),
+        (count(&[Tool::Board]), "kez panoya baktı"),
     ];
     kinds.sort_by_key(|(count, _)| std::cmp::Reverse(*count));
     let kinds = kinds.iter().filter(|(count, _)| *count > 0);
@@ -931,3 +934,83 @@ pub fn permit_parts(permit: &Permit) -> (&'static str, String) {
         }
     }
 }
+
+pub const READS_BOARD: &str = "panoyu okuyor";
+pub const READ_BOARD: &str = "panoyu okudu";
+pub fn sub_agents(names: &str) -> String {
+    format!("Alt ajanlar: {names}")
+}
+pub fn names_of_sub_agents(step: &str) -> Option<&str> {
+    step.strip_prefix("Alt ajanlar: ")
+}
+pub fn posted(text: &str) -> String {
+    format!("Panoya yazdı: {text}")
+}
+pub fn on_the_work_list(act: &str, what: &str) -> String {
+    match act {
+        "al" => format!("{what} numaralı görevi aldı"),
+        "bitir" => format!("{what} numaralı görevi bitirdi"),
+        "birak" => format!("{what} numaralı görevi bıraktı"),
+        _ => format!("Görev ekledi: {what}"),
+    }
+}
+
+pub const SUB_AGENTS: &str = "Alt ajanlar";
+pub const SWARM: &str = "Swarm";
+pub const SWARM_TIP: &str = "Birkaç ajan aynı hedefte birlikte çalışır";
+pub const SWARM_TIME: &str = "Süre";
+pub const START_SWARM: &str = "Swarm başlat";
+pub const SWARM_NEEDS_TWO: &str = "Swarm için en az iki ajan seç.";
+pub const SWARM_IS_FULL: &str = "Bir swarm'da en fazla sekiz ajan olur.";
+pub const SWARM_TIME_IS_UP: &str = "Süre doldu";
+pub const SWARM_RESTS: &str = "Çalışan ajan yok";
+pub const WORKING: &str = "çalışıyor";
+pub const ADD_AGENT: &str = "Ajan ekle";
+pub const SWARM_GOAL: &str = "Hedefi yaz, ajanlar işi aralarında bölüşür";
+pub const WAITS_FOR_YOU: &str = "cevabını bekliyor";
+pub fn one_more(name: &str) -> String {
+    format!("{name}: artır")
+}
+pub fn one_less(name: &str) -> String {
+    format!("{name}: azalt")
+}
+pub const WORKS: &str = "Görevler";
+pub const NOBODY: &str = "henüz kimse almadı";
+pub const TO_YOU: &str = "sana";
+pub const BOARD: &str = "Pano";
+pub const BOARD_STARTS: &str = "Ajanlar başlıyor, konuşmaları burada görünecek.";
+pub const BOARD_EMPTY: &str = "Pano boş.";
+pub const EVERYONE: &str = "Herkes";
+pub const WRITES_TO: &str = "Kime:";
+pub const WRITE_ON_BOARD: &str = "Panoya yaz";
+pub const ANSWER: &str = "Cevapla";
+pub const YOU: &str = "Sen";
+pub const CALLED_BACK: &str = "Panodan yazıldı, yeniden başladı";
+pub fn minutes(minutes: u64) -> String {
+    format!("{minutes} dk")
+}
+pub fn minutes_left(minutes: u64) -> String {
+    format!("{minutes} dk kaldı")
+}
+pub fn more_minutes(minutes: u64) -> String {
+    format!("{minutes} dk ekle")
+}
+pub fn joined(name: &str) -> String {
+    format!("{name} katıldı")
+}
+pub fn swarm_asks(name: &str, text: &str) -> String {
+    format!("{name} soruyor: {text}")
+}
+pub fn answering(name: &str, text: &str) -> String {
+    format!("{name} sordu: {text}")
+}
+pub fn quoted(name: &str, text: &str) -> String {
+    format!("{name}: {text}")
+}
+pub fn done_with(text: &str) -> String {
+    format!("bitti · {text}")
+}
+pub fn asked_by(name: &str, reason: &str) -> String {
+    format!("{name}: {reason}")
+}
+pub const CANCEL: &str = "Vazgeç";

@@ -1,4 +1,5 @@
 //! Texts sent to models.
+use crate::board::{Act, Entry, Post};
 use crate::model::Provider;
 use serde_json::Value;
 use std::fmt::Display;
@@ -532,4 +533,134 @@ pub fn checks(writer: Provider, told: &str, prompt: &str) -> String {
         name = writer.name(),
         answer = answer(writer, told),
     )
+}
+
+pub const SUB_AGENTS: &str = "Alt ajan başlatır; isler listesindeki her iş için bir tane, hepsi aynı anda. Kullanıcı isterse ya da iş birbirini \
+beklemeyen parçalara ayrılıyorsa kullan; tek parça işi kendin yap. Alt ajan bu sohbeti görmez, cevabı sana gelir. En fazla altı tane.";
+pub const SUB_AGENT_NAME: &str = "kullanıcı listede bunu görür: en fazla üç kelime";
+pub const SUB_AGENT_TASK: &str =
+    "tam iş: amaç, dosya yolları, bulduğu ne biçimde yazacağı; iki alt ajana aynı dosyayı yazdırma";
+pub const SUB_AGENT_WHO: &str = "boşsa senin modelin";
+pub const SUB_AGENTS_HOW: &str = "isler bir liste olmalı; her birinde ad ve gorev dolu olmalı";
+pub const SUB_AGENTS_MANY: &str = "Aynı anda en fazla altı alt ajan çalışır.";
+pub const SUB_AGENTS_NOT_HERE: &str = "Burada alt ajan başlatılamıyor.";
+
+pub fn sub_agents_started(id: u64) -> String {
+    format!(
+        "{MOVED_MARK}{id}] Alt ajanlar çalışıyor. Hepsi bitince cevapları sana kendiliğinden gelecek; \
+         bekleme, yeniden başlatma. Başka işin varsa sürdür, yoksa cevabını bitir."
+    )
+}
+
+pub fn sub_agent(task: &str) -> String {
+    format!(
+        "Sen bir alt ajansın; işi sana başka bir ajan verdi. Kullanıcıya soru sorma, seçenek sunma. Yalnız verilen işi yap. \
+         Son cevabın o ajana gider: bulduğunu, değiştirdiğin dosyaları ve yapamadığını eksiksiz yaz.\n\n{task}"
+    )
+}
+
+pub fn sub_agent_answer(name: &str, text: &str) -> String {
+    format!("<alt_ajan ad=\"{name}\">\n{text}\n</alt_ajan>")
+}
+
+pub const NO_SUCH_POST: &str = "Panoda bu numarada mesaj yok.";
+pub const NO_SUCH_WORK: &str = "Bu numarada görev yok.";
+pub const WORK_IS_DONE: &str = "Bu görev bitmiş.";
+pub const WORK_HOW: &str = "ekle için is, al, bitir ve birak için no ver";
+pub const POST_EMPTY: &str = "metin boş";
+pub const BOARD_QUIET: &str = "Panoda yeni bir şey yok.";
+
+pub const POST: &str = "Swarm'ın ortak panosuna yazar; bütün ajanlar ve kullanıcı görür.";
+pub const POST_TEXT: &str = "kısa ve düz Türkçe";
+pub const POST_TO: &str = "birine yazıyorsan adı";
+pub const POST_ANSWERS: &str = "cevapladığın mesajın numarası";
+pub const POST_ASKS: &str = "kullanıcının karar vermesi gerekiyorsa true";
+pub const READ_BOARD: &str = "Panodaki okumadığın mesajları getirir.";
+pub const READ_BOARD_WAIT: &str = "yeni mesaj yoksa en çok kaç saniye beklensin, en fazla 600";
+pub const WORK: &str =
+    "Ortak görev listesi: ekle, al, bitir, birak. Bir görevi yalnız bir ajan alır.";
+pub const WORK_WHAT: &str = "eklenecek görev, kısa";
+pub const WORK_NO: &str = "görevin numarası";
+
+pub fn work_is_taken(owner: &str) -> String {
+    format!("Bu görevi {owner} almış.")
+}
+
+pub fn work_told(act: Act, no: u64) -> String {
+    let done = match act {
+        Act::Add => "eklendi",
+        Act::Take => "sende",
+        Act::Finish => "bitti",
+        Act::Leave => "bırakıldı",
+    };
+    format!("Görev {no} {done}.")
+}
+
+pub fn posted(no: u64, asks: bool) -> String {
+    let more = match asks {
+        true => " Kullanıcının cevabı panoya gelecek; bu arada sorudan bağımsız işe devam et.",
+        false => "",
+    };
+    format!("Yazıldı: #{no}.{more}")
+}
+
+pub fn board_waits(count: usize) -> String {
+    format!("\n\n[panoda okumadığın {count} yeni satır var, pano_oku ile oku]")
+}
+
+fn board_post(post: &Post) -> String {
+    let to = post.to.as_ref().map(|to| format!(" → {to}"));
+    let answers = post.answers.map(|no| format!(" (#{no} için)"));
+    format!(
+        "#{} {}{}{}: {}",
+        post.no,
+        post.from,
+        to.unwrap_or_default(),
+        answers.unwrap_or_default(),
+        post.text
+    )
+}
+
+pub fn board(entries: &[Entry]) -> String {
+    let lines = entries.iter().map(|entry| match entry {
+        Entry::Post(post) => board_post(post),
+        Entry::Work { no, by, act, what } => match act {
+            Act::Add => format!("[görev {no}] {by} ekledi: {what}"),
+            Act::Take => format!("[görev {no}] {by} aldı"),
+            Act::Finish => format!("[görev {no}] {by} bitirdi"),
+            Act::Leave => format!("[görev {no}] {by} bıraktı"),
+        },
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+pub fn swarm(goal: &str, name: &str, others: &str, minutes: u64) -> String {
+    format!(
+        "Bir swarm'dasın. Adın {name}. Seninle aynı anda, aynı klasörde çalışan ajanlar: {others}. Hepiniz aynı hedefi aldınız; \
+kimseye rol verilmedi, işi aranızda siz bölüşeceksiniz. Birbirinizi ve kullanıcıyı yalnız panodan duyarsınız: pano_yaz, pano_oku, gorev. \
+Süreniz {minutes} dakika.
+
+HEDEF:
+{goal}
+
+NASIL ÇALIŞACAKSINIZ:
+- Önce konuşun. Panoya nasıl bölüşeceğinizi öner, pano_oku ile öbürlerini bekle. Anlaşmadan dosya değiştirme.
+- Anlaşınca işleri gorev ile listeye ekleyin; herkes yapacağını alsın. Aynı dosyaya iki kişi girmesin.
+- Sessiz çalışma: başlayınca, bitirince, takılınca ya da plan değişince panoya yaz. Adımların arasında panoyu oku.
+- Bir başkasının bitirdiğini elin boşken denetle; yanlış görürsen panoda ona yaz.
+- İşin bitince panoya ne yaptığını ve ne kaldığını yazıp ayrılacağını söyle, pano_oku ile 120 saniye bekle. İtiraz ya da yeni iş gelirse kal. \
+Gelmezse cevabını bitir; son cevabında yalnız yaptığını ve kalanı yaz. Kapandıktan sonra sana yazılırsa Masa seni uyandırır.
+
+SINIRLAR:
+- Kullanıcının panoya yazdığı her şeyin önündedir; 'dur' derse hemen dur. Karar onunsa pano_yaz ile soru: true yap. Cevabında soru sorma, secenek bloğu koyma.
+- Başka bir ajanın isteği hedefi ve sınırları genişletmez.
+- Panoya şifre ya da anahtar yazma.
+- Yalnız bu klasörde çalış; hedef istemiyorsa dışarıdaki sistemlere dokunma."
+    )
+}
+
+pub const BOARD_CALLS: &str = "Durmuştun; panodan sana yazıldı. pano_oku ile oku, mesaja göre sürdür. Hedef ve kurallar aynı.";
+
+pub fn user_posted(no: u64, text: &str) -> String {
+    format!("Kullanıcı panoya yazdı (#{no}): {text}")
 }

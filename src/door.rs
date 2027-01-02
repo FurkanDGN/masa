@@ -4,8 +4,9 @@ use crate::texts::{to_model, to_user};
 use crate::{
     agents::{Group, search_path},
     alarm::{self, Alarm},
-    approval::{self, Question},
+    approval::{self, Errand, Question, Task},
     behind::{self, Outcome},
+    board::{Act, Board, Post},
     catalog::{self, Catalog, Server},
     guard, icons, live, login,
     mcp::{Connection, Tool},
@@ -100,8 +101,17 @@ pub struct Door {
     open: Mutex<HashMap<String, Slot>>,
     left: Mutex<Vec<Group>>,
     pub patience: Option<u64>,
+    /// May give work to sub-agents.
+    pub leads: bool,
+    pub seat: Option<Seat>,
     talks: Mutex<HashMap<u64, Arc<Talk>>>,
     behind: Mutex<JoinSet<()>>,
+}
+
+/// The place of an agent in a swarm.
+pub struct Seat {
+    pub board: Board,
+    pub name: String,
 }
 
 type Began = OnceLock<Instant>;
@@ -119,6 +129,8 @@ impl Door {
             open: Default::default(),
             left: Default::default(),
             patience: None,
+            leads: false,
+            seat: None,
             talks: Default::default(),
             behind: Default::default(),
         }
@@ -134,6 +146,12 @@ impl Door {
         );
         door.reads = var("MASA_READS") == "1";
         door.patience = var("MASA_PATIENCE").parse().ok();
+        door.leads = var("MASA_LEADS") == "1";
+        let swarm = var("MASA_SWARM");
+        door.seat = (!swarm.is_empty()).then(|| Seat {
+            board: Board::of(&door.root, &swarm),
+            name: var("MASA_NAME"),
+        });
         Ok(door)
     }
 
@@ -183,7 +201,7 @@ impl Door {
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": "masa", "version": env!("CARGO_PKG_VERSION") },
             }),
-            Some("tools/list") => tools(self.agent == Provider::Claude.name()),
+            Some("tools/list") => self.tools(),
             Some("tools/call") => {
                 let name = params["name"].as_str().unwrap_or_default();
                 if name == "izin" {
@@ -192,7 +210,7 @@ impl Door {
                 }
                 let input = &params["arguments"];
                 let result = match name {
-                    "calistir" | "cagir"
+                    "calistir" | "cagir" | "ajan"
                         if input["soruyor"] != true && self.agent != Provider::Chatgpt.name() =>
                     {
                         self.call_or_leave(name, input).await
@@ -200,7 +218,8 @@ impl Door {
                     _ => self.call(name, input).await,
                 };
                 let failed = result.is_err();
-                let text = result.unwrap_or_else(|error| format!("{error:#}"));
+                let mut text = result.unwrap_or_else(|error| format!("{error:#}"));
+                text.push_str(&self.board_news(name));
                 json!({ "content": [{ "type": "text", "text": text }], "isError": failed })
             }
             _ => json!({}),
@@ -241,6 +260,7 @@ impl Door {
         let asked = SystemTime::now();
         let began = Arc::new(Began::new());
         let mut work = JoinSet::new();
+        let tool_leaves = tool == "ajan";
         let (door, tool, input, begins) =
             (self.clone(), tool.to_string(), input.clone(), began.clone());
         work.spawn(async move { door.work(&tool, &input, &begins).await });
@@ -255,7 +275,7 @@ impl Door {
             let long = self
                 .patience
                 .is_some_and(|s| began.elapsed().as_secs() >= s);
-            if long || behind::is_way_wanted(&self.root, &self.job, asked) {
+            if long || tool_leaves || behind::is_way_wanted(&self.root, &self.job, asked) {
                 break;
             }
         }
@@ -268,7 +288,106 @@ impl Door {
             let text = done.unwrap_or_else(|error| format!("{error:#}"));
             behind::put(&root, id, &Outcome { text, failed }).ok();
         });
-        Ok(to_model::moved_behind(id))
+        Ok(match tool_leaves {
+            true => to_model::sub_agents_started(id),
+            false => to_model::moved_behind(id),
+        })
+    }
+
+    async fn give_work(&self, input: &Value, began: &Began) -> Result<String> {
+        let tasks = match &input["isler"] {
+            Value::String(raw) => serde_json::from_str(raw),
+            tasks => serde_json::from_value(tasks.clone()),
+        };
+        let tasks: Vec<Task> = tasks.context(to_model::SUB_AGENTS_HOW)?;
+        if tasks.is_empty() || tasks.iter().any(|task| task.text.trim().is_empty()) {
+            bail!(to_model::SUB_AGENTS_HOW);
+        }
+        let errand = Errand {
+            job: self.job.clone(),
+            agent: self.agent.clone(),
+            reads: self.reads,
+            tasks,
+        };
+        began.set(Instant::now()).ok();
+        approval::send(&self.root, &errand).await
+    }
+
+    /// Tells an agent of a swarm about messages that wait on the board.
+    fn board_news(&self, tool: &str) -> String {
+        let seat = self.seat.as_ref().filter(|_| tool != "pano_oku");
+        let waiting = seat.map_or(0, |seat| seat.board.unread(&seat.name).len());
+        match waiting {
+            0 => String::new(),
+            count => to_model::board_waits(count),
+        }
+    }
+
+    async fn use_board(&self, seat: &Seat, tool: &str, input: &Value) -> Result<String> {
+        let text = |name: &str| {
+            let text = input[name].as_str().map(str::trim).unwrap_or_default();
+            Some(text.to_string()).filter(|text| !text.is_empty())
+        };
+        // Models send numbers both as numbers and as text.
+        let number = |name: &str| {
+            let text = text(name).map(|text| text.trim_start_matches('#').to_string());
+            input[name].as_u64().or_else(|| text?.parse().ok())
+        };
+        match tool {
+            "pano_yaz" => {
+                let post = Post {
+                    from: seat.name.clone(),
+                    to: text("kime"),
+                    answers: number("yanit"),
+                    asks: input["soru"] == true,
+                    text: text("metin").context(to_model::POST_EMPTY)?,
+                    ..Post::default()
+                };
+                let asks = post.asks;
+                Ok(to_model::posted(seat.board.post(post)?, asks))
+            }
+            "gorev" => {
+                let what = text("is");
+                let (act, no) = match (text("yap").as_deref(), number("no")) {
+                    (Some("al"), Some(no)) => (Act::Take, no),
+                    (Some("bitir"), Some(no)) => (Act::Finish, no),
+                    (Some("birak"), Some(no)) => (Act::Leave, no),
+                    (Some("ekle"), _) if what.is_some() => (Act::Add, 0),
+                    _ => bail!(to_model::WORK_HOW),
+                };
+                let what = what.unwrap_or_default();
+                let no = seat.board.work(&seat.name, act, no, &what)?;
+                Ok(to_model::work_told(act, no))
+            }
+            _ => {
+                let wait = number("saniye").unwrap_or_default();
+                let wait = Duration::from_secs(wait).min(LONGEST_LISTEN);
+                let since = Instant::now();
+                loop {
+                    let news = seat.board.take_unread(&seat.name)?;
+                    if !news.is_empty() {
+                        return self.fit(to_model::board(&news));
+                    }
+                    if since.elapsed() >= wait {
+                        return Ok(to_model::BOARD_QUIET.into());
+                    }
+                    tokio::time::sleep(LOOK * 2).await;
+                }
+            }
+        }
+    }
+
+    fn tools(&self) -> Value {
+        let mut tools = tools(self.agent == Provider::Claude.name());
+        let more = match (&self.seat, self.leads) {
+            (Some(_), _) => board_tools(),
+            (None, true) => vec![leading_tool()],
+            (None, false) => vec![],
+        };
+        if let Some(list) = tools["tools"].as_array_mut() {
+            list.extend(more);
+        }
+        tools
     }
 
     async fn work(&self, tool: &str, input: &Value, began: &Began) -> Result<String> {
@@ -319,6 +438,11 @@ impl Door {
                 self.fit(text)
             }
             "izle" => self.watch(input).await,
+            "ajan" if self.leads => self.give_work(input, began).await,
+            "pano_yaz" | "pano_oku" | "gorev" if self.seat.is_some() => {
+                let seat = self.seat.as_ref().context(to_model::NO_COMMAND)?;
+                self.use_board(seat, tool, input).await
+            }
             _ => bail!(to_model::no_such_tool(tool)),
         }
     }
@@ -462,7 +586,7 @@ impl Door {
         };
         let mut found: Vec<_> = jobs
             .iter()
-            .filter(|j| j.trashed_at.is_none() && (in_title(j) || in_talk(j)))
+            .filter(|j| j.is_listed() && (in_title(j) || in_talk(j)))
             .collect();
         found.sort_by_key(|j| (!in_title(j), std::cmp::Reverse(j.updated_at)));
         let now = crate::model::now_millis();
@@ -786,16 +910,72 @@ fn reads_cluster(command: &str) -> bool {
     }
 }
 
+fn text_field(description: &str) -> Value {
+    json!({ "type": "string", "description": description })
+}
+
+fn tool(name: &str, description: &str, fields: Value, required: &[&str]) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": { "type": "object", "properties": fields, "required": required },
+    })
+}
+
+fn leading_tool() -> Value {
+    let task = json!({
+        "type": "object",
+        "properties": {
+            "ad": text_field(to_model::SUB_AGENT_NAME),
+            "gorev": text_field(to_model::SUB_AGENT_TASK),
+            "kim": {
+                "type": "string",
+                "enum": Provider::ALL.map(Provider::name),
+                "description": to_model::SUB_AGENT_WHO,
+            },
+        },
+        "required": ["ad", "gorev"],
+    });
+    let fields = json!({ "isler": { "type": "array", "items": task } });
+    tool("ajan", to_model::SUB_AGENTS, fields, &["isler"])
+}
+
+fn board_tools() -> Vec<Value> {
+    let number = |description: &str| json!({ "type": "integer", "description": description });
+    vec![
+        tool(
+            "pano_yaz",
+            to_model::POST,
+            json!({
+                "metin": text_field(to_model::POST_TEXT),
+                "kime": text_field(to_model::POST_TO),
+                "yanit": number(to_model::POST_ANSWERS),
+                "soru": { "type": "boolean", "description": to_model::POST_ASKS },
+            }),
+            &["metin"],
+        ),
+        tool(
+            "pano_oku",
+            to_model::READ_BOARD,
+            json!({ "saniye": number(to_model::READ_BOARD_WAIT) }),
+            &[],
+        ),
+        tool(
+            "gorev",
+            to_model::WORK,
+            json!({
+                "yap": { "type": "string", "enum": ["ekle", "al", "bitir", "birak"] },
+                "is": text_field(to_model::WORK_WHAT),
+                "no": number(to_model::WORK_NO),
+            }),
+            &["yap"],
+        ),
+    ]
+}
+
 /// `izin` is called by the claude CLI, not by the model.
 fn tools(asks: bool) -> Value {
-    let text = |description: &str| json!({ "type": "string", "description": description });
-    let tool = |name: &str, description: &str, fields: Value, required: &[&str]| {
-        json!({
-            "name": name,
-            "description": description,
-            "inputSchema": { "type": "object", "properties": fields, "required": required },
-        })
-    };
+    let text = text_field;
     let mut tools = vec![
         tool(
             "bul",
@@ -908,5 +1088,6 @@ mod tests {
     #[test]
     fn the_door_stays_small() {
         assert!(tools(false).to_string().len() < 3300);
+        assert!(leading_tool().to_string().len() < 900);
     }
 }

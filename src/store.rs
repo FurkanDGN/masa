@@ -249,6 +249,13 @@ impl Store {
                 attach::forget(&self.root, &job.files(0));
             }
         }
+        if unreadable.is_empty() {
+            let known: HashSet<String> = jobs.iter().map(|j| j.id.clone()).collect();
+            let alone = |j: &mut Job| j.under.as_ref().is_some_and(|u| !known.contains(&u.job));
+            for job in jobs.extract_if(.., alone) {
+                self.remove_job(&job.id).ok();
+            }
+        }
         jobs.sort_by_key(|j| std::cmp::Reverse(j.updated_at));
         Ok((jobs, unreadable))
     }
@@ -284,6 +291,7 @@ impl Store {
         // Ids are used as file names; reject path separators.
         if Path::new(id).file_name() == Some(id.as_ref()) {
             fs::remove_dir_all(self.root.join("gemini").join(id)).ok();
+            crate::board::Board::of(&self.root, id).forget();
         }
         Ok(())
     }

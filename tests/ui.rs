@@ -2221,3 +2221,127 @@ fn each_area_has_its_own_folder_for_new_jobs(cx: &mut TestAppContext) {
     assert_eq!(start(cx, "kişisel"), Some(own.clone()));
     assert_eq!(start(cx, "yine kişisel"), Some(own));
 }
+
+const TEAM: &str = r#"said=$(cat)
+case "$said" in
+*"bir alt ajansın"*|*"Bir swarm"*|*"panodan sana yazıldı"*) ;;
+*) sleep 30;;
+esac
+echo '{"type":"thread.started","thread_id":"t1"}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"merhaba"}}'
+echo '{"type":"turn.completed"}'"#;
+
+fn until(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+    done: impl Fn(&Workspace) -> bool,
+) {
+    for _ in 0..2000 {
+        cx.run_until_parked();
+        if workspace.read_with(cx, |w, _| done(w)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("beklenen olmadı");
+}
+
+#[gpui_kit::test]
+fn sub_agents_report_to_the_chat_that_started_them(cx: &mut TestAppContext) {
+    let (world, workspace, cx) = open(cx, TEAM, &[Provider::Chatgpt]);
+    let chief = workspace.update(cx, |w, cx| {
+        assert!(w.send("büyük iş".into(), vec![Provider::Chatgpt], cx));
+        w.jobs()[0].id.clone()
+    });
+    let task = |name: &str| approval::Task {
+        name: name.into(),
+        text: "testleri oku".into(),
+        agent: None,
+    };
+    let send = |count: usize| {
+        let errand = approval::Errand {
+            job: chief.clone(),
+            agent: "ChatGPT".into(),
+            reads: false,
+            tasks: (0..count).map(|ix| task(&format!("İş {ix}"))).collect(),
+        };
+        let root = world.store.root().to_path_buf();
+        world
+            ._runtime
+            .spawn(async move { approval::send(&root, &errand).await })
+    };
+    let many = send(7);
+    until(&workspace, cx, |_| many.is_finished());
+    assert_eq!(workspace.read_with(cx, |w, _| w.jobs().len()), 1);
+    let two = send(2);
+    until(&workspace, cx, |_| two.is_finished());
+    let told = world._runtime.block_on(two).unwrap().unwrap();
+    assert!(told.contains("<alt_ajan ad=\"İş 0\">\nmerhaba"), "{told}");
+    assert!(told.contains("İş 1"), "{told}");
+    workspace.read_with(cx, |w, _| {
+        assert_eq!(w.jobs().len(), 3);
+        assert_eq!(w.recents().len(), 1);
+        assert!(w.jobs().iter().any(|j| j.id == chief && j.is_running()));
+    });
+    let strip = cx.debug_bounds("sub-agents").unwrap();
+    assert!(strip.size.height < px(110.));
+    let chip = cx.debug_bounds("sub-agent").unwrap().center();
+    cx.simulate_click(chip, Modifiers::default());
+    workspace.read_with(cx, |w, _| assert_ne!(w.selected(), Some(chief.as_str())));
+
+    workspace.update(cx, |w, _| assert!(w.working_under(&chief).is_empty()));
+    cx.update(|window, cx| {
+        workspace.update(cx, |w, cx| {
+            w.select(Some(chief.clone()), window, cx);
+            w.stop("Durdur", cx);
+        })
+    });
+    workspace.read_with(cx, |w, _| assert!(w.jobs().iter().all(|j| !j.is_running())));
+}
+
+#[gpui_kit::test]
+fn a_swarm_is_started_written_to_and_listed_once(cx: &mut TestAppContext) {
+    let (world, workspace, cx) = open(cx, TEAM, &[Provider::Chatgpt]);
+    let button = cx.debug_bounds("swarm").unwrap().center();
+    cx.simulate_click(button, Modifiers::default());
+    assert!(cx.debug_bounds("crew").is_some());
+    let less = cx.debug_bounds("less-ChatGPT").unwrap().center();
+    cx.simulate_click(less, Modifiers::default());
+    workspace.read_with(cx, |w, _| assert_eq!(w.crew().unwrap().counts, [0, 2, 0]));
+    cx.simulate_click(less, Modifiers::default());
+    workspace.read_with(cx, |w, _| assert_eq!(w.crew().unwrap().counts, [0, 2, 0]));
+    cx.update(|window, cx| {
+        workspace.update(cx, |w, cx| {
+            w.composer().update(cx, |c, cx| c.focus(window, cx))
+        })
+    });
+    cx.simulate_input("testleri düzelt");
+    cx.simulate_keystrokes("enter");
+    let swarm = workspace.read_with(cx, |w, _| {
+        assert_eq!(w.jobs().len(), 3);
+        assert_eq!(w.recents().len(), 1);
+        w.selected().unwrap().to_string()
+    });
+    settle(&workspace, cx);
+    assert!(cx.debug_bounds("swarm-desk").is_some());
+    let calls = |w: &Workspace| {
+        let steps = w.jobs().iter().flat_map(|j| &j.turns);
+        let steps = steps.flat_map(|t| &t.answers).flat_map(|a| &a.steps);
+        steps.filter(|s| s.what.contains("Panodan")).count()
+    };
+    workspace.read_with(cx, |w, _| assert_eq!(calls(w), 0));
+    cx.simulate_input("nasıl gidiyor");
+    cx.simulate_keystrokes("enter");
+    workspace.read_with(cx, |w, cx| {
+        assert_eq!(w.board_posts(&swarm)[0].text, "nasıl gidiyor");
+        assert_eq!(w.composer().read(cx).value().as_ref(), "");
+    });
+    settle(&workspace, cx);
+    workspace.read_with(cx, |w, _| assert_eq!(calls(w), 2));
+    let stored = world.store.jobs().unwrap().0;
+    assert_eq!(stored.iter().filter(|j| j.is_listed()).count(), 1);
+    // The list on the left still covers the start of the row.
+    let agent = cx.debug_bounds("swarm-agent").unwrap().right_center();
+    cx.simulate_click(agent - point(px(12.), px(0.)), Modifiers::default());
+    workspace.read_with(cx, |w, _| assert_ne!(w.selected(), Some(swarm.as_str())));
+}

@@ -87,7 +87,7 @@ fn main() -> Result<()> {
         installed_vault: beyin::find_installed(),
     };
     gpui_kit::application()
-        .with_assets(assets::Assets)
+        .with_assets(assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             cx.set_reduce_motion(system_reduces_motion());

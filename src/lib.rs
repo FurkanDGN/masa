@@ -6,6 +6,7 @@ pub mod approval;
 pub mod attach;
 pub mod behind;
 pub mod beyin;
+pub mod board;
 pub mod bridge;
 pub mod catalog;
 pub mod door;
