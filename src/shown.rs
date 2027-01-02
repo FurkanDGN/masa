@@ -1,3 +1,8 @@
+//! What a step did, made readable.
+use crate::texts::to_user;
+use serde_json::Value;
+use std::ops::Range;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
     Same,
@@ -150,6 +155,272 @@ fn closer(lines: &[&str]) -> String {
     lines.collect::<Vec<_>>().join("\n")
 }
 
+/// Completes JSON that was cut off inside a text value.
+pub fn closed(json: &str) -> String {
+    let (mut ends, mut quoted, mut escaped) = (Vec::new(), false, false);
+    let mut safe = 0;
+    for (at, letter) in json.char_indices() {
+        match letter {
+            _ if escaped => escaped = false,
+            '\\' if quoted => {
+                escaped = true;
+                safe = at;
+            }
+            '"' => quoted = !quoted,
+            _ if quoted => {}
+            '{' => ends.push('}'),
+            '[' => ends.push(']'),
+            '}' | ']' => {
+                ends.pop();
+            }
+            _ => {}
+        }
+    }
+    let broken = escaped || (quoted && json[safe..].starts_with("\\u") && json.len() < safe + 6);
+    let mut whole = match broken {
+        true => json[..safe].to_string(),
+        false => json.to_string(),
+    };
+    if quoted {
+        whole.push('"');
+    }
+    whole.extend(ends.into_iter().rev());
+    whole
+}
+
+/// What a tool was sent or gave back, in pieces people can read.
+#[derive(Debug, PartialEq)]
+pub enum Told {
+    Text(String),
+    Fields(Value),
+    /// One of many records, such as a line of a log.
+    Record(Value),
+    /// What is left of JSON that was cut in the middle.
+    Cut(String),
+}
+
+const CUT: &str = "\n[…]\n";
+
+fn has_names(value: &Value) -> bool {
+    match value {
+        Value::Object(_) => true,
+        Value::Array(items) => items.iter().any(has_names),
+        _ => false,
+    }
+}
+
+/// A value that text holds as JSON.
+pub fn held(text: &str) -> Option<Value> {
+    let text = text.trim();
+    if !text.starts_with(['{', '[']) {
+        return None;
+    }
+    serde_json::from_str(text).ok().filter(has_names)
+}
+
+/// The value at the start of the text and where it ends.
+fn first(text: &str) -> Option<(Value, usize)> {
+    if !text.starts_with(['{', '[']) {
+        return None;
+    }
+    let mut values = serde_json::Deserializer::from_str(text).into_iter::<Value>();
+    let value = values.next()?.ok().filter(has_names)?;
+    let end = values.byte_offset();
+    let rest = text[end..].lines().next().unwrap_or_default();
+    rest.trim().is_empty().then_some((value, end))
+}
+
+/// The value at the start of cut JSON, and the text that is not in it.
+fn begun(text: &str) -> Option<(Value, &str)> {
+    let whole = text.split_once(CUT)?.0;
+    if !whole.starts_with(['{', '[']) {
+        return None;
+    }
+    let mut head = whole;
+    for _ in 0..64 {
+        if let Ok(value) = serde_json::from_str::<Value>(&closed(head)) {
+            return has_names(&value).then(|| (value, text[head.len()..].trim_start()));
+        }
+        head = &head[..head.rfind(',')?];
+    }
+    None
+}
+
+pub fn told(text: &str) -> Vec<Told> {
+    let mut told: Vec<Told> = Vec::new();
+    let mut plain = String::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let found = first(rest).map(|(value, end)| {
+            let record = value.is_object() && !rest[..end].contains('\n');
+            (value, end, record)
+        });
+        let cut = found.is_none().then(|| begun(rest)).flatten();
+        if found.is_some() || cut.is_some() {
+            if !plain.trim().is_empty() {
+                told.push(Told::Text(plain.trim_matches('\n').into()));
+            }
+            plain.clear();
+        }
+        if let Some((value, left)) = cut {
+            told.extend([Told::Fields(value), Told::Cut(left.into())]);
+            break;
+        }
+        let end = match found {
+            Some((value, end, record)) => {
+                told.push(match record {
+                    true => Told::Record(value),
+                    false => Told::Fields(value),
+                });
+                end + rest[end..].find('\n').map_or(rest.len() - end, |at| at + 1)
+            }
+            None => {
+                let end = rest.find('\n').map_or(rest.len(), |at| at + 1);
+                plain.push_str(&rest[..end]);
+                end
+            }
+        };
+        rest = &rest[end..];
+    }
+    if !plain.trim().is_empty() {
+        told.push(Told::Text(plain.trim_end().into()));
+    }
+    let records = told.iter().filter(|one| matches!(one, Told::Record(_)));
+    if records.count() < 3 {
+        for one in &mut told {
+            if let Told::Record(value) = one {
+                *one = Told::Fields(value.take());
+            }
+        }
+    }
+    told
+}
+
+/// Shortens what JSON holds instead of cutting it in the middle.
+pub fn shorter(text: &str, room: usize) -> Option<String> {
+    let (name, json) = match text.starts_with(['{', '[']) {
+        true => ("", text),
+        false => text.split_once('\n')?,
+    };
+    let value = held(json)?;
+    if text.len() <= room {
+        return Some(text.into());
+    }
+    let limits = [
+        (20_000, 400),
+        (8000, 100),
+        (2000, 40),
+        (800, 20),
+        (400, 12),
+        (200, 8),
+        (120, 5),
+        (80, 3),
+        (50, 2),
+    ];
+    limits.into_iter().find_map(|(letters, items)| {
+        let mut value = value.clone();
+        shorten(&mut value, letters, items);
+        let json = match json.contains('\n') {
+            true => format!("{value:#}"),
+            false => value.to_string(),
+        };
+        let whole = match name {
+            "" => json,
+            name => format!("{name}\n{json}"),
+        };
+        (whole.len() <= room).then_some(whole)
+    })
+}
+
+fn shorten(value: &mut Value, letters: usize, items: usize) {
+    match value {
+        Value::String(text) => {
+            if let Some((at, _)) = text.char_indices().nth(letters) {
+                text.truncate(at);
+                text.push('…');
+            }
+        }
+        Value::Array(list) => {
+            let more = list.len().saturating_sub(items);
+            list.truncate(items);
+            list.iter_mut().for_each(|one| shorten(one, letters, items));
+            if more > 0 {
+                list.push(to_user::and_more(more).into());
+            }
+        }
+        Value::Object(fields) => {
+            fields
+                .values_mut()
+                .for_each(|one| shorten(one, letters, items));
+        }
+        _ => {}
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mark {
+    Bold,
+    Code,
+}
+
+/// Markdown as it reads, with its bold and code parts.
+pub fn marked(text: &str) -> (String, Vec<(Range<usize>, Mark)>) {
+    let (mut plain, mut marks) = (String::new(), Vec::new());
+    for (ix, line) in text.trim().lines().enumerate() {
+        if ix > 0 {
+            plain.push('\n');
+        }
+        let body = line.trim_start();
+        let heading = body.trim_start_matches('#');
+        let is_heading = heading.len() < body.len() && heading.starts_with(' ');
+        let begin = plain.len();
+        let mut rest = match body.strip_prefix("- ").or(body.strip_prefix("* ")) {
+            _ if is_heading => heading.trim_start(),
+            Some(point) => {
+                plain.push_str(&line[..line.len() - body.len()]);
+                plain.push_str("• ");
+                point
+            }
+            None => line,
+        };
+        while let Some(at) = rest.find(['*', '`']) {
+            let (sign, mark) = match rest[at..].starts_with('`') {
+                true => ("`", Mark::Code),
+                false => ("**", Mark::Bold),
+            };
+            // Two stars also stand in paths and sums, such as src/**/x.
+            let before = rest[..at].chars().next_back();
+            let apart =
+                mark == Mark::Code || !before.is_some_and(|c| c.is_alphanumeric() || c == '/');
+            let inside = rest[at..].strip_prefix(sign).filter(|_| apart);
+            let inside = inside.and_then(|inside| inside.split_once(sign));
+            plain.push_str(&rest[..at]);
+            match inside.filter(|(inside, _)| {
+                let open = inside.starts_with([' ', '/']) || inside.ends_with([' ', '/']);
+                !inside.is_empty() && (mark == Mark::Code || !open)
+            }) {
+                Some((inside, after)) => {
+                    let start = plain.len();
+                    plain.push_str(inside);
+                    if !is_heading {
+                        marks.push((start..plain.len(), mark));
+                    }
+                    rest = after;
+                }
+                None => {
+                    plain.push_str(&rest[at..at + 1]);
+                    rest = &rest[at + 1..];
+                }
+            }
+        }
+        plain.push_str(rest);
+        if is_heading {
+            marks.push((begin..plain.len(), Mark::Bold));
+        }
+    }
+    (plain, marks)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,5 +476,68 @@ mod tests {
         assert_eq!(told[2], (false, "bitti".into()));
         let code = "def a():\n    return 1\n\n        x";
         assert_eq!(parts(code), [(false, code.to_string())]);
+    }
+
+    #[test]
+    fn json_is_found_between_words() {
+        let fields = |json: &str| Told::Fields(serde_json::from_str(json).unwrap());
+        let text = "Bitti: 0\n{\"b\": 1,\n \"a\": [2]}\nson";
+        let all = [
+            Told::Text("Bitti: 0".into()),
+            fields(r#"{"b":1,"a":[2]}"#),
+            Told::Text("son".into()),
+        ];
+        assert_eq!(told(text), all);
+        for plain in [
+            "[adım 1/2: 0]",
+            "[1, 2]",
+            "{'a': 1}",
+            "{ok} {\"a\":1}",
+            "{\"a\":1} x",
+        ] {
+            assert_eq!(told(plain), [Told::Text(plain.into())]);
+        }
+        let log = told(&"{\"a\":1}\n".repeat(3));
+        assert!(log.len() == 3 && matches!(log[0], Told::Record(_)));
+        let text = "{\"a\": \"bir\", \"b\": [{\"c\": 1}, {\"d\n[…]\n\"x\": 2}";
+        let cut = told(text);
+        let left = Told::Cut(",{\"d\n[…]\n\"x\": 2}".replace(",{", ", {"));
+        assert_eq!(cut, [fields(r#"{"a":"bir","b":[{"c":1}]}"#), left]);
+    }
+
+    #[test]
+    fn long_json_stays_whole() {
+        let long = serde_json::json!({ "z": "ş".repeat(90_000), "a": vec![1; 900], "son": true });
+        let short = shorter(&format!("sunucu/arac\n{long:#}"), 4000).unwrap();
+        assert!(short.len() <= 4000);
+        let (name, json) = short.split_once('\n').unwrap();
+        let value = held(json).unwrap();
+        assert_eq!((name, &value["son"]), ("sunucu/arac", &true.into()));
+        assert_eq!(value.as_object().unwrap().keys().next().unwrap(), "z");
+        assert_eq!(shorter("düz yazı", 3), None);
+    }
+
+    #[test]
+    fn markdown_reads_as_words() {
+        for plain in [
+            "src/**/a ve src/**/b",
+            "**/*.rs ve **/*.py",
+            "2**3**4",
+            "a ** b ** c",
+        ] {
+            assert_eq!(marked(plain), (plain.to_string(), vec![]));
+        }
+        let (text, marks) = marked("## Baş\n**Modül 1** `a*b` hazır\n- 2 * 3");
+        assert_eq!(text, "Baş\nModül 1 a*b hazır\n• 2 * 3");
+        let told: Vec<_> = marks
+            .iter()
+            .map(|(at, mark)| (&text[at.clone()], *mark))
+            .collect();
+        let all = [
+            ("Baş", Mark::Bold),
+            ("Modül 1", Mark::Bold),
+            ("a*b", Mark::Code),
+        ];
+        assert_eq!(told, all);
     }
 }

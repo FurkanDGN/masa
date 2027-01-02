@@ -6,6 +6,7 @@ use crate::limits;
 use crate::live::{self, Live};
 use crate::model::{Provider, Tool};
 use crate::permits::Permits;
+use crate::shown;
 use crate::texts::{to_model, to_user};
 use crate::trace;
 use anyhow::{Context, Result, anyhow, bail};
@@ -1049,6 +1050,7 @@ const LEAD: &str = "kabuk-yolu";
 const CLOSED: &str = "kapali";
 
 const KEPT: usize = 4000;
+const KEPT_JSON: usize = 40_000;
 /// Begins the detail of a step that suggests a swarm; its input follows.
 pub const SUGGESTION: &str = "masa/swarm_oner\n";
 
@@ -1056,6 +1058,9 @@ pub(crate) fn clip(text: &str) -> String {
     let text = text.trim_end();
     if text.len() <= KEPT {
         return text.into();
+    }
+    if let Some(whole) = shown::shorter(text, KEPT_JSON) {
+        return whole;
     }
     let head = &text[..text.floor_char_boundary(KEPT / 2)];
     let tail = &text[text.ceil_char_boundary(text.len() - KEPT / 2)..];
@@ -1153,43 +1158,10 @@ impl Draft {
         if self.input.len() < self.told + 16 + self.told / 40 {
             return None;
         }
-        let input = serde_json::from_str(&closed(&self.input)).ok()?;
+        let input = serde_json::from_str(&shown::closed(&self.input)).ok()?;
         self.told = self.input.len();
         Some(self.event(&input))
     }
-}
-
-/// Completes JSON that was cut off inside a text value.
-fn closed(json: &str) -> String {
-    let (mut ends, mut quoted, mut escaped) = (Vec::new(), false, false);
-    let mut safe = 0;
-    for (at, letter) in json.char_indices() {
-        match letter {
-            _ if escaped => escaped = false,
-            '\\' if quoted => {
-                escaped = true;
-                safe = at;
-            }
-            '"' => quoted = !quoted,
-            _ if quoted => {}
-            '{' => ends.push('}'),
-            '[' => ends.push(']'),
-            '}' | ']' => {
-                ends.pop();
-            }
-            _ => {}
-        }
-    }
-    let broken = escaped || (quoted && json[safe..].starts_with("\\u") && json.len() < safe + 6);
-    let mut whole = match broken {
-        true => json[..safe].to_string(),
-        false => json.to_string(),
-    };
-    if quoted {
-        whole.push('"');
-    }
-    whole.extend(ends.into_iter().rev());
-    whole
 }
 
 pub(crate) fn step(id: &str, tool: &str, input: &Value) -> Event {
