@@ -1729,7 +1729,7 @@ fn a_right_click_throws_a_job_away(cx: &mut TestAppContext) {
     assert_eq!(thrown(cx), 1);
     glide(cx, row(20., 0));
     right_click(cx, row(100., 0));
-    cx.simulate_click(row(130., 0) + point(px(0.), px(98.)), Modifiers::none());
+    cx.simulate_click(row(130., 0) + point(px(0.), px(70.)), Modifiers::none());
     let projects = |cx: &mut VisualTestContext| {
         workspace.read_with(cx, |w, _| w.shelf().current().projects.len())
     };
@@ -1765,6 +1765,25 @@ fn a_new_job_starts_inside_the_chosen_project(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("enter");
     settle(&workspace, cx);
     assert_eq!(place(&workspace, 0, cx)[1], "Klasörü yok");
+
+    let id = workspace.read_with(cx, |w, _| {
+        let projects = &w.shelf().current().projects;
+        let here = projects.iter().find(|p| p.name == "deneyler").unwrap();
+        here.id.clone()
+    });
+    let name: &'static str = format!("new-in-{id}").leak();
+    for x in [20., 20., 20., 100.] {
+        cx.simulate_mouse_move(point(px(x), px(166.)), None, Modifiers::none());
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
+    }
+    let plus = cx.debug_bounds(name).unwrap().center();
+    cx.simulate_click(plus, Modifiers::none());
+    workspace.read_with(cx, |w, _| assert_eq!(w.selected(), None));
+    cx.simulate_input("artıyla");
+    cx.simulate_keystrokes("enter");
+    settle(&workspace, cx);
+    assert_eq!(place(&workspace, 0, cx)[1], "deneyler");
 }
 
 #[gpui_kit::test]

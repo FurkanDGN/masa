@@ -22,6 +22,8 @@ use gpui_kit::{
 };
 use std::{rc::Rc, time::Duration};
 
+/// The width of the button that starts a chat in a project.
+const NEW_HERE: f32 = 30.;
 const NARROW: f32 = 930.;
 const ENTER: Duration = Duration::from_millis(180);
 const RAIL: f32 = 68.;
@@ -1076,25 +1078,17 @@ impl Workspace {
                 Row::Project(id) => {
                     let shelf = &masa.read(cx).shelf;
                     let pinned = shelf.project(id).is_some_and(|p| p.pinned);
-                    menu.item(act(to_user::NEW_JOB_HERE, |this, row, window, cx| {
-                        if let Row::Project(id) = row {
-                            this.new_job_in(id, window, cx)
-                        }
-                    }))
-                    .item(pin(pinned))
-                    .item(act(to_user::RENAME, |this, row, window, cx| {
-                        if let Row::Project(id) = row {
-                            this.rename(Naming::Project(id.clone()), window, cx)
-                        }
-                    }))
-                    .item(act(
-                        to_user::REMOVE_PROJECT,
-                        |this, row, _, cx| {
+                    menu.item(pin(pinned))
+                        .item(act(to_user::RENAME, |this, row, window, cx| {
+                            if let Row::Project(id) = row {
+                                this.rename(Naming::Project(id.clone()), window, cx)
+                            }
+                        }))
+                        .item(act(to_user::REMOVE_PROJECT, |this, row, _, cx| {
                             if let Row::Project(id) = row {
                                 this.remove_project(id, cx)
                             }
-                        },
-                    ))
+                        }))
                 }
                 Row::Job(id) => {
                     let this = masa.read(cx);
@@ -1129,12 +1123,18 @@ impl Workspace {
         })
     }
 
-    fn row_button(&self, group: &'static str, menu: RowMenu, cx: &App) -> impl IntoElement + use<> {
+    fn row_button(
+        &self,
+        group: &'static str,
+        right: f32,
+        menu: RowMenu,
+        cx: &App,
+    ) -> impl IntoElement + use<> {
         let holds = div().id("more").on_click(|_, _, cx| cx.stop_propagation());
         let holds = holds
             .opacity(0.)
             .group_hover(group, |this| this.opacity(1.));
-        let holds = holds.absolute().right_0().top_0().h_full().px_1();
+        let holds = holds.absolute().right(px(right)).top_0().h_full().px_1();
         let holds = holds.flex().items_center().rounded(cx.theme().radius);
         holds.bg(cx.theme().sidebar_accent).child(
             Button::new("more")
@@ -1233,6 +1233,7 @@ impl Workspace {
             name: project.name.clone().into(),
         };
         let (target, clicked) = (id.to_string(), id.to_string());
+        let (here, new_in) = (id.to_string(), id.to_string());
         let menu = self.row_menu(&Row::Project(id.into()), cx);
         let pinned = project.pinned;
         row.role(Role::Button)
@@ -1251,10 +1252,31 @@ impl Workspace {
             .when(pinned, |this| this.child(pin_mark(muted).pr_1()))
             .child(
                 div()
-                    .pr_2()
+                    .pr_1()
                     .child(Icon::new(folded).xsmall().text_color(muted)),
             )
-            .child(self.row_button("project", menu.clone(), cx))
+            .child(self.row_button("project", NEW_HERE, menu.clone(), cx))
+            .child(
+                h_flex()
+                    .id("new-here")
+                    .debug_selector(move || format!("new-in-{new_in}"))
+                    .flex_shrink_0()
+                    .w(px(NEW_HERE))
+                    .h_full()
+                    .justify_center()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        Button::new("new")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Plus)
+                            .tooltip(to_user::NEW_JOB_HERE)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.new_job_in(&here, window, cx)
+                            })),
+                    ),
+            )
             .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
             .drag_over::<RowDrag>(move |this, _, _, _| this.bg(accent.opacity(0.35)))
             .on_drop(cx.listener(move |this, drag: &RowDrag, _, cx| {
@@ -1372,7 +1394,7 @@ impl Workspace {
                     )
             })
             .when(open && days_left.is_none(), |this| {
-                this.child(self.row_button("job", menu.clone(), cx))
+                this.child(self.row_button("job", 0., menu.clone(), cx))
             })
             .when(days_left.is_none(), |this| {
                 this.on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
