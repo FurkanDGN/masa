@@ -22,6 +22,7 @@ use gpui_kit::{
 };
 use std::{rc::Rc, time::Duration};
 
+const NARROW: f32 = 930.;
 const ENTER: Duration = Duration::from_millis(180);
 const RAIL: f32 = 68.;
 const RAIL_BUTTON: f32 = 46.;
@@ -31,7 +32,6 @@ const INDENT: f32 = 42.;
 const OUTDENT: f32 = 18.;
 const INSET: f32 = 8.;
 const FADE: f32 = 56.;
-const NARROW: f32 = 930.;
 pub(super) const AT_END: f32 = 12.;
 const SETTLE: Duration = Duration::from_millis(700);
 const NAME_WAIT: Duration = Duration::from_millis(300);
@@ -426,7 +426,7 @@ fn drop_tile(name: &'static str, color: Hsla, action: &'static str) -> Stateful<
         })
 }
 
-fn menu_row(id: impl Into<ElementId>, name: &str, cx: &App) -> Stateful<Div> {
+pub(super) fn menu_row(id: impl Into<ElementId>, name: &str, cx: &App) -> Stateful<Div> {
     h_flex()
         .id(id)
         .role(Role::Button)
@@ -839,8 +839,6 @@ impl Workspace {
         self.rail_open = false;
         self.recents.pointer_left();
         self.peeking = self.peeking.map(|_| false);
-        (self.choosing, self.pointing) = (None, None);
-        (self.over_agent, self.over_models) = (None, false);
         self.close_menu();
         cx.notify();
     }
@@ -2745,7 +2743,7 @@ impl Workspace {
             .icon(IconName::Folder)
             .child(
                 div()
-                    .max_w(px(220.))
+                    .max_w(px(150.))
                     .truncate()
                     .child(name.unwrap_or_else(|| to_user::NO_FOLDER.into())),
             )
@@ -2771,6 +2769,7 @@ impl Workspace {
             .id(match menu {
                 Menu::Folders => "folder-place",
                 Menu::Files => "attach-place",
+                Menu::Agents => "agents-place",
             })
             .relative()
             .on_hover(
@@ -2792,11 +2791,13 @@ impl Workspace {
                 let names = folders.map(|folder| folder_name(folder));
                 (names.collect(), self.file_tab)
             }
+            Menu::Agents => (vec![], 0),
         };
         let chosen = chosen.min(names.len().saturating_sub(1));
         let (rows, note) = match menu {
             Menu::Folders => self.folder_rows(chosen, cx),
             Menu::Files => self.file_rows(chosen, cx),
+            Menu::Agents => (vec![], None),
         };
         let tabs = names.into_iter().enumerate().map(|(ix, name)| {
             div()
@@ -2820,6 +2821,7 @@ impl Workspace {
                     match menu {
                         Menu::Folders => this.folder_tab = ix,
                         Menu::Files => this.file_tab = ix,
+                        Menu::Agents => {}
                     }
                     cx.notify();
                 }))
@@ -2845,10 +2847,12 @@ impl Workspace {
                         cx.listener(|this, _, window, cx| this.change_file_folders(window, cx)),
                     ),
             ],
+            Menu::Agents => vec![],
         };
         let (list_id, motion) = match menu {
             Menu::Folders => ("folder-rows", "folder-menu"),
             Menu::Files => ("file-rows", "file-menu"),
+            Menu::Agents => ("agent-rows", "agent-menu"),
         };
         let list = v_flex()
             .id("menu")
@@ -3045,290 +3049,7 @@ impl Workspace {
             .children(columns)
     }
 
-    fn model_name(&self, provider: Provider) -> Option<String> {
-        let id = self.settings.model(provider);
-        let known = self.models.get(&provider).and_then(|m| m.as_ref().ok());
-        let known = known.into_iter().flatten().find(|m| m.id == id);
-        let name = known.map_or(id.clone(), |m| m.name.clone());
-        (!id.is_empty()).then_some(name)
-    }
-
-    fn model_list(&self, provider: Provider, cx: &mut Context<Self>) -> impl IntoElement {
-        let ix = Provider::ALL.iter().take_while(|p| **p != provider).count();
-        let muted = cx.theme().muted_foreground;
-        let chosen = self.settings.model(provider);
-        let note = match self.models.get(&provider) {
-            _ if !self.has_agent(provider) => Some(to_user::not_on_this_mac(provider.name())),
-            None => Some(to_user::ASKING_MODELS.into()),
-            Some(Err(error)) => Some(error.clone()),
-            Some(Ok(_)) => None,
-        };
-        let models = self.models.get(&provider).and_then(|m| m.as_ref().ok());
-        let rows = models.into_iter().flatten().map(|model| {
-            let id = model.id.clone();
-            let on = id == chosen;
-            h_flex()
-                .id(SharedString::from(format!(
-                    "model-{}-{id}",
-                    provider.name()
-                )))
-                .role(Role::Button)
-                .aria_label(model.name.clone())
-                .flex_shrink_0()
-                .h(px(30.))
-                .px_2()
-                .gap_2()
-                .rounded(cx.theme().radius)
-                .cursor_pointer()
-                .hover(|this| this.bg(cx.theme().foreground.opacity(0.08)))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child(model.name.clone()),
-                )
-                .when(on, |this| {
-                    let color = provider_color(provider);
-                    this.child(Icon::new(IconName::Check).small().text_color(color))
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.choose_model(provider, id.clone(), cx)
-                }))
-        });
-        let rows: Vec<_> = rows.collect();
-        let list = v_flex()
-            .id("models")
-            .occlude()
-            .absolute()
-            .map(
-                |this| match provider == Provider::ALL[Provider::ALL.len() - 1] {
-                    true => this.right_0(),
-                    false => this.left_0(),
-                },
-            )
-            .w(px(270.))
-            .p_1()
-            .text_sm()
-            .rounded(cx.theme().radius * 1.5)
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().popover)
-            .shadow_lg()
-            .on_hover(cx.listener(move |this, over: &bool, _, cx| this.point_at_models(*over, cx)))
-            .child(
-                h_flex()
-                    .px_2()
-                    .py_1()
-                    .gap_2()
-                    .text_xs()
-                    .text_color(muted)
-                    .child(dot(provider_color(provider)))
-                    .child(div().flex_1().child(provider.name()))
-                    .child(format!("⌘{}", ix + 1)),
-            )
-            .children(note.map(|note| div().px_2().py_1().text_color(muted).child(note)))
-            .child(
-                v_flex()
-                    .id("model-rows")
-                    .max_h(px(330.))
-                    .overflow_y_scroll()
-                    .children(rows),
-            )
-            .with_animation(
-                SharedString::from(format!("models-{}", provider.name())),
-                Animation::new(ENTER).with_easing(ease_out_quint()),
-                |this, delta| this.opacity(delta).bottom(px(26. + delta * 6.)),
-            );
-        deferred(list)
-    }
-
-    fn agents_row(
-        &self,
-        narrow: bool,
-        hint: Option<SharedString>,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let chips: Vec<_> = Provider::ALL
-            .into_iter()
-            .map(|provider| self.agent_chip(provider, narrow, cx))
-            .collect();
-        v_flex()
-            .w_full()
-            .gap_2()
-            .child(
-                h_flex()
-                    .gap_3()
-                    .child(self.ways(cx))
-                    .children(hint.map(|hint| {
-                        let hint = div().flex_1().min_w_0().truncate().text_right().child(hint);
-                        hint.text_xs().text_color(cx.theme().muted_foreground)
-                    })),
-            )
-            .child(h_flex().w_full().gap_2().children(chips))
-    }
-
-    fn agent_chip(
-        &self,
-        provider: Provider,
-        narrow: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let color = provider_color(provider);
-        let muted = cx.theme().muted_foreground;
-        let targets = &self.settings.targets;
-        let place = targets.iter().position(|p| *p == provider);
-        let on = place.is_some();
-        let model = self.model_name(provider).map(|name| {
-            let short = name.strip_prefix(provider.name()).map(str::trim_start);
-            short.map_or(name.clone(), String::from)
-        });
-        let model = match self.backend.agents.has(provider) {
-            true => model.unwrap_or_else(|| to_user::OWN_MODEL.into()),
-            false => to_user::NOT_INSTALLED.into(),
-        };
-        let check = self.settings.others_check;
-        let parts = (targets.len() > 1).then(|| {
-            let part = |id: &'static str, does: bool| {
-                let name = to_user::role(does, check);
-                div()
-                    .id(id)
-                    .role(Role::Button)
-                    .aria_label(name)
-                    .cursor_pointer()
-                    .map(|this| match narrow {
-                        true => this.flex_1(),
-                        false => this.w(px(if does { 50. } else { 54. })),
-                    })
-                    .text_center()
-                    .py_0p5()
-                    .rounded(cx.theme().radius)
-                    .map(|this| match place.map(|place| place == 0) == Some(does) {
-                        true => this.bg(color).text_color(gpui_kit::white()),
-                        false => this
-                            .text_color(muted)
-                            .hover(|this| this.bg(color.opacity(0.35))),
-                    })
-                    .child(name)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        match does {
-                            true => this.set_worker(provider, cx),
-                            false => this.let_help(provider, cx),
-                        }
-                    }))
-            };
-            h_flex()
-                .flex_shrink_0()
-                .when(narrow, |this| this.w_full())
-                .p_0p5()
-                .text_xs()
-                .rounded(cx.theme().radius)
-                .bg(cx.theme().secondary)
-                .child(part("does", true))
-                .child(part("helps", false))
-        });
-        let about = h_flex()
-            .flex_1()
-            .min_w_0()
-            .when(narrow, |this| this.w_full())
-            .gap_2()
-            .child(dot(color).opacity(if on { 1. } else { 0.4 }))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .child(div().text_sm().line_height(px(18.)).child(provider.name()))
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .text_xs()
-                            .line_height(px(15.))
-                            .text_color(muted)
-                            .child(div().min_w_0().truncate().child(model))
-                            .child(Icon::new(IconName::ChevronDown).xsmall())
-                            .children(self.highest_limit(provider).map(|used| {
-                                let used = div().flex_shrink_0().child(format!("%{used}"));
-                                used.text_color(cx.theme().danger)
-                            })),
-                    ),
-            );
-        let chip = div()
-            .flex()
-            .id(provider.name())
-            .debug_selector(move || format!("chip-{}", provider.name()))
-            .role(Role::Button)
-            .aria_label(provider.name())
-            .w_full()
-            .px_2p5()
-            .map(|this| match narrow {
-                true => this.h(px(80.)).py_1p5().flex_col(),
-                false => this.h(px(44.)).items_center(),
-            })
-            .gap_2()
-            .rounded(cx.theme().radius * 1.5)
-            .border_1()
-            .cursor_pointer()
-            .map(|this| match on {
-                true => this
-                    .border_color(color.opacity(0.45))
-                    .bg(color.opacity(0.12)),
-                false => this
-                    .border_color(cx.theme().border)
-                    .text_color(muted)
-                    .hover(|this| this.bg(cx.theme().secondary)),
-            })
-            .child(about)
-            .children(parts)
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle_target(provider, cx)));
-        div()
-            .id(SharedString::from(format!("point-{}", provider.name())))
-            .relative()
-            .flex_1()
-            .flex_basis(px(0.))
-            .min_w_0()
-            .on_hover(
-                cx.listener(move |this, over: &bool, _, cx| this.point_at(provider, *over, cx)),
-            )
-            .child(chip)
-            .when(self.choosing == Some(provider), |this| {
-                this.child(self.model_list(provider, cx))
-            })
-    }
-
-    fn ways(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let muted = cx.theme().muted_foreground;
-        let now = self.settings.way();
-        let ways = Way::ALL.map(|way| {
-            let label = to_user::way(way);
-            div()
-                .id(label)
-                .role(Role::Button)
-                .aria_label(label)
-                .px_2p5()
-                .py_0p5()
-                .rounded(cx.theme().radius)
-                .text_sm()
-                .cursor_pointer()
-                .map(|this| match way == now {
-                    true => this.bg(cx.theme().background),
-                    false => this
-                        .text_color(muted)
-                        .hover(|this| this.text_color(cx.theme().foreground)),
-                })
-                .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| this.choose_way(way, cx)))
-        });
-        h_flex()
-            .flex_shrink_0()
-            .p_0p5()
-            .rounded(cx.theme().radius * 1.5)
-            .bg(cx.theme().secondary)
-            .children(ways)
-    }
-
-    fn composer_bar(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn composer_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.selected_job().is_some_and(Job::is_running);
         let empty = self.typed(cx).is_empty();
         let attached: Vec<_> = self
@@ -3437,11 +3158,21 @@ impl Workspace {
         v_flex()
             .w_full()
             .max_w(px(868.))
+            .relative()
             .mx_auto()
             .flex_shrink_0()
             .px_6()
             .py_5()
             .gap_2()
+            .children(hint.map(|hint| {
+                let hint = div()
+                    .absolute()
+                    .bottom_0p5()
+                    .right_6()
+                    .text_xs()
+                    .child(hint);
+                hint.text_color(cx.theme().muted_foreground)
+            }))
             .children(waiting)
             .children(watches)
             .children(limits)
@@ -3480,61 +3211,42 @@ impl Workspace {
                                 .unwrap_or(false)
                         },
                     ))
-                    .child(self.agents_row(narrow, hint, cx))
                     .child(
                         h_flex()
-                            .items_end()
+                            .relative()
+                            .flex_wrap()
                             .gap_1()
+                            .child(self.attach_button(cx))
+                            .child(self.folder_button(cx))
                             .child(
                                 h_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex_wrap()
+                                    .ml_auto()
                                     .gap_1()
-                                    .child(self.folder_button(cx))
-                                    .child(self.attach_button(cx))
+                                    .when(!empty, |this| {
+                                        this.child(
+                                            Button::new("park")
+                                                .ghost()
+                                                .small()
+                                                .label(to_user::PARK)
+                                                .tooltip("⌘K")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.defer_message(window, cx)
+                                                })),
+                                        )
+                                    })
+                                    .when(busy, |this| this.child(stop))
+                                    .child(self.agents_button(cx))
                                     .child(
-                                        Button::new("limits")
-                                            .ghost()
-                                            .small()
-                                            .label(to_user::LIMITS)
-                                            .selected(self.show_limits)
-                                            .tooltip(to_user::LIMITS_KEY)
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.toggle_limits(cx)
-                                                }),
-                                            ),
+                                        div()
+                                            .debug_selector(|| "send".into())
+                                            .flex_shrink_0()
+                                            .w(px(112.))
+                                            .child(send),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .when(empty, |this| this.invisible())
-                                    .child(
-                                        Button::new("park")
-                                            .ghost()
-                                            .small()
-                                            .label(to_user::PARK)
-                                            .tooltip("⌘K")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.defer_message(window, cx)
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .when(!busy, |this| this.invisible())
-                                    .child(stop),
-                            )
-                            .child(
-                                div()
-                                    .debug_selector(|| "send".into())
-                                    .flex_shrink_0()
-                                    .w(px(96.))
-                                    .child(send),
-                            ),
+                            .when(self.menu() == Some(Menu::Agents), |this| {
+                                this.child(self.agents_menu(cx))
+                            }),
                     ),
             )
     }
@@ -3599,10 +3311,7 @@ impl Render for Workspace {
                 .child(match (tray, self.question().cloned()) {
                     (Some(tray), _) => tray,
                     (None, Some(question)) => self.question_card(&question, cx).into_any_element(),
-                    (None, None) => {
-                        let narrow = window.viewport_size().width < px(NARROW);
-                        self.composer_bar(narrow, cx).into_any_element()
-                    }
+                    (None, None) => self.composer_bar(cx).into_any_element(),
                 })
                 .children(pill)
                 .child(self.recents_view(cx))
