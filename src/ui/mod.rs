@@ -1,5 +1,6 @@
 mod aside;
 mod desk;
+mod engine;
 mod list;
 mod notes;
 mod recents;
@@ -295,6 +296,15 @@ pub enum Menu {
     Folders,
     Files,
     Agents,
+    Engine,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum EnginePage {
+    #[default]
+    Effort,
+    Models,
+    OldModels,
 }
 
 type Listed = (PathBuf, Option<Vec<PathBuf>>);
@@ -349,7 +359,12 @@ pub struct Workspace {
     permits: Permits,
     models: HashMap<Provider, Result<Vec<Model>, String>>,
     models_read_at: u64,
-    choosing: Option<Provider>,
+    engine_page: EnginePage,
+    engine_of: Option<Provider>,
+    /// Where the knob of the effort stood before.
+    slid_from: Option<f32>,
+    /// Opened with a click: stays until a click elsewhere.
+    menu_held: bool,
     menu: Option<Menu>,
     folder_tab: usize,
     file_tab: usize,
@@ -552,7 +567,10 @@ impl Workspace {
             permits,
             models: HashMap::new(),
             models_read_at: 0,
-            choosing: None,
+            engine_page: EnginePage::Effort,
+            engine_of: None,
+            slid_from: None,
+            menu_held: false,
             menu: None,
             folder_tab: 0,
             file_tab: 0,
@@ -1070,13 +1088,16 @@ impl Workspace {
 
     pub fn open_menu(&mut self, menu: Menu, cx: &mut Context<Self>) {
         self.menu = Some(menu);
-        self.over_menu = false;
+        (self.over_menu, self.menu_held) = (false, false);
         match menu {
             Menu::Folders => self.list_folders(),
             Menu::Files => self.read_recent_files(cx),
-            Menu::Agents => {
-                self.choosing = None;
+            Menu::Engine => {
+                (self.engine_page, self.engine_of) = (EnginePage::Effort, None);
+                self.slid_from = None;
                 self.read_models(cx);
+            }
+            Menu::Agents => {
                 self.read_limits(LIMITS_FRESH, cx);
             }
         }
@@ -1101,6 +1122,9 @@ impl Workspace {
         self.menu_waits = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(HOVER).await;
             this.update(cx, |this, cx| {
+                if this.menu_held {
+                    return;
+                }
                 let open = this.menu.filter(|_| this.over_menu);
                 let open = this.over_button.or(open);
                 if this.menu != open {
@@ -1151,7 +1175,7 @@ impl Workspace {
     fn close_menu(&mut self) {
         (self.menu, self.menu_waits) = (None, None);
         (self.over_button, self.over_menu) = (None, false);
-        self.choosing = None;
+        self.menu_held = false;
     }
 
     pub fn menu(&self) -> Option<Menu> {
@@ -1189,25 +1213,7 @@ impl Workspace {
         self.attach(kept, cx);
     }
 
-    pub fn choosing(&self) -> Option<Provider> {
-        self.choosing
-    }
-
-    pub fn choose_model(&mut self, provider: Provider, id: String, cx: &mut Context<Self>) {
-        if !self.settings.targets.contains(&provider) {
-            self.set_worker(provider, cx);
-        }
-        self.set_model(provider, id, cx);
-    }
-
-    pub fn choose_effort(&mut self, provider: Provider, level: String, cx: &mut Context<Self>) {
-        if !self.settings.targets.contains(&provider) {
-            self.set_worker(provider, cx);
-        }
-        self.set_effort(provider, level, cx);
-    }
-
-    fn set_model(&mut self, provider: Provider, id: String, cx: &mut Context<Self>) {
+    pub fn set_model(&mut self, provider: Provider, id: String, cx: &mut Context<Self>) {
         let wanted = self.engine(provider).effort;
         let effort = self.known_model(provider, &id);
         let effort = effort.and_then(|model| model.effort(&wanted).cloned());
@@ -1219,7 +1225,7 @@ impl Workspace {
         self.engine_changed(provider, cx);
     }
 
-    fn set_effort(&mut self, provider: Provider, level: String, cx: &mut Context<Self>) {
+    pub fn set_effort(&mut self, provider: Provider, level: String, cx: &mut Context<Self>) {
         let model = self.known_model(provider, &self.settings.model(provider));
         let effort = model.and_then(|model| model.effort(&level).cloned());
         if let Some(effort) = effort {
@@ -1258,7 +1264,14 @@ impl Workspace {
             }
             None => wanted,
         };
-        Engine { model, effort }
+        let fast = self.known_model(provider, &model);
+        let fast = fast.filter(|_| self.settings.fast);
+        let fast = fast.and_then(|known| known.fast.clone());
+        Engine {
+            model,
+            effort,
+            fast,
+        }
     }
 
     fn read_limits(&mut self, apart: u64, cx: &mut Context<Self>) {
@@ -1809,6 +1822,12 @@ impl Workspace {
     }
 
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu == Some(Menu::Engine) {
+            self.escaped = Some(Instant::now());
+            self.close_menu();
+            cx.notify();
+            return;
+        }
         if self.reply_box.focus_handle(cx).is_focused(window) {
             self.dismiss_toast(window, cx);
             return;
@@ -2458,7 +2477,7 @@ impl Workspace {
             return;
         };
         let (provider, model) = (answer.provider, answer.model.clone());
-        let effort = answer.effort.clone();
+        let (effort, fast) = (answer.effort.clone(), answer.fast.clone());
         let checked = self.checked_by(&key);
         let writer = self.writer_beside(&key).map(|a| a.provider);
         if checked.is_some_and(|a| a.status == AnswerStatus::Running) {
@@ -2522,6 +2541,7 @@ impl Workspace {
             provider,
             model,
             effort,
+            fast,
             session: job.sessions.get(&provider).map(|s| s.id.clone()),
             system,
             files,
@@ -2800,7 +2820,7 @@ impl Workspace {
         let engine = match provider {
             Provider::Claude => Engine {
                 model: "haiku".into(),
-                effort: String::new(),
+                ..Engine::default()
             },
             _ => self.engine(provider),
         };
@@ -2867,6 +2887,7 @@ impl Workspace {
             let engine = engines.iter().find(|(p, _)| *p == answer.provider);
             let engine = engine.map(|(_, e)| e.clone()).unwrap_or_default();
             (answer.model, answer.effort) = (engine.model, engine.effort);
+            answer.fast = engine.fast;
             (answer.error, answer.stopped_by, answer.saved) = (None, None, false);
         }
         if going.is_empty() {
