@@ -909,7 +909,24 @@ pub fn step_output(output: &str) -> String {
 }
 
 pub const SENT: &str = "Gönderilen";
-pub const CAME: &str = "Gelen";
+pub const CAME: &str = "Sonuç";
+pub const CAME_EMPTY: &str = "Sonuç boş";
+pub const EMPTY: &str = "boş";
+
+pub fn yes_or_no(on: bool) -> &'static str {
+    match on {
+        true => "evet",
+        false => "hayır",
+    }
+}
+
+pub fn more_fields(count: usize) -> String {
+    format!("{count} ayrıntı daha")
+}
+
+pub fn more_items(count: usize) -> String {
+    format!("{count} tane daha")
+}
 pub const REST_IS_CUT: &str = "Buradan sonrası eski kayıtta kesilmiş:";
 
 pub fn and_more(count: usize) -> String {

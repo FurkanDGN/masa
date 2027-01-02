@@ -183,6 +183,21 @@ fn stopping_keeps_the_job_and_ignores_late_text(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn typing_moves_no_button(cx: &mut TestAppContext) {
+    let (_world, workspace, cx) = open(cx, ANSWERS, &[Provider::Chatgpt]);
+    for wide in [1120., 760., 560.] {
+        cx.simulate_resize(gpui_kit::size(px(wide), px(760.)));
+        redraw(&workspace, cx);
+        let before = ["send", "engine"].map(|name| cx.debug_bounds(name).unwrap());
+        cx.simulate_input("not");
+        redraw(&workspace, cx);
+        let after = ["send", "engine"].map(|name| cx.debug_bounds(name).unwrap());
+        assert_eq!(before, after, "{wide}");
+        cx.simulate_keystrokes("backspace backspace backspace");
+    }
+}
+
+#[gpui_kit::test]
 fn a_parked_thought_leaves_the_current_job_alone(cx: &mut TestAppContext) {
     let (world, workspace, cx) = open(cx, ANSWERS, &[Provider::Chatgpt]);
     workspace.update(cx, |w, cx| {

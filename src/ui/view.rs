@@ -29,6 +29,7 @@ use std::{rc::Rc, time::Duration};
 /// The width of the button that starts a chat in a project.
 const NEW_HERE: f32 = 30.;
 const NARROW: f32 = 930.;
+const PARK_WIDE: f32 = 72.;
 const ENTER: Duration = Duration::from_millis(180);
 const RAIL: f32 = 68.;
 const RAIL_BUTTON: f32 = 46.;
@@ -1959,6 +1960,7 @@ impl Workspace {
                 let detail = format!("detail-{id}-{ix}");
                 let call = fields::call_view(&detail, &step.detail, cx);
                 let is_call = call.is_some();
+                let nothing = is_call && matches!(output.trim(), "[]" | "{}" | "null" | "\"\"");
                 let detail = match step.is_command() {
                     _ if is_call => div().children(call).into_any_element(),
                     true => command_view(detail, &step.detail, cx).into_any_element(),
@@ -1970,10 +1972,15 @@ impl Workspace {
                 let whole = v_flex()
                     .gap_2()
                     .child(div().text_color(cx.theme().foreground).child(detail))
-                    .when(is_call && !output.is_empty(), |this| {
+                    .when(nothing, |this| {
+                        let empty = div().text_sm().text_color(cx.theme().foreground);
+                        let empty = empty.font_family(cx.theme().font_family.clone());
+                        this.child(empty.child(to_user::CAME_EMPTY))
+                    })
+                    .when(is_call && !nothing && !output.is_empty(), |this| {
                         this.child(fields::title(to_user::CAME, cx).pt_2())
                     })
-                    .when(!output.is_empty(), |this| {
+                    .when(!nothing && !output.is_empty(), |this| {
                         let output = output_view(format!("output-{id}-{ix}"), &output, cx);
                         let output =
                             output.when(is_call, |this| this.text_color(cx.theme().foreground));
@@ -3500,6 +3507,20 @@ impl Workspace {
             .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
         let stop = stop_button("stop", cx)
             .on_click(cx.listener(|this, _, _, cx| this.stop(to_user::STOP, cx)));
+        let write = Textarea::new(&self.composer).appearance(false);
+        let write = write.on_paste(move |item, _, cx| {
+            this.update(cx, |this, cx| this.paste(item, cx))
+                .unwrap_or(false)
+        });
+        // Its place is kept while it is hidden, so nothing moves when typing begins.
+        let park = div().relative().flex_shrink_0().w(px(PARK_WIDE)).h_0();
+        let park = park.when(!empty, |this| {
+            let button = Button::new("park").ghost().small().w_full();
+            let button = button.label(to_user::PARK).tooltip("⌘K");
+            let button =
+                button.on_click(cx.listener(|this, _, window, cx| this.defer_message(window, cx)));
+            this.child(div().absolute().top_1p5().left_0().right_0().child(button))
+        });
         let waiting: Vec<_> = self
             .selected_job()
             .into_iter()
@@ -3571,12 +3592,12 @@ impl Workspace {
                     .when(!attached.is_empty(), |this| {
                         this.child(h_flex().flex_wrap().gap_2().children(attached))
                     })
-                    .child(Textarea::new(&self.composer).appearance(false).on_paste(
-                        move |item, _, cx| {
-                            this.update(cx, |this, cx| this.paste(item, cx))
-                                .unwrap_or(false)
-                        },
-                    ))
+                    .child(
+                        h_flex()
+                            .items_start()
+                            .child(div().flex_1().min_w_0().child(write))
+                            .child(park),
+                    )
                     .child(
                         h_flex()
                             .relative()
@@ -3594,18 +3615,6 @@ impl Workspace {
                                         let engine = self.engine_button(busy, cx);
                                         let engine = h_flex().mr_auto().gap_1().child(engine);
                                         this.child(engine.child(self.limits_button(cx)))
-                                    })
-                                    .when(!empty, |this| {
-                                        this.child(
-                                            Button::new("park")
-                                                .ghost()
-                                                .small()
-                                                .label(to_user::PARK)
-                                                .tooltip("⌘K")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.defer_message(window, cx)
-                                                })),
-                                        )
                                     })
                                     .when(busy, |this| this.child(stop))
                                     .when(!narrow && engine, |this| {
