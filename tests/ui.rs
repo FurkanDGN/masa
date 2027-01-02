@@ -2345,3 +2345,81 @@ fn a_swarm_is_started_written_to_and_listed_once(cx: &mut TestAppContext) {
     cx.simulate_click(agent - point(px(12.), px(0.)), Modifiers::default());
     workspace.read_with(cx, |w, _| assert_ne!(w.selected(), Some(swarm.as_str())));
 }
+
+fn click(cx: &mut VisualTestContext, name: &'static str) {
+    let at = cx.debug_bounds(name).unwrap().center();
+    cx.simulate_click(at, Modifiers::default());
+}
+
+#[gpui_kit::test]
+fn each_half_keeps_its_own_area_chat_and_draft(cx: &mut TestAppContext) {
+    let (world, workspace, cx) = open(cx, ANSWERS, &[Provider::Chatgpt]);
+    let area = |w: &Workspace| w.shelf().current().name.clone();
+    workspace.update(cx, |w, cx| {
+        w.toggle_target(Provider::Claude, cx);
+        w.toggle_target(Provider::Chatgpt, cx);
+    });
+    cx.simulate_input("solda kalan");
+    click(cx, "split");
+    workspace.read_with(cx, |w, cx| {
+        assert!(w.is_split() && !w.is_on_the_right());
+        assert_eq!(w.composer().read(cx).value().as_ref(), "solda kalan");
+    });
+    let left = workspace.read_with(cx, |w, _| area(w));
+    click(cx, "half-1");
+    cx.simulate_input("sağdaki soru");
+    cx.simulate_keystrokes("enter");
+    settle(&workspace, cx);
+    let right = workspace.read_with(cx, |w, cx| {
+        assert!(w.is_on_the_right());
+        assert_ne!(area(w), left);
+        assert_eq!(w.composer().read(cx).value().as_ref(), "");
+        assert!(w.jobs().iter().all(|job| !job.unread));
+        w.selected().unwrap().to_string()
+    });
+    click(cx, "half-0");
+    workspace.read_with(cx, |w, cx| {
+        assert!(!w.is_on_the_right());
+        assert_eq!((w.selected(), area(w)), (None, left.clone()));
+        assert_eq!(w.shown(), [right.as_str()]);
+        assert_eq!(w.composer().read(cx).value().as_ref(), "solda kalan");
+    });
+    cx.update(|window, cx| {
+        workspace.update(cx, |w, cx| w.select(Some(right.clone()), window, cx));
+    });
+    workspace.read_with(cx, |w, _| assert!(w.is_on_the_right()));
+    let halves = world.store.shelf().unwrap().halves.unwrap();
+    assert_ne!(halves[0], halves[1]);
+
+    click(cx, "split");
+    workspace.read_with(cx, |w, _| {
+        assert!(!w.is_split());
+        assert_eq!(w.selected(), Some(right.as_str()));
+        let kept = w.jobs().iter().find(|job| job.is_parked()).unwrap();
+        assert_eq!(kept.draft, "solda kalan");
+    });
+    assert!(world.store.shelf().unwrap().halves.is_none());
+}
+
+#[gpui_kit::test]
+fn a_half_closes_and_changes_its_area(cx: &mut TestAppContext) {
+    let (_world, workspace, cx) = open(cx, ANSWERS, &[Provider::Chatgpt]);
+    cx.update(|_, cx| ui::bind_keys(cx));
+    cx.simulate_keystrokes("cmd-e");
+    cx.simulate_keystrokes("ctrl-tab");
+    workspace.read_with(cx, |w, _| assert!(w.is_on_the_right()));
+    let before = workspace.read_with(cx, |w, _| w.shelf().area);
+    cx.update(|window, cx| {
+        workspace.update(cx, |w, cx| w.show_area_here(1 - before, window, cx));
+    });
+    workspace.read_with(cx, |w, _| {
+        assert!(w.is_on_the_right());
+        assert_eq!(w.shelf().area, 1 - before);
+    });
+    cx.update(|window, cx| workspace.update(cx, |w, cx| w.close_half(window, cx)));
+    cx.simulate_input("hâlâ yazılıyor");
+    workspace.read_with(cx, |w, cx| {
+        assert!(!w.is_split());
+        assert_eq!(w.composer().read(cx).value().as_ref(), "hâlâ yazılıyor");
+    });
+}

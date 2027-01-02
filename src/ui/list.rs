@@ -53,6 +53,7 @@ impl Workspace {
     }
 
     pub(super) fn save_shelf(&mut self, cx: &mut Context<Self>) {
+        self.note_halves();
         if let Err(error) = self.backend.store.save_shelf(&self.shelf) {
             self.show_notice(to_user::shelf_not_saved(&error), cx);
         }

@@ -454,7 +454,7 @@ impl Workspace {
             self.add_toast(id, cx);
             self.show_happy(cx);
             self.save_job(id, cx);
-            if self.selected.as_deref() == Some(id) {
+            if self.is_shown(id) {
                 self.mark_seen(cx);
             }
         } else if asks && !asked_before {
@@ -657,6 +657,7 @@ impl Workspace {
         let row = h_flex()
             .debug_selector(|| "crew".into())
             .w_full()
+            .flex_wrap()
             .gap_2()
             .text_sm()
             .children(cells);
@@ -777,12 +778,16 @@ impl Workspace {
             .overflow_y_scroll()
             .child(self.swarm_agents(job, cx))
             .children(works_view(&board::works(entries), cx));
-        let body = h_flex()
+        let narrow = self.wide < halves::NARROW;
+        let side = side.when(narrow, |this| this.w_full().h_auto().max_h(relative(0.4)));
+        let body = div()
+            .flex()
             .flex_1()
             .min_h_0()
             .w_full()
             .gap_5()
             .items_start()
+            .when(narrow, |this| this.flex_col())
             .child(side)
             .child(self.board_view(job, entries, cx));
         let desk = v_flex()
@@ -910,10 +915,15 @@ impl Workspace {
                 self.post_view(post, color, quoted, waits, cx)
             })
             .collect();
+        let narrow = self.wide < halves::NARROW;
         v_flex()
             .flex_1()
             .min_w_0()
-            .h_full()
+            .min_h_0()
+            .map(|this| match narrow {
+                true => this.w_full().ml(px(-8.)),
+                false => this.h_full(),
+            })
             .gap_1()
             .child(heading(to_user::BOARD, cx))
             .child(
@@ -1106,7 +1116,7 @@ fn cell(
 ) -> Div {
     h_flex()
         .flex_1()
-        .min_w_0()
+        .min_w(px(184.))
         .h(px(36.))
         .pl_3()
         .pr_1p5()
