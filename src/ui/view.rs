@@ -3,7 +3,7 @@ use super::*;
 use crate::attach;
 use crate::model::Tool;
 use crate::shelf::Sort;
-use crate::shown::{self, Lines, Side};
+use crate::shown::{self, Lines, Side, Told};
 use crate::texts::to_user;
 use crate::trace::{self, End, Ink, Ran};
 use gpui_kit::{
@@ -189,7 +189,25 @@ fn command_view(id: String, command: &str, cx: &App) -> SelectableText {
     words(id, command).highlights(inks)
 }
 
-fn output_view(id: String, output: &str) -> Div {
+pub(super) fn output_view(id: String, output: &str, cx: &App) -> Div {
+    let told = shown::told(output).into_iter().enumerate();
+    let told = told.map(|(ix, told)| {
+        let id = format!("{id}-{ix}");
+        match told {
+            Told::Text(text) => text_output_view(id, &text),
+            Told::Fields(value) => fields::fields_view(&id, &value, cx),
+            Told::Record(value) => fields::record_view(&id, &value, cx),
+            Told::Cut(rest) => v_flex()
+                .pt_2()
+                .gap_1()
+                .child(fields::title(to_user::REST_IS_CUT, cx))
+                .child(text_output_view(id, &rest)),
+        }
+    });
+    v_flex().w_full().gap_1().children(told)
+}
+
+fn text_output_view(id: String, output: &str) -> Div {
     let parts = shown::parts(output).into_iter().enumerate();
     let parts = parts.map(|(ix, (table, text))| {
         let id = format!("{id}-{ix}");
@@ -302,7 +320,7 @@ fn chain_view(id: &str, chain: Vec<Ran>, rest: String, cx: &App) -> Div {
                     );
             let told = ran.output.is_empty() || shown::says_itself(&ran.text, &ran.output);
             let output = (!told).then(|| {
-                let output = output_view(format!("gave-{id}-{ix}"), &ran.output);
+                let output = output_view(format!("gave-{id}-{ix}"), &ran.output, cx);
                 div().pl_5().child(output)
             });
             v_flex()
@@ -319,7 +337,7 @@ fn chain_view(id: &str, chain: Vec<Ran>, rest: String, cx: &App) -> Div {
                 .children(output)
         });
     let rest = to_user::step_output(&rest);
-    let rest = (!rest.is_empty()).then(|| output_view(format!("rest-{id}"), &rest).px_2());
+    let rest = (!rest.is_empty()).then(|| output_view(format!("rest-{id}"), &rest, cx).px_2());
     v_flex().gap_1().children(steps).children(rest)
 }
 
@@ -1912,7 +1930,10 @@ impl Workspace {
                 };
                 let (chain, rest) = trace::steps(&step.detail, &step.output);
                 let detail = format!("detail-{id}-{ix}");
+                let call = fields::call_view(&detail, &step.detail, cx);
+                let is_call = call.is_some();
                 let detail = match step.is_command() {
+                    _ if is_call => div().children(call).into_any_element(),
                     true => command_view(detail, &step.detail, cx).into_any_element(),
                     false if tool == Tool::Write => {
                         written_view(&detail, &step.detail, step.running, cx).into_any_element()
@@ -1922,8 +1943,13 @@ impl Workspace {
                 let whole = v_flex()
                     .gap_2()
                     .child(div().text_color(cx.theme().foreground).child(detail))
+                    .when(is_call && !output.is_empty(), |this| {
+                        this.child(fields::title(to_user::CAME, cx).pt_2())
+                    })
                     .when(!output.is_empty(), |this| {
-                        let output = output_view(format!("output-{id}-{ix}"), &output);
+                        let output = output_view(format!("output-{id}-{ix}"), &output, cx);
+                        let output =
+                            output.when(is_call, |this| this.text_color(cx.theme().foreground));
                         this.child(
                             output.when(step.failed, |this| this.text_color(cx.theme().danger)),
                         )

@@ -924,6 +924,14 @@ pub fn step_output(output: &str) -> String {
     }
 }
 
+pub const SENT: &str = "Gönderilen";
+pub const CAME: &str = "Gelen";
+pub const REST_IS_CUT: &str = "Buradan sonrası eski kayıtta kesilmiş:";
+
+pub fn and_more(count: usize) -> String {
+    format!("… {count} tane daha")
+}
+
 pub fn only_says_written(output: &str) -> bool {
     let first = output.lines().next().unwrap_or_default();
     first.is_empty()
