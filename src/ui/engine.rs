@@ -496,8 +496,8 @@ impl Workspace {
                 .cursor_pointer()
                 .when(way != now, |this| {
                     this.text_color(cx.theme().foreground.opacity(0.7))
-                        .hover(|this| this.text_color(cx.theme().foreground))
                 })
+                .hover(|this| this.text_color(cx.theme().foreground))
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| this.choose_way(way, cx)))
         });

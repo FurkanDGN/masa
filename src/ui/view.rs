@@ -1474,15 +1474,17 @@ impl Workspace {
             .px_6()
             .gap_4()
             .child(h_flex().flex_1().min_w_0().children(turns))
-            .child(
-                Button::new("recents-open")
-                    .ghost()
-                    .small()
-                    .when(beside, |this| this.mr(px(super::aside::PILL + 12.)))
-                    .icon(IconName::PanelRightOpen)
-                    .label(to_user::GROUP_RECENT)
-                    .on_click(cx.listener(|this, _, window, cx| this.open_recents(window, cx))),
-            )
+            .when(self.selected.is_some(), |this| {
+                this.child(
+                    Button::new("recents-open")
+                        .ghost()
+                        .small()
+                        .when(beside, |this| this.mr(px(super::aside::PILL + 12.)))
+                        .icon(IconName::PanelRightOpen)
+                        .label(to_user::GROUP_RECENT)
+                        .on_click(cx.listener(|this, _, window, cx| this.open_recents(window, cx))),
+                )
+            })
     }
 
     pub(super) fn helper(&self, id: &'static str, size: f32) -> impl IntoElement {

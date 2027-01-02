@@ -127,6 +127,7 @@ pub const STILL_RUNNING: &str = "Sohbet çalışıyor. Önce durdur.";
 pub const SETTINGS: &str = "Ayarlar";
 
 pub const HELPER: &str = "Maskot";
+pub const ASK_HELPER: &str = "Soru sor";
 pub const WHAT_DID_I_FORGET: &str = "Ne unuttum?";
 pub const HAS_A_QUESTION: &str = "Soru var";
 pub const LOOKING_FOR_YOU: &str = "Kontrol ediliyor";
