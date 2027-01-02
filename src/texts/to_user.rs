@@ -346,46 +346,36 @@ pub fn stopped_by(what: &str) -> String {
     }
 }
 
-pub fn let_go_on(agents: &[Provider]) -> String {
-    let names: Vec<_> = agents.iter().map(|agent| agent.name()).collect();
-    format!("{} devam etsin", names.join(" ve "))
+pub fn let_go_on(stops: &[Provider], goes_on: &[Provider]) -> String {
+    let names = |agents: &[Provider]| {
+        let names: Vec<_> = agents.iter().map(|agent| agent.name()).collect();
+        names.join(" ve ")
+    };
+    format!("{} dursun, {} sürdürsün", names(stops), names(goes_on))
 }
 
-pub const ONE_DOES: &str = "Biri yapsın, öbürü denetlesin";
-pub const EACH_ANSWERS: &str = "Her biri ayrı cevaplasın";
-pub const WHO_DOES: &str = "İşi yapan:";
-pub const WHO_CHANGES: &str = "Dosyaları değiştiren:";
+pub const IN_TURN: &str = "Sırayla";
+pub const APART: &str = "Ayrı ayrı";
+pub const IN_TURN_TIP: &str = "İlki işi yapar, bitince öbürü yanlışını arar";
+pub const APART_TIP: &str =
+    "Aynı anda, birbirini görmeden cevaplarlar; dosyaları yalnız ilki değiştirir";
+pub const SWAP: &str = "Yer değiştir";
+
+/// What an agent will do beside the others.
+pub fn role(first: bool, check: bool) -> &'static str {
+    match (first, check) {
+        (true, _) => "yapar",
+        (false, true) => "denetler",
+        (false, false) => "önerir",
+    }
+}
+
 pub const SAY_NOW: &str = "Araya ekle";
 pub const SAY_AFTER: &str = "Sıraya koy";
 pub const ENTER_SAYS_NOW: &str = "Çalışan ajan bunu işini bırakmadan okur.";
 pub const ENTER_SAYS_AFTER: &str = "Şimdiki cevap bitince gider.";
 pub const CHECK_TIP: &str = "Yeni bölüm açar, bu cevabın yanlışını arar";
 pub const MERGE_TIP: &str = "Yeni bölüm açar, bütün cevaplardan tek cevap yazar · ⌘B";
-
-fn names(agents: &[Provider]) -> String {
-    let names: Vec<_> = agents.iter().map(|agent| agent.name()).collect();
-    match names.split_last() {
-        Some((last, rest)) if !rest.is_empty() => format!("{} ve {last}", rest.join(", ")),
-        _ => names.join(""),
-    }
-}
-
-/// What will happen with the question, told before it is sent.
-pub fn plan(doer: Provider, others: &[Provider], check: bool) -> String {
-    let (doer, others) = (doer.name(), names(others));
-    match check {
-        true => format!(
-            "{doer} işi yapar, dosyaları değiştirebilir. Bitince {others} cevabın yanlışını arar, dosyalara dokunmaz."
-        ),
-        false => format!(
-            "{doer} ve {others} aynı anda, birbirini görmeden cevaplar. Dosyaları yalnız {doer} değiştirebilir."
-        ),
-    }
-}
-
-pub fn plan_handing_over(stops: &[Provider], goes_on: &[Provider]) -> String {
-    format!("{} durur, işi {} sürdürür.", names(stops), names(goes_on))
-}
 
 pub fn send_to(agent: Provider) -> &'static str {
     match agent {
