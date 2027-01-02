@@ -35,13 +35,14 @@ Uygulama `~/Applications/Masa.app` olarak kurulur ve oturum açılınca başlar.
 
 ### Birden çok ajan
 
+Mesaj kutusundaki ajan düğmesinden cevaplayan ajan ve modeli seçilir. İkinci bir ajan eklenirse iki seçenek vardır:
+
 | Seçenek | Ne yapar |
 | --- | --- |
-| Tek ajan | Seçtiğin ajan cevaplar |
-| Yap ve kontrol et | Biri yapar, diğerleri cevabını kontrol eder |
-| Cevapları karşılaştır | Hepsi aynı anda cevaplar |
+| Kontrol etsin | Cevabı kontrol eder |
+| O da cevaplasın | Aynı anda kendi cevabını yazar |
 
-Dosyaları yalnızca **Yapan** ajan değiştirir. Cevaplar sonradan tek cevapta birleştirilebilir.
+Dosyaları yalnızca **cevaplayan** ajan değiştirir. Cevaplar sonradan tek cevapta birleştirilebilir.
 
 ![Üç ajanın cevabı](docs/gorseller/uclu.webp)
 

@@ -8,6 +8,7 @@ mod search;
 mod settings;
 mod show;
 mod view;
+mod who;
 
 use crate::texts::{to_model, to_user};
 use crate::{
@@ -293,6 +294,7 @@ impl Drop for StopOnDrop {
 pub enum Menu {
     Folders,
     Files,
+    Agents,
 }
 
 type Listed = (PathBuf, Option<Vec<PathBuf>>);
@@ -358,9 +360,6 @@ pub struct Workspace {
     recent_files: Option<Vec<Listed>>,
     /// Pictures are attached as a copy, so the listed file is kept with it.
     picked: HashMap<PathBuf, PathBuf>,
-    over_agent: Option<Provider>,
-    over_models: bool,
-    pointing: Option<Task<()>>,
     watches: Vec<Watch>,
     looking_at: HashSet<String>,
     show_limits: bool,
@@ -563,9 +562,6 @@ impl Workspace {
             folder_choices: Vec::new(),
             recent_files: None,
             picked: HashMap::new(),
-            over_agent: None,
-            over_models: false,
-            pointing: None,
             watches: Vec::new(),
             looking_at: HashSet::new(),
             show_limits: false,
@@ -1063,36 +1059,19 @@ impl Workspace {
         }
     }
 
-    pub fn point_at(&mut self, provider: Provider, over: bool, cx: &mut Context<Self>) {
-        if over {
-            self.over_agent = Some(provider);
-            self.read_models(cx);
-        } else if self.over_agent == Some(provider) {
-            self.over_agent = None;
+    pub fn open_menu(&mut self, menu: Menu, cx: &mut Context<Self>) {
+        self.menu = Some(menu);
+        self.over_menu = false;
+        match menu {
+            Menu::Folders => self.list_folders(),
+            Menu::Files => self.read_recent_files(cx),
+            Menu::Agents => {
+                self.choosing = None;
+                self.read_models(cx);
+                self.read_limits(LIMITS_FRESH, cx);
+            }
         }
-        self.update_model_menu(cx);
-    }
-
-    pub fn point_at_models(&mut self, over: bool, cx: &mut Context<Self>) {
-        self.over_models = over;
-        self.update_model_menu(cx);
-    }
-
-    /// Hover events of the button and the list arrive in any order.
-    fn update_model_menu(&mut self, cx: &mut Context<Self>) {
-        self.pointing = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(HOVER).await;
-            this.update(cx, |this, cx| {
-                let open = this.choosing.filter(|_| this.over_models);
-                let open = this.over_agent.or(open);
-                if this.choosing != open {
-                    this.choosing = open;
-                    this.over_models = false;
-                    cx.notify();
-                }
-            })
-            .ok();
-        }));
+        cx.notify();
     }
 
     pub fn point_at_button(&mut self, menu: Menu, over: bool, cx: &mut Context<Self>) {
@@ -1116,12 +1095,9 @@ impl Workspace {
                 let open = this.menu.filter(|_| this.over_menu);
                 let open = this.over_button.or(open);
                 if this.menu != open {
-                    this.menu = open;
-                    this.over_menu = false;
                     match open {
-                        Some(Menu::Folders) => this.list_folders(),
-                        Some(Menu::Files) => this.read_recent_files(cx),
-                        None => {}
+                        Some(menu) => this.open_menu(menu, cx),
+                        None => this.close_menu(),
                     }
                     cx.notify();
                 }
@@ -1166,6 +1142,7 @@ impl Workspace {
     fn close_menu(&mut self) {
         (self.menu, self.menu_waits) = (None, None);
         (self.over_button, self.over_menu) = (None, false);
+        self.choosing = None;
     }
 
     pub fn menu(&self) -> Option<Menu> {
@@ -1209,11 +1186,9 @@ impl Workspace {
 
     pub fn choose_model(&mut self, provider: Provider, id: String, cx: &mut Context<Self>) {
         if !self.settings.targets.contains(&provider) {
-            self.settings.targets.push(provider);
-            self.settings.targets.sort();
+            self.set_worker(provider, cx);
         }
-        (self.choosing, self.pointing) = (None, None);
-        (self.over_agent, self.over_models) = (None, false);
+        self.close_menu();
         self.set_model(provider, id, cx);
     }
 
@@ -2201,15 +2176,20 @@ impl Workspace {
 
     pub fn set_worker(&mut self, provider: Provider, cx: &mut Context<Self>) {
         let targets = &mut self.settings.targets;
-        targets.retain(|p| *p != provider);
-        targets.insert(0, provider);
+        match targets.iter().position(|p| *p == provider) {
+            Some(ix) => targets.swap(0, ix),
+            None if targets.is_empty() => targets.push(provider),
+            None => targets[0] = provider,
+        }
         self.picked(cx);
     }
 
-    pub fn let_help(&mut self, provider: Provider, cx: &mut Context<Self>) {
+    pub fn toggle_second(&mut self, provider: Provider, cx: &mut Context<Self>) {
         let targets = &mut self.settings.targets;
-        targets.retain(|p| *p != provider);
-        targets.push(provider);
+        match targets.iter().position(|p| *p == provider) {
+            Some(ix) => _ = targets.remove(ix),
+            None => targets.push(provider),
+        }
         self.picked(cx);
     }
 

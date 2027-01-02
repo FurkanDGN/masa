@@ -389,17 +389,24 @@ pub const NO_SECOND: &str = "Bu Mac'te kurulu ikinci bir ajan yok";
 pub fn way(way: Way) -> &'static str {
     match way {
         Way::Alone => "Tek ajan",
-        Way::Checked => "Yap ve kontrol et",
-        Way::Apart => "Cevapları karşılaştır",
+        Way::Checked => "Kontrol etsin",
+        Way::Apart => "O da cevaplasın",
     }
 }
 
-pub fn role(first: bool, check: bool) -> &'static str {
-    match (first, check) {
-        (true, _) => "Yapan",
-        (false, true) => "Kontrol",
-        (false, false) => "Görüş",
+pub fn who_answers(targets: &[Provider], way: Way) -> String {
+    let first = targets.first().map_or(PICK_WHO, |p| p.name());
+    match (way, targets) {
+        (Way::Checked, [_, second]) => format!("{first} · {} kontrol eder", second.name()),
+        (Way::Checked, _) => format!("{first} · {} ajan kontrol eder", targets.len() - 1),
+        (Way::Apart, [_, second]) => format!("{first} ve {}", second.name()),
+        (Way::Apart, _) => format!("{} ajan cevaplar", targets.len()),
+        (Way::Alone, _) => first.into(),
     }
+}
+
+pub fn models_of(provider: Provider) -> String {
+    format!("{} modeli", provider.name())
 }
 
 pub const SAY_NOW: &str = "Şimdi gönder";
@@ -643,6 +650,8 @@ pub fn not_attached(error: &impl Display) -> String {
     format!("Dosya eklenemedi: {error}")
 }
 
+pub const WHO_ANSWERS: &str = "Cevaplayan";
+pub const SECOND_AGENT: &str = "İkinci ajan";
 pub const LIMITS: &str = "Limitler";
 pub const LIMITS_KEY: &str = "Kullanım limitleri  ⇧⌘L";
 pub const ASKING_LIMITS: &str = "Yükleniyor…";

@@ -474,17 +474,21 @@ fn the_models_stay_open_on_the_way_to_them(cx: &mut TestAppContext) {
     let rest = |cx: &mut VisualTestContext| {
         cx.executor().advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
-        workspace.read_with(cx, |w, _| w.choosing())
+        workspace.read_with(cx, |w, _| w.menu())
     };
     let chatgpt = Provider::Chatgpt;
-    workspace.update(cx, |w, cx| w.point_at(chatgpt, true, cx));
-    assert_eq!(rest(cx), Some(chatgpt));
+    workspace.update(cx, |w, cx| w.point_at_button(Menu::Agents, true, cx));
+    assert_eq!(rest(cx), Some(Menu::Agents));
     workspace.update(cx, |w, cx| {
-        w.point_at_models(true, cx);
-        w.point_at(chatgpt, false, cx);
+        w.point_at_menu(true, cx);
+        w.point_at_button(Menu::Agents, false, cx);
     });
-    assert_eq!(rest(cx), Some(chatgpt));
-    workspace.update(cx, |w, cx| w.point_at_models(false, cx));
+    assert_eq!(rest(cx), Some(Menu::Agents));
+    workspace.update(cx, |w, cx| {
+        w.settings.targets = vec![Provider::Claude];
+        w.choose_model(chatgpt, "gpt-x".into(), cx);
+        assert_eq!(w.settings.targets, [chatgpt], "tek ajan tek kalır");
+    });
     assert_eq!(rest(cx), None);
 }
 
@@ -852,9 +856,10 @@ fn nothing_moves_under_the_pointer_when_agents_are_picked(cx: &mut TestAppContex
     let (_world, workspace, cx) = open(cx, HANGS, &Provider::ALL);
     let places = |cx: &mut VisualTestContext| {
         cx.run_until_parked();
-        ["chip-Claude", "chip-ChatGPT", "chip-Gemini", "send"]
+        ["agent-Claude", "agent-ChatGPT", "agent-Gemini", "send"]
             .map(|name| cx.debug_bounds(name).unwrap())
     };
+    workspace.update(cx, |w, cx| w.open_menu(Menu::Agents, cx));
     let before = places(cx);
     for step in 0..5 {
         workspace.update(cx, |w, cx| match step {
