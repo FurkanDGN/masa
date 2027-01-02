@@ -1,5 +1,5 @@
 mod aside;
-mod desk;
+pub mod desk;
 mod engine;
 mod glide;
 mod list;
@@ -48,7 +48,7 @@ use notes::{NotesEvent, NotesPage};
 use settings::{SettingsEvent, SettingsPage};
 use show::Show;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     ops::Range,
     path::{Path, PathBuf},
@@ -398,7 +398,11 @@ pub struct Workspace {
     recents: recents::Recents,
     talk: desk::Talk,
     talk_box: Entity<InputState>,
-    open_groups: HashSet<desk::Group>,
+    talk_open: bool,
+    desk_tab: Cell<Option<desk::Group>>,
+    tab_places: desk::TabPlaces,
+    tabs_left: Rc<Cell<f32>>,
+    rows_scroll: ScrollHandle,
     alarms: Vec<Alarm>,
     settings_page: Option<(Entity<SettingsPage>, Subscription)>,
     notes_page: Option<(Entity<NotesPage>, Subscription)>,
@@ -602,7 +606,11 @@ impl Workspace {
             peeking: None,
             talk: desk::Talk::default(),
             talk_box,
-            open_groups: HashSet::new(),
+            talk_open: false,
+            desk_tab: Cell::default(),
+            tab_places: Default::default(),
+            tabs_left: Rc::default(),
+            rows_scroll: ScrollHandle::new(),
             alarms,
             settings_page: None,
             notes_page: None,
@@ -1590,6 +1598,8 @@ impl Workspace {
         self.new_in = None;
         self.stage = None;
         (self.whole_prompt, self.shown_note) = (false, None);
+        self.talk_open = false;
+        self.desk_tab.take();
         if let Some(stub) = id
             .as_deref()
             .and_then(|id| self.job(id))
@@ -2071,6 +2081,7 @@ impl Workspace {
 
     fn ask_helper(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.select(None, window, cx);
+        self.talk_open = true;
         self.talk_box
             .update(cx, |state, cx| state.focus(window, cx));
     }

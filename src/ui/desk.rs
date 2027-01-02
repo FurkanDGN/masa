@@ -1,3 +1,4 @@
+use super::glide::glide;
 use super::scroll::{page_scrolls, scroll_box};
 use super::view::{breathing_dot, dot, provider_color, whole_name};
 use super::*;
@@ -13,7 +14,24 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
 };
 
-const SHORT: usize = 4;
+const ROW: f32 = 40.;
+/// The cut row at the end shows that the list goes on.
+const LIST: f32 = 5.8 * ROW;
+const TAB: f32 = 32.;
+const SLIDE: Duration = Duration::from_millis(260);
+
+const GROUPS: [Group; 7] = [
+    Group::Waiting,
+    Group::Alarms,
+    Group::Running,
+    Group::Watching,
+    Group::Parked,
+    Group::Recent,
+    Group::Limits,
+];
+
+/// Where each tab was drawn, from the left end of the tabs.
+pub(super) type TabPlaces = Rc<RefCell<HashMap<Group, (f32, f32)>>>;
 
 pub(super) struct Line {
     mine: bool,
@@ -38,8 +56,8 @@ pub(super) struct Talk {
     pub(super) scroll: ScrollHandle,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum Group {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Group {
     Waiting,
     Running,
     Watching,
@@ -309,22 +327,6 @@ impl Workspace {
     }
 
     pub(super) fn empty_desk(&self, cx: &mut Context<Self>) -> AnyElement {
-        let groups = [
-            Group::Waiting,
-            Group::Alarms,
-            Group::Running,
-            Group::Watching,
-            Group::Parked,
-            Group::Recent,
-            Group::Limits,
-        ];
-        let cards: Vec<_> = match self.new_in {
-            Some(_) => Vec::new(),
-            None => groups
-                .into_iter()
-                .filter_map(|group| self.group_card(group, cx))
-                .collect(),
-        };
         let list = div()
             .id("summary")
             .size_full()
@@ -339,16 +341,14 @@ impl Workspace {
                     .mx_auto()
                     .px_6()
                     .pb_4()
-                    .gap_6()
+                    .gap_8()
                     .justify_center()
                     .child(self.helper_stage(cx))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_start()
-                            .gap_3()
-                            .children(cards),
+                    .children(
+                        self.new_in
+                            .is_none()
+                            .then(|| self.groups_view(cx))
+                            .flatten(),
                     ),
             );
         div()
@@ -420,20 +420,18 @@ impl Workspace {
                         .on_click(cx.listener(|this, _, _, cx| this.put_off(true, cx))),
                 )
         });
+        let asks = self.talk_open || !self.talk.lines.is_empty();
+        let idle = choices.is_none() && !asks;
         let bubble = v_flex()
             .flex_1()
             .min_w_0()
-            .p_4()
             .gap_3()
-            .rounded(cx.theme().radius * 2.)
-            .bg(cx.theme().foreground.opacity(0.05))
             .child(
                 div()
                     .map(|this| match title.chars().count() > 90 {
                         true => this.text_base(),
-                        false => this.text_xl(),
+                        false => this.text_xl().font_weight(FontWeight::MEDIUM),
                     })
-                    .font_weight(FontWeight::SEMIBOLD)
                     .child(title),
             )
             .children(hint.map(|hint| div().text_sm().text_color(muted).child(hint)))
@@ -441,22 +439,45 @@ impl Workspace {
             .when(!self.talk.lines.is_empty(), |this| {
                 this.child(self.talk_view(cx))
             })
-            .child(self.talk_row(cx));
+            .when(idle, |this| this.child(self.helper_buttons(cx)))
+            .when(asks, |this| this.child(self.talk_row(cx)));
         h_flex()
             .w_full()
             .flex_shrink_0()
-            .items_end()
-            .gap_4()
+            .items_center()
+            .gap_5()
             .child(
                 div()
                     .id("helper-stage")
+                    .ml(px(-20.))
+                    .mr(px(-20.))
                     .role(Role::Button)
                     .aria_label(to_user::WHAT_DID_I_FORGET)
                     .cursor_pointer()
-                    .child(self.helper("helper-big", 130.))
+                    .child(self.helper("helper-big", 112.))
                     .on_click(cx.listener(|this, _, _, cx| this.look_around(true, cx))),
             )
             .child(bubble)
+    }
+
+    fn helper_buttons(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .gap_2()
+            .child(
+                Button::new("forgot")
+                    .small()
+                    .label(to_user::WHAT_DID_I_FORGET)
+                    .tooltip(to_user::FORGOT_KEYS)
+                    .disabled(self.looking)
+                    .on_click(cx.listener(|this, _, _, cx| this.look_around(true, cx))),
+            )
+            .child(
+                Button::new("ask")
+                    .small()
+                    .ghost()
+                    .label(to_user::ASK_HELPER)
+                    .on_click(cx.listener(|this, _, window, cx| this.ask_helper(window, cx))),
+            )
     }
 
     fn talk_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -544,81 +565,141 @@ impl Workspace {
             .child(send)
     }
 
-    fn group_card(&self, group: Group, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let mut rows: Vec<AnyElement> = match group {
-            Group::Watching => self
-                .watches
-                .iter()
-                .map(|watch| self.watch_row(watch, cx))
-                .collect(),
+    fn group_rows(&self, group: Group, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        match group {
+            Group::Watching => {
+                let watches = self.watches.iter();
+                watches.map(|watch| self.watch_row(watch, cx)).collect()
+            }
             Group::Alarms => {
                 let alarms = self.alarms.iter().enumerate();
                 alarms.map(|(ix, a)| self.alarm_row(ix, a, cx)).collect()
             }
             Group::Limits => self.limit_rows(cx),
-            _ => self
-                .jobs_of(group)
-                .into_iter()
-                .map(|job| self.job_row(group, job, cx))
-                .collect(),
-        };
-        let count = rows.len();
-        if count == 0 {
-            return None;
+            _ => {
+                let jobs = self.jobs_of(group).into_iter();
+                jobs.map(|job| self.job_row(group, job, cx)).collect()
+            }
         }
+    }
+
+    fn group_size(&self, group: Group) -> usize {
+        match group {
+            Group::Watching => self.watches.len(),
+            Group::Alarms => self.alarms.len(),
+            Group::Limits => self.limits.values().filter(|known| known.is_ok()).count(),
+            _ => self.jobs_of(group).len(),
+        }
+    }
+
+    /// Stays where it is while the user looks at it, even if something more urgent comes.
+    pub fn shown_group(&self) -> Option<Group> {
+        let filled = |group: &Group| self.group_size(*group) > 0;
+        if let Some(group) = self.desk_tab.get().filter(filled) {
+            return Some(group);
+        }
+        let first = [Group::Waiting, Group::Alarms, Group::Running, Group::Recent];
+        let group = first.into_iter().chain(GROUPS).find(filled);
+        self.desk_tab.set(group);
+        group
+    }
+
+    fn groups_view(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let shown = self.shown_group()?;
+        let rows = self.group_rows(shown, cx);
+        let ground = cx.theme().background;
+        let slide = Animation::new(SLIDE).with_easing(ease_out_quint());
+        let list = scroll_box(
+            SharedString::from(format!("rows-{shown:?}")),
+            v_flex().h(px(LIST)).children(rows),
+        )
+        .track(&self.rows_scroll)
+        .on(ground, px(0.));
+        let list = div().relative().w_full().child(list).with_animation(
+            SharedString::from(format!("group-{shown:?}")),
+            slide,
+            |this, delta| this.opacity(delta).top(px(8. * (1. - delta))),
+        );
+        Some(
+            v_flex()
+                .w_full()
+                .flex_shrink_0()
+                .gap_2()
+                .child(self.group_tabs(shown, cx))
+                .child(list),
+        )
+    }
+
+    fn group_tabs(&self, shown: Group, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let muted = cx.theme().muted_foreground;
-        let open = self.open_groups.contains(&group);
-        if !open {
-            rows.truncate(SHORT);
-        }
-        let more = (count > SHORT).then(|| {
-            let label = match open {
-                true => to_user::SHOW_LESS.into(),
-                false => to_user::more(count - SHORT),
+        let places = &self.tab_places;
+        let groups = GROUPS
+            .into_iter()
+            .map(|group| (group, self.group_size(group)));
+        let tabs = groups.filter(|(_, size)| *size > 0).map(|(group, size)| {
+            let counted = !matches!(group, Group::Recent | Group::Limits);
+            let urgent = match group {
+                Group::Alarms => cx.theme().danger,
+                _ => muted,
             };
-            let label = match (group, open) {
-                (Group::Recent, false) => to_user::SHOW_ALL.into(),
-                _ => label,
-            };
-            Button::new(SharedString::from(format!("more-{}", group.name())))
-                .ghost()
-                .xsmall()
-                .label(label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if !this.open_groups.remove(&group) {
-                        this.open_groups.insert(group);
+            let places = places.clone();
+            let measure = canvas(
+                move |bounds, window, _| {
+                    let place = (f32::from(bounds.left()), f32::from(bounds.size.width));
+                    if places.borrow_mut().insert(group, place) != Some(place) {
+                        window.on_next_frame(|window, _| window.refresh());
                     }
+                },
+                |_, _, _, _| {},
+            );
+            h_flex()
+                .id(group.name())
+                .debug_selector(move || format!("group-{group:?}"))
+                .role(Role::Tab)
+                .aria_label(group.name())
+                .relative()
+                .flex_shrink_0()
+                .h(px(TAB))
+                .px_3()
+                .gap_1p5()
+                .text_sm()
+                .cursor_pointer()
+                .child(measure.absolute().inset_0())
+                .when(group != shown, |this| this.text_color(muted))
+                .hover(|this| this.text_color(cx.theme().foreground))
+                .child(group.name())
+                .when(counted, |this| {
+                    this.child(div().text_color(urgent).child(size.to_string()))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.desk_tab.set(Some(group));
+                    this.rows_scroll = ScrollHandle::new();
                     cx.notify();
                 }))
         });
-        let (beside, below) = match group {
-            Group::Recent => (more, None),
-            _ => (None, more),
-        };
-        let counted = !matches!(group, Group::Recent | Group::Limits);
-        Some(
-            v_flex()
-                .flex_1()
-                .min_w(px(340.))
-                .p_2()
-                .rounded(cx.theme().radius * 2.)
-                .border_1()
-                .border_color(cx.theme().border)
-                .child(
-                    h_flex()
-                        .px_2()
-                        .py_1()
-                        .gap_2()
-                        .text_sm()
-                        .text_color(muted)
-                        .child(group.name())
-                        .when(counted, |this| this.child(count.to_string()))
-                        .children(beside.map(|all| h_flex().flex_1().justify_end().child(all))),
-                )
-                .children(rows)
-                .children(below.map(|more| h_flex().px_1().child(more)))
-                .into_any_element(),
-        )
+        let tabs: Vec<_> = tabs.collect();
+        let row = self.tabs_left.clone();
+        let origin = row.get();
+        let measure = canvas(
+            move |bounds, _, _| row.set(f32::from(bounds.left())),
+            |_, _, _, _| {},
+        );
+        let color = cx.theme().secondary;
+        let thumb = places.borrow().get(&shown).map(|(left, wide)| {
+            let (left, wide) = (left - origin, *wide);
+            glide("group-left", left, SLIDE, move |left| {
+                glide("group-wide", wide, SLIDE, move |wide| {
+                    let thumb = div().absolute().left(px(left)).w(px(wide)).h(px(TAB));
+                    thumb.rounded_full().bg(color)
+                })
+            })
+        });
+        h_flex()
+            .relative()
+            .w_full()
+            .child(measure.absolute().inset_0())
+            .children(thumb)
+            .children(tabs)
     }
 
     fn row(&self, id: String, label: String, cx: &App) -> Stateful<Div> {
@@ -627,9 +708,10 @@ impl Workspace {
             .role(Role::Button)
             .aria_label(label)
             .w_full()
-            .h(px(36.))
-            .px_2()
-            .gap_2()
+            .flex_shrink_0()
+            .h(px(ROW))
+            .px_3()
+            .gap_3()
             .text_sm()
             .rounded(cx.theme().radius)
             .cursor_pointer()
@@ -688,6 +770,7 @@ impl Workspace {
                         .ghost()
                         .xsmall()
                         .label(to_user::PUT_AWAY)
+                        .text_color(muted)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.put_away(&seen, cx)
@@ -721,6 +804,7 @@ impl Workspace {
                     .ghost()
                     .xsmall()
                     .label(to_user::STOP_WATCHING)
+                    .text_color(muted)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.stop_watching(&id, cx)
@@ -744,9 +828,10 @@ impl Workspace {
         let alarm = alarm.clone();
         h_flex()
             .w_full()
-            .h(px(36.))
-            .px_2()
-            .gap_2()
+            .flex_shrink_0()
+            .h(px(ROW))
+            .px_3()
+            .gap_3()
             .text_sm()
             .child(dot(color))
             .child(whole_name(("alarm-name", ix), name.clone(), name, 0.).flex_1())

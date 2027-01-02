@@ -2099,3 +2099,43 @@ fn the_second_agent_and_its_task_are_one_click_each(cx: &mut TestAppContext) {
     assert_eq!(click("way-Alone"), (1, Way::Alone));
     assert_eq!(click("way-Checked"), (2, Way::Checked));
 }
+
+#[gpui_kit::test]
+fn the_summary_shows_one_list_and_stays_on_it(cx: &mut TestAppContext) {
+    use ui::desk::Group;
+    let (_world, workspace, cx) = open(cx, ANSWERS, &[Provider::Chatgpt]);
+    let shown = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        workspace.read_with(cx, |w, _| w.shown_group())
+    };
+    assert_eq!(shown(cx), None);
+    let run = |cx: &mut VisualTestContext, text: &str| {
+        workspace.update_in(cx, |w, window, cx| {
+            assert!(w.send(text.into(), vec![Provider::Chatgpt], cx));
+            w.select(None, window, cx);
+        });
+        settle(&workspace, cx);
+    };
+    run(cx, "bir");
+    assert_eq!(shown(cx), Some(Group::Waiting), "okunmamış öne gelir");
+    let id = workspace.read_with(cx, |w, _| w.jobs()[0].id.clone());
+    workspace.update_in(cx, |w, window, cx| {
+        w.select(Some(id), window, cx);
+        w.select(None, window, cx);
+    });
+    assert_eq!(shown(cx), Some(Group::Recent));
+    workspace.update_in(cx, |w, window, cx| {
+        assert!(w.send("iki".into(), vec![Provider::Chatgpt], cx));
+        w.select(None, window, cx);
+    });
+    cx.run_until_parked();
+    let tab = cx.debug_bounds("group-Recent").unwrap().center();
+    cx.simulate_click(tab, Modifiers::none());
+    settle(&workspace, cx);
+    assert!(cx.debug_bounds("group-Waiting").is_some());
+    assert_eq!(
+        shown(cx),
+        Some(Group::Recent),
+        "liste kendiliğinden değişmez"
+    );
+}
