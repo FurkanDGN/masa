@@ -72,6 +72,7 @@ Ajanlar akış, grafik, karşılaştırma ve zaman çizelgesi çizebilir. Çizim
 - Sohbetler klasörüne göre projelere ayrılır, projeler alanlara.
 - Sabitleme, taşıma ve yeniden adlandırma satırdaki **⋯** menüsündedir.
 - Silinenler çöp kutusunda 30 gün saklanır.
+- **Ara** (⌘F) başlıklarda ve mesajlarda arar.
 - **Son sohbetler** sağ üsttedir.
 - Kısayolların listesi için ⌘ tuşuna iki kez bas.
 

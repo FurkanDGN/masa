@@ -27,7 +27,7 @@ impl Listing<'_> {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Row {
     Pins,
-    Line,
+    Projects,
     Project(String),
     Job(String),
     Rest(String, usize),
@@ -37,7 +37,7 @@ pub(super) enum Row {
 
 impl Row {
     fn is_usable(&self) -> bool {
-        !matches!(self, Row::Pins | Row::Line)
+        !matches!(self, Row::Pins | Row::Projects)
     }
 }
 
@@ -98,20 +98,13 @@ impl Workspace {
         }
     }
 
-    pub(super) fn is_filtered(&self, cx: &App) -> bool {
-        self.show_trash || !self.search.read(cx).value().trim().is_empty()
-    }
-
-    pub(super) fn rows(&self, open: bool, cx: &App) -> Vec<Row> {
-        let query = self.search.read(cx).value();
-        let filtered = open && self.is_filtered(cx);
-        let query = if filtered { query.as_ref() } else { "" };
-        let order = view::rail_order(&self.jobs, query, filtered && self.show_trash);
+    pub(super) fn rows(&self, open: bool) -> Vec<Row> {
         let row = |job: &Job| Row::Job(job.id.clone());
         if !open {
             return Vec::new();
         }
-        if filtered {
+        if self.show_trash {
+            let order = view::rail_order(&self.jobs, "", true);
             return order.into_iter().map(row).collect();
         }
         let listing = self.listing();
@@ -120,7 +113,7 @@ impl Workspace {
         if !empty {
             rows.push(Row::Pins);
             rows.extend(listing.pinned.into_iter().map(row));
-            rows.push(Row::Line);
+            rows.push(Row::Projects);
         }
         for (project, jobs) in listing.projects {
             empty &= jobs.is_empty();
@@ -227,7 +220,7 @@ impl Workspace {
     pub(super) fn show_area(&mut self, area: usize, cx: &mut Context<Self>) {
         if area != self.shelf.area && area < self.shelf.areas.len() {
             self.shelf.area = area;
-            self.cursor = self.rows(true, cx).into_iter().find(Row::is_usable);
+            self.cursor = self.rows(true).into_iter().find(Row::is_usable);
             self.save_shelf(cx);
         }
     }
@@ -264,7 +257,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn rest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn rest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.page_is_open() || self.question().is_some() {
             self.desk_focus.focus(window, cx);
         } else {
@@ -274,7 +267,7 @@ impl Workspace {
     }
 
     pub(super) fn move_cursor(&mut self, by: isize, cx: &mut Context<Self>) {
-        let mut rows = self.rows(true, cx);
+        let mut rows = self.rows(true);
         rows.retain(Row::is_usable);
         let at = rows.iter().position(|r| Some(r) == self.cursor.as_ref());
         let last = rows.len().saturating_sub(1);
@@ -283,10 +276,7 @@ impl Workspace {
     }
 
     fn put_cursor(&mut self, row: Option<Row>, cx: &mut Context<Self>) {
-        let ix = self
-            .rows(true, cx)
-            .iter()
-            .position(|r| Some(r) == row.as_ref());
+        let ix = self.rows(true).iter().position(|r| Some(r) == row.as_ref());
         if let Some(ix) = ix {
             self.rail_scroll.scroll_to_item(ix, ScrollStrategy::Center);
         }
@@ -317,7 +307,7 @@ impl Workspace {
             Some(Row::Project(id)) if self.shelf.project(&id).is_some_and(|p| p.open) => {
                 self.toggle_project(&id, cx)
             }
-            Some(Row::Job(id)) if !self.is_filtered(cx) => {
+            Some(Row::Job(id)) if !self.show_trash => {
                 let project = self.project_of(&id).map(Row::Project);
                 self.put_cursor(project, cx)
             }
@@ -334,7 +324,7 @@ impl Workspace {
 
     pub(super) fn show_rest(&mut self, id: String, all: bool, cx: &mut Context<Self>) {
         let at = self
-            .rows(true, cx)
+            .rows(true)
             .iter()
             .position(|row| Some(row) == self.cursor.as_ref());
         match all {
@@ -342,7 +332,7 @@ impl Workspace {
             false => self.whole.remove(&id),
         };
         if let Some(at) = at.filter(|_| matches!(self.cursor, Some(Row::Rest(..)))) {
-            let rows = self.rows(true, cx);
+            let rows = self.rows(true);
             self.put_cursor(rows.get(at.min(rows.len() - 1)).cloned(), cx);
         }
         cx.notify();
@@ -351,15 +341,10 @@ impl Workspace {
     pub(super) fn activate(&mut self, row: Row, window: &mut Window, cx: &mut Context<Self>) {
         match row {
             Row::Project(id) => self.toggle_project(&id, cx),
-            Row::Job(id) => {
-                if self.searching {
-                    self.leave_search(window, cx);
-                }
-                self.select(Some(id), window, cx)
-            }
+            Row::Job(id) => self.select(Some(id), window, cx),
             Row::Rest(id, left_out) => self.show_rest(id, left_out > 0, cx),
             Row::NewProject => self.new_project(window, cx),
-            Row::Pins | Row::Line => {}
+            Row::Pins | Row::Projects => {}
             Row::DropArea => {
                 let id = self.shelf.current().id.clone();
                 self.shelf.remove_area(&id);
@@ -385,7 +370,7 @@ impl Workspace {
     }
 
     pub(super) fn drop_held(&mut self, cx: &mut Context<Self>) {
-        if self.is_filtered(cx) {
+        if self.show_trash {
             return;
         }
         let Some(held) = self.held.take() else {
@@ -468,7 +453,7 @@ impl Workspace {
     }
 
     pub(super) fn move_row(&mut self, by: isize, cx: &mut Context<Self>) {
-        if self.is_filtered(cx) {
+        if self.show_trash {
             return;
         }
         let near = |list: &[String], id: &str| {
