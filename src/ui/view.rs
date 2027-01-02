@@ -2739,12 +2739,8 @@ impl Workspace {
     }
 
     /// Opens above the agent's button while the pointer is on either.
-    fn model_list(
-        &self,
-        provider: Provider,
-        ix: usize,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn model_list(&self, provider: Provider, cx: &mut Context<Self>) -> impl IntoElement {
+        let ix = Provider::ALL.iter().take_while(|p| **p != provider).count();
         let muted = cx.theme().muted_foreground;
         let chosen = self.settings.model(provider);
         let note = match self.models.get(&provider) {
@@ -2851,7 +2847,7 @@ impl Workspace {
                 row = row.child(div().text_color(muted).child(sign));
             }
             let role = (on && several).then(|| to_user::role(ix == 0, check));
-            row = row.child(self.agent_chip(provider, ix, role, cx));
+            row = row.child(self.agent_chip(provider, role, cx));
         }
         if chosen.len() == Provider::ALL.len() {
             row = row.child(self.swap_button(cx));
@@ -2866,7 +2862,6 @@ impl Workspace {
     fn agent_chip(
         &self,
         provider: Provider,
-        ix: usize,
         role: Option<&'static str>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -2923,7 +2918,7 @@ impl Workspace {
             )
             .child(chip)
             .when(self.choosing == Some(provider), |this| {
-                this.child(self.model_list(provider, ix, cx))
+                this.child(self.model_list(provider, cx))
             })
     }
 
