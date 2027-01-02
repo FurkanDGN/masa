@@ -361,9 +361,7 @@ pub fn days(count: u64) -> String {
     format!("{count} gün kaldı")
 }
 
-pub fn from_your_notes(files: &str) -> String {
-    format!("Notlarından eklendi: {files}")
-}
+pub const FROM_YOUR_NOTES: &str = "Notlarından eklendi:";
 
 pub const HANDED_OVER: &str = "devredildi";
 
@@ -415,14 +413,13 @@ pub fn way(way: Way) -> &'static str {
     }
 }
 
-pub fn who_answers(targets: &[Provider], way: Way) -> String {
-    let first = targets.first().map_or(PICK_WHO, |p| p.name());
+pub fn others_do(targets: &[Provider], way: Way) -> Option<String> {
     match (way, targets) {
-        (Way::Checked, [_, second]) => format!("{first} · {} kontrol eder", second.name()),
-        (Way::Checked, _) => format!("{first} · {} ajan kontrol eder", targets.len() - 1),
-        (Way::Apart, [_, second]) => format!("{first} ve {}", second.name()),
-        (Way::Apart, _) => format!("{} ajan cevaplar", targets.len()),
-        (Way::Alone, _) => first.into(),
+        (Way::Checked, [_, second]) => Some(format!("{} kontrol eder", second.name())),
+        (Way::Checked, _) => Some(format!("{} ajan kontrol eder", targets.len() - 1)),
+        (Way::Apart, [_, second]) => Some(format!("+ {}", second.name())),
+        (Way::Apart, _) => Some(format!("+ {} ajan", targets.len() - 1)),
+        (Way::Alone, _) => None,
     }
 }
 
@@ -667,7 +664,7 @@ pub fn not_attached(error: &impl Display) -> String {
     format!("Dosya eklenemedi: {error}")
 }
 
-pub const WHO_ANSWERS: &str = "Cevaplayan";
+pub const NO_ONE: &str = "Yok";
 pub const SECOND_AGENT: &str = "İkinci ajan";
 pub const LIMITS: &str = "Limitler";
 pub const LIMITS_KEY: &str = "Kullanım limitleri  ⇧⌘L";

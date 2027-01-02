@@ -36,9 +36,18 @@ fn bolt() -> Icon {
 
 impl Workspace {
     fn engine_provider(&self) -> Option<Provider> {
-        let targets = &self.settings.targets;
-        let chosen = self.engine_of.filter(|p| targets.contains(p));
-        chosen.or(targets.first().copied())
+        self.other_agent()
+            .or(self.settings.targets.first().copied())
+    }
+
+    /// The second agent whose engine is being chosen.
+    fn other_agent(&self) -> Option<Provider> {
+        let mut others = self.settings.targets.iter().skip(1).copied();
+        others.find(|p| self.engine_of == Some(*p))
+    }
+
+    fn others_do(&self) -> Option<String> {
+        to_user::others_do(&self.settings.targets, self.settings.way())
     }
 
     fn short_model(&self, provider: Provider) -> String {
@@ -76,12 +85,21 @@ impl Workspace {
         self.set_effort(provider, level, cx);
     }
 
-    pub(super) fn engine_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// Short while an agent works, so that the buttons of that time fit in the row.
+    pub(super) fn engine_button(
+        &self,
+        short: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let muted = cx.theme().muted_foreground;
         let open = self.menu() == Some(Menu::Engine);
-        let writer = self.settings.targets.first().copied();
+        let targets = &self.settings.targets;
+        let writer = targets.first().copied();
         let engine = writer.map(|writer| self.engine(writer)).unwrap_or_default();
+        let name = writer.map_or(to_user::PICK_WHO, |writer| writer.name());
         let model = writer.map(|writer| self.short_model(writer));
+        let others = self.others_do().filter(|_| !short);
+        let full = targets.iter().filter_map(|p| self.highest_limit(*p)).max();
         let button = Button::new("engine")
             .ghost()
             .small()
@@ -90,13 +108,24 @@ impl Workspace {
             .child(
                 h_flex()
                     .gap_1()
+                    .children(targets.iter().map(|p| dot(provider_color(*p))))
+                    .child(div().pl_0p5().child(name))
                     .when(engine.fast.is_some(), |this| this.child(bolt().xsmall()))
                     .children(model.map(|model| div().max_w(px(150.)).truncate().child(model)))
                     .child(
                         div()
                             .text_color(muted)
                             .child(to_user::effort(&engine.effort)),
-                    ),
+                    )
+                    .children(others.map(|others| {
+                        let others = div().child(format!("· {others}"));
+                        others.text_color(muted)
+                    }))
+                    .children(full.map(|used| {
+                        let used = div().child(format!("%{used}"));
+                        used.text_color(cx.theme().danger)
+                    }))
+                    .child(Icon::new(IconName::ChevronDown).xsmall()),
             )
             .on_click(cx.listener(|this, _, _, cx| {
                 match this.menu == Some(Menu::Engine) && this.menu_held {
@@ -129,11 +158,17 @@ impl Workspace {
             let page = match self.engine_page {
                 EnginePage::Effort => self.effort_page(provider, cx).into_any_element(),
                 EnginePage::Models => self.models_page(provider, false, cx).into_any_element(),
+                EnginePage::Others => self.others_page(cx).into_any_element(),
                 EnginePage::OldModels => self.models_page(provider, true, cx).into_any_element(),
             };
+            let effort = self.engine_page == EnginePage::Effort;
+            let writers = effort && self.other_agent().is_none();
+            let back = self.other_agent().filter(|_| effort);
             v_flex()
-                .children(self.engine_tabs(provider, cx))
+                .children(back.map(|other| self.back_row(other.name(), EnginePage::Others, cx)))
+                .when(writers, |this| this.child(self.engine_tabs(cx)))
                 .child(page)
+                .when(writers, |this| this.child(self.more_rows(cx)))
         });
         let menu = div()
             .id("engine-menu")
@@ -167,37 +202,175 @@ impl Workspace {
         deferred(menu)
     }
 
-    fn engine_tabs(
+    fn engine_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let now = self.settings.targets.first().copied();
+        let tabs = Provider::ALL.map(|provider| {
+            h_flex()
+                .id(provider.name())
+                .debug_selector(move || format!("agent-{}", provider.name()))
+                .role(Role::Tab)
+                .aria_label(provider.name())
+                .flex_1()
+                .justify_center()
+                .gap_1p5()
+                .py_1()
+                .rounded(cx.theme().radius)
+                .cursor_pointer()
+                .when(Some(provider) == now, |this| this.bg(cx.theme().secondary))
+                .hover(|this| this.bg(cx.theme().foreground.opacity(0.08)))
+                .child(dot(provider_color(provider)))
+                .child(provider.name())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.slid_from = None;
+                    this.set_worker(provider, cx);
+                }))
+        });
+        h_flex().px_1p5().pt_1p5().gap_1().children(tabs)
+    }
+
+    fn back_row(
         &self,
-        now: Provider,
+        title: &'static str,
+        to: EnginePage,
         cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement + use<>> {
-        let targets = self.settings.targets.clone();
-        let tabs = (targets.len() > 1).then(|| {
-            targets.into_iter().map(|provider| {
+    ) -> impl IntoElement + use<> {
+        let row = view::menu_row("back", to_user::BACK, cx)
+            .text_color(cx.theme().muted_foreground)
+            .child(Icon::new(IconName::ChevronLeft).small())
+            .child(title)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if to == EnginePage::Others {
+                    this.engine_of = None;
+                }
+                this.open_engine_page(to, cx)
+            }));
+        div().px_1p5().pt_1p5().child(row)
+    }
+
+    fn more_rows(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let muted = cx.theme().muted_foreground;
+        let others = self.others_do().unwrap_or(to_user::NO_ONE.into());
+        let full = self.settings.targets.iter();
+        let full = full.filter_map(|p| self.highest_limit(*p)).max();
+        let row = |id: &'static str, title: &'static str, cx: &App| {
+            view::menu_row(id, title, cx).child(div().flex_1().child(title))
+        };
+        let second = row("second", to_user::SECOND_AGENT, cx)
+            .debug_selector(|| "second".into())
+            .child(div().text_color(muted).child(others))
+            .child(Icon::new(IconName::ChevronRight).xsmall())
+            .on_click(cx.listener(|this, _, _, cx| this.open_engine_page(EnginePage::Others, cx)));
+        let limits = row("limits", to_user::LIMITS, cx)
+            .children(full.map(|used| {
+                let used = div().child(format!("%{used}"));
+                used.text_color(cx.theme().danger)
+            }))
+            .child(Icon::new(IconName::ChevronRight).xsmall())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.close_menu();
+                this.toggle_limits(cx)
+            }));
+        v_flex()
+            .p_1p5()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .child(second)
+            .child(limits)
+    }
+
+    fn others_page(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let writer = self.settings.targets.first().copied();
+        let others = Provider::ALL.into_iter().filter(|p| Some(*p) != writer);
+        let others: Vec<_> = others.map(|p| self.other_row(p, cx)).collect();
+        v_flex()
+            .child(self.back_row(to_user::SECOND_AGENT, EnginePage::Effort, cx))
+            .child(v_flex().px_1p5().children(others))
+            .child(div().p_2().child(self.ways(cx)))
+    }
+
+    fn other_row(&self, provider: Provider, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let muted = cx.theme().muted_foreground;
+        let color = provider_color(provider);
+        let on = self.settings.targets.contains(&provider);
+        let engine = on.then(|| {
+            let level = self.engine(provider).effort;
+            h_flex()
+                .id("engine")
+                .role(Role::Button)
+                .aria_label(to_user::NO_MODEL)
+                .h_full()
+                .px_1()
+                .gap_0p5()
+                .rounded(cx.theme().radius)
+                .text_color(muted)
+                .hover(|this| {
+                    this.bg(cx.theme().foreground.opacity(0.1))
+                        .text_color(cx.theme().foreground)
+                })
+                .child(to_user::with_effort(&self.short_model(provider), &level))
+                .child(Icon::new(IconName::ChevronRight).xsmall())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.engine_of = Some(provider);
+                    this.open_engine_page(EnginePage::Effort, cx);
+                }))
+        });
+        let id = SharedString::from(format!("second-{}", provider.name()));
+        view::menu_row(id, provider.name(), cx)
+            .debug_selector(move || format!("second-{}", provider.name()))
+            .pr_1()
+            .child(
                 h_flex()
-                    .id(provider.name())
-                    .debug_selector(move || format!("engine-{}", provider.name()))
-                    .role(Role::Tab)
-                    .aria_label(provider.name())
-                    .flex_1()
+                    .size(px(16.))
                     .justify_center()
-                    .gap_1p5()
-                    .py_1()
-                    .rounded(cx.theme().radius)
-                    .cursor_pointer()
-                    .when(provider == now, |this| this.bg(cx.theme().secondary))
-                    .hover(|this| this.bg(cx.theme().foreground.opacity(0.08)))
-                    .child(dot(provider_color(provider)))
-                    .child(provider.name())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.engine_of = Some(provider);
-                        this.open_engine_page(EnginePage::Effort, cx);
-                    }))
-            })
-        })?;
-        let tabs: Vec<_> = tabs.collect();
-        Some(h_flex().px_1p5().pt_1p5().gap_1().children(tabs))
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(if on { color } else { muted })
+                    .when(on, |this| {
+                        this.bg(color).child(
+                            Icon::new(IconName::Check)
+                                .xsmall()
+                                .text_color(gpui_kit::white()),
+                        )
+                    }),
+            )
+            .child(div().flex_1().child(provider.name()))
+            .children(engine)
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_second(provider, cx)))
+    }
+
+    /// Visible even without a second agent, so that nothing moves when one is added.
+    fn ways(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let muted = cx.theme().muted_foreground;
+        let now = self.settings.way();
+        let ways = [Way::Checked, Way::Apart].map(|way| {
+            let label = to_user::way(way);
+            div()
+                .id(label)
+                .role(Role::Button)
+                .aria_label(label)
+                .flex_1()
+                .text_center()
+                .py_0p5()
+                .rounded(cx.theme().radius)
+                .text_xs()
+                .map(|this| match way == now {
+                    true => this.bg(cx.theme().background),
+                    false => this.text_color(muted),
+                })
+                .child(label)
+                .when(now != Way::Alone, |this| {
+                    this.cursor_pointer()
+                        .hover(|this| this.text_color(cx.theme().foreground))
+                        .on_click(cx.listener(move |this, _, _, cx| this.choose_way(way, cx)))
+                })
+        });
+        h_flex()
+            .p_0p5()
+            .rounded(cx.theme().radius)
+            .bg(cx.theme().secondary)
+            .when(now == Way::Alone, |this| this.opacity(0.4))
+            .children(ways)
     }
 
     fn effort_page(&self, provider: Provider, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -399,7 +572,6 @@ impl Workspace {
         old: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let muted = cx.theme().muted_foreground;
         let chosen = self.settings.model(provider);
         let models = self.models.get(&provider).and_then(|m| m.as_ref().ok());
         let models = models.map(Vec::as_slice).unwrap_or_default();
@@ -431,15 +603,9 @@ impl Workspace {
             true => (to_user::OLD_MODELS, EnginePage::Models),
             false => (to_user::NO_MODEL, EnginePage::Effort),
         };
-        v_flex()
+        let rows = v_flex()
             .p_1p5()
-            .child(
-                view::menu_row("back", to_user::BACK, cx)
-                    .text_color(muted)
-                    .child(Icon::new(IconName::ChevronLeft).small())
-                    .child(title)
-                    .on_click(cx.listener(move |this, _, _, cx| this.open_engine_page(back, cx))),
-            )
+            .pt_0()
             .child(
                 v_flex()
                     .id(SharedString::from(format!(
@@ -460,6 +626,7 @@ impl Workspace {
                                 this.open_engine_page(EnginePage::OldModels, cx)
                             })),
                     )
-            })
+            });
+        v_flex().child(self.back_row(title, back, cx)).child(rows)
     }
 }

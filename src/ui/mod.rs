@@ -9,7 +9,6 @@ mod search;
 mod settings;
 mod show;
 mod view;
-mod who;
 
 use crate::texts::{to_model, to_user};
 use crate::{
@@ -26,8 +25,8 @@ use crate::{
     login,
     mascot::{self, Mood},
     model::{
-        Answer, AnswerStatus, Drawing, Engine, Job, Provider, Session, Step, Tool, Turn, Waiting,
-        now_millis, title_from,
+        Answer, AnswerStatus, Drawing, Engine, Job, Note, Provider, Session, Step, Tool, Turn,
+        Waiting, now_millis, title_from,
     },
     models::{self, Model},
     permits::{self, Permit, Permits, Refused},
@@ -295,7 +294,6 @@ impl Drop for StopOnDrop {
 pub enum Menu {
     Folders,
     Files,
-    Agents,
     Engine,
 }
 
@@ -305,6 +303,7 @@ pub enum EnginePage {
     Effort,
     Models,
     OldModels,
+    Others,
 }
 
 type Listed = (PathBuf, Option<Vec<PathBuf>>);
@@ -352,6 +351,7 @@ pub struct Workspace {
     jobs: Vec<Job>,
     selected: Option<String>,
     whole_prompt: bool,
+    shown_note: Option<(Note, Entity<TextViewState>)>,
     escaped: Option<Instant>,
     composer: Entity<TextareaState>,
     limits: HashMap<Provider, Result<Vec<Limit>, String>>,
@@ -627,6 +627,7 @@ impl Workspace {
             row_is_dragged: false,
             stage: None,
             whole_prompt: false,
+            shown_note: None,
             escaped: None,
             stage_focus: cx.focus_handle(),
             desk_focus: cx.focus_handle(),
@@ -1096,8 +1097,6 @@ impl Workspace {
                 (self.engine_page, self.engine_of) = (EnginePage::Effort, None);
                 self.slid_from = None;
                 self.read_models(cx);
-            }
-            Menu::Agents => {
                 self.read_limits(LIMITS_FRESH, cx);
             }
         }
@@ -1584,7 +1583,7 @@ impl Workspace {
         self.held = None;
         self.new_in = None;
         self.stage = None;
-        self.whole_prompt = false;
+        (self.whole_prompt, self.shown_note) = (false, None);
         if let Some(stub) = id
             .as_deref()
             .and_then(|id| self.job(id))

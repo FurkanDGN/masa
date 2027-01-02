@@ -1615,8 +1615,82 @@ impl Workspace {
         )
     }
 
+    fn notes_used(&self, turn: &Turn, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        if turn.notes.is_empty() {
+            return None;
+        }
+        let muted = cx.theme().muted_foreground;
+        let shown = self.shown_note.as_ref();
+        let names = turn.notes.iter().enumerate().map(|(ix, note)| {
+            let path = std::path::Path::new(&note.source);
+            let name = path.file_stem().unwrap_or(path.as_os_str());
+            let open = shown.is_some_and(|(shown, _)| shown == note);
+            let note = note.clone();
+            let button = Button::new(("note-used", ix))
+                .ghost()
+                .xsmall()
+                .label(name.to_string_lossy().into_owned())
+                .icon(match open {
+                    true => IconName::ChevronDown,
+                    false => IconName::ChevronRight,
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.shown_note = (!open).then(|| {
+                        let text = cx.new(|cx| TextViewState::markdown(&note.text, cx));
+                        (note.clone(), text)
+                    });
+                    cx.notify();
+                }));
+            div()
+                .debug_selector(move || format!("note-used-{ix}"))
+                .child(button)
+        });
+        let names: Vec<_> = names.collect();
+        let note = shown.filter(|(note, _)| turn.notes.contains(note));
+        let file =
+            note.and_then(|(note, _)| Some(self.settings.vault.as_ref()?.join(&note.source)));
+        let file = file.filter(|file| file.is_file()).map(|file| {
+            let open = Button::new("open-note").ghost().xsmall();
+            open.label(to_user::OPEN_FILE)
+                .on_click(cx.listener(move |this, _, _, _| {
+                    this.backend.runtime.spawn(link::open(file.clone()));
+                }))
+        });
+        let text = note.map(|(_, text)| {
+            v_flex()
+                .p_3()
+                .gap_2()
+                .rounded(cx.theme().radius)
+                .border_1()
+                .border_color(cx.theme().border)
+                .text_sm()
+                .child(
+                    div()
+                        .id("note-text")
+                        .debug_selector(|| "note-text".into())
+                        .max_h(px(260.))
+                        .overflow_y_scroll()
+                        .child(TextView::new(text).selectable(true)),
+                )
+                .child(h_flex().children(file))
+        });
+        Some(
+            v_flex()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(to_user::FROM_YOUR_NOTES)
+                        .children(names),
+                )
+                .children(text),
+        )
+    }
+
     fn prompt(&self, turn: &Turn, cx: &mut Context<Self>) -> impl IntoElement {
-        let sources: Vec<_> = turn.notes.iter().map(|n| n.source.clone()).collect();
         let heading = turn.heading();
         let (whole, files) = attach::split(&turn.prompt);
         let hidden = heading != whole;
@@ -1655,14 +1729,7 @@ impl Workspace {
                 }))))
             })
             .children(attachments("question", &files, cx))
-            .when(!sources.is_empty(), |this| {
-                this.child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(to_user::from_your_notes(&sources.join(", "))),
-                )
-            })
+            .children(self.notes_used(turn, cx))
     }
 
     fn steps_view(
@@ -2837,7 +2904,7 @@ impl Workspace {
             .id(match menu {
                 Menu::Folders => "folder-place",
                 Menu::Files => "attach-place",
-                Menu::Agents | Menu::Engine => "agents-place",
+                Menu::Engine => "agents-place",
             })
             .relative()
             .on_hover(
@@ -2859,13 +2926,13 @@ impl Workspace {
                 let names = folders.map(|folder| folder_name(folder));
                 (names.collect(), self.file_tab)
             }
-            Menu::Agents | Menu::Engine => (vec![], 0),
+            Menu::Engine => (vec![], 0),
         };
         let chosen = chosen.min(names.len().saturating_sub(1));
         let (rows, note) = match menu {
             Menu::Folders => self.folder_rows(chosen, cx),
             Menu::Files => self.file_rows(chosen, cx),
-            Menu::Agents | Menu::Engine => (vec![], None),
+            Menu::Engine => (vec![], None),
         };
         let tabs = names.into_iter().enumerate().map(|(ix, name)| {
             div()
@@ -2889,7 +2956,7 @@ impl Workspace {
                     match menu {
                         Menu::Folders => this.folder_tab = ix,
                         Menu::Files => this.file_tab = ix,
-                        Menu::Agents | Menu::Engine => {}
+                        Menu::Engine => {}
                     }
                     cx.notify();
                 }))
@@ -2915,12 +2982,12 @@ impl Workspace {
                         cx.listener(|this, _, window, cx| this.change_file_folders(window, cx)),
                     ),
             ],
-            Menu::Agents | Menu::Engine => vec![],
+            Menu::Engine => vec![],
         };
         let (list_id, motion) = match menu {
             Menu::Folders => ("folder-rows", "folder-menu"),
             Menu::Files => ("file-rows", "file-menu"),
-            Menu::Agents | Menu::Engine => ("agent-rows", "agent-menu"),
+            Menu::Engine => ("agent-rows", "agent-menu"),
         };
         let list = v_flex()
             .id("menu")
@@ -3303,8 +3370,7 @@ impl Workspace {
                                         )
                                     })
                                     .when(busy, |this| this.child(stop))
-                                    .child(self.agents_button(busy, cx))
-                                    .child(self.engine_button(cx))
+                                    .child(self.engine_button(busy, cx))
                                     .child(
                                         div()
                                             .debug_selector(|| "send".into())
@@ -3312,10 +3378,7 @@ impl Workspace {
                                             .w(px(112.))
                                             .child(send),
                                     ),
-                            )
-                            .when(self.menu() == Some(Menu::Agents), |this| {
-                                this.child(self.agents_menu(cx))
-                            }),
+                            ),
                     ),
             )
     }
