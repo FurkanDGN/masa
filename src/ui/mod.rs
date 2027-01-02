@@ -562,7 +562,7 @@ impl Workspace {
         let mut follow = Follow::load(backend.store.root());
         follow.drop_stale(&jobs);
         let permits = Permits::load(backend.store.root());
-        let new_folder = settings.folder.clone().filter(|f| f.is_dir());
+        let new_folder = shelf.new_folder(&jobs);
         Self {
             recents: recents::Recents::load(&backend.store),
             backend,
@@ -987,9 +987,32 @@ impl Workspace {
         }
     }
 
+    /// Puts a job that is not started yet into the folder of the shown area.
+    fn start_in_area(&mut self) {
+        if self.selected.is_none() && self.new_in.is_none() {
+            self.new_folder = self.shelf.new_folder(&self.jobs);
+        }
+    }
+
+    pub fn show_folders_of(&mut self, area: usize, cx: &mut Context<Self>) {
+        self.folder_tab = area;
+        if self.selected.is_none() {
+            self.new_in = None;
+            self.show_area(area, cx);
+            self.start_in_area();
+        }
+        cx.notify();
+    }
+
+    pub fn set_area_folder(&mut self, id: &str, folder: Option<PathBuf>, cx: &mut Context<Self>) {
+        if let Some(area) = self.shelf.area_mut(id) {
+            area.folder = folder;
+            self.save_shelf(cx);
+            self.start_in_area();
+        }
+    }
+
     pub fn set_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
-        self.settings.folder = Some(folder.clone());
-        self.save_settings(cx);
         match self.selected.clone() {
             Some(id) => {
                 if let Some(job) = self
@@ -1159,7 +1182,7 @@ impl Workspace {
         let current = self.folder();
         let mut areas = self.folder_choices.iter();
         let here = areas.position(|(_, folders)| folders.iter().any(|f| Some(f) == current));
-        self.folder_tab = here.unwrap_or(self.folder_tab);
+        self.folder_tab = here.unwrap_or(self.shelf.area);
     }
 
     fn read_recent_files(&mut self, cx: &mut Context<Self>) {
@@ -1630,6 +1653,9 @@ impl Workspace {
             self.has_looked(id);
         }
         self.selected = id;
+        if self.new_draft.is_empty() {
+            self.start_in_area();
+        }
         (self.settings_page, self.notes_page) = (None, None);
         self.show_latest();
         self.mark_seen(cx);
@@ -3196,7 +3222,7 @@ impl Workspace {
         self.select(selected, window, cx);
     }
 
-    fn change_file_folders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn change_folders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_settings(window, cx);
         if let Some((page, _)) = &self.settings_page {
             page.update(cx, |page, cx| page.show_window_tab(cx));
@@ -3208,7 +3234,7 @@ impl Workspace {
         self.read_models(cx);
         let page = cx.new(|cx| {
             SettingsPage::new(
-                self.settings.clone(),
+                (self.settings.clone(), self.shelf.areas.clone()),
                 &self.backend.agents,
                 (self.backend.installed_vault.clone(), self.installing_vault),
                 self.permits.clone(),
@@ -3241,6 +3267,9 @@ impl Workspace {
                 SettingsEvent::FileFolders(folders) => {
                     this.settings.file_folders = folders.clone();
                     this.save_settings(cx);
+                }
+                SettingsEvent::AreaFolder(id, folder) => {
+                    this.set_area_folder(id, folder.clone(), cx);
                 }
                 SettingsEvent::GoOnAtReset(on) => {
                     this.settings.go_on_at_reset = *on;

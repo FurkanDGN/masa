@@ -221,6 +221,9 @@ impl Workspace {
         if area != self.shelf.area && area < self.shelf.areas.len() {
             self.shelf.area = area;
             self.cursor = self.rows(true).into_iter().find(Row::is_usable);
+            if self.new_draft.is_empty() && self.composer.read(cx).value().is_empty() {
+                self.start_in_area();
+            }
             self.save_shelf(cx);
         }
     }

@@ -3085,7 +3085,7 @@ impl Workspace {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     match menu {
-                        Menu::Folders => this.folder_tab = ix,
+                        Menu::Folders => this.show_folders_of(ix, cx),
                         Menu::Files => this.file_tab = ix,
                         Menu::Engine => {}
                     }
@@ -3099,6 +3099,10 @@ impl Workspace {
                     .child(Icon::new(IconName::FolderOpen).small())
                     .child(to_user::OTHER_FOLDER)
                     .on_click(cx.listener(|this, _, _, cx| this.pick_folder(cx))),
+                menu_row("area-folders", to_user::AREA_FOLDERS, cx)
+                    .child(Icon::new(IconName::Settings).small())
+                    .child(to_user::AREA_FOLDERS)
+                    .on_click(cx.listener(|this, _, window, cx| this.change_folders(window, cx))),
             ],
             Menu::Files => vec![
                 menu_row("other-file", to_user::OTHER_FILE, cx)
@@ -3109,9 +3113,7 @@ impl Workspace {
                 menu_row("change-folders", to_user::CHANGE_FOLDERS, cx)
                     .child(Icon::new(IconName::Settings).small())
                     .child(to_user::CHANGE_FOLDERS)
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.change_file_folders(window, cx)),
-                    ),
+                    .on_click(cx.listener(|this, _, window, cx| this.change_folders(window, cx))),
             ],
             Menu::Engine => vec![],
         };
@@ -3175,6 +3177,7 @@ impl Workspace {
     ) -> (Vec<Stateful<Div>>, Option<&'static str>) {
         let muted = cx.theme().muted_foreground;
         let current = self.folder();
+        let usual = self.shelf.areas.get(area).and_then(|a| a.folder.as_ref());
         let folders = self.folder_choices().get(area);
         let folders = folders.map_or(&[][..], |(_, folders)| folders);
         let rows = folders.iter().enumerate().map(|(ix, folder)| {
@@ -3195,6 +3198,10 @@ impl Workspace {
                         .child(parent)
                 }))
                 .child(div().flex_1())
+                .when(usual == Some(folder), |this| {
+                    let mark = div().flex_shrink_0().text_xs().text_color(muted);
+                    this.child(mark.child(to_user::USUAL_FOLDER))
+                })
                 .when(on, |this| this.child(Icon::new(IconName::Check).small()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
