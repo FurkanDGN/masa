@@ -9,6 +9,7 @@ mod scroll;
 mod search;
 mod settings;
 mod show;
+mod team;
 mod view;
 
 use crate::texts::{to_model, to_user};
@@ -16,7 +17,7 @@ use crate::{
     agents::{self, Agents, Event, Request},
     alarm,
     alarm::Alarm,
-    approval::{self, Pending},
+    approval::{self, Arrived, Pending},
     attach, beyin, figure,
     find::{self, Found, Query},
     follow::{self, Follow, Offer},
@@ -141,6 +142,7 @@ const ISLAND_APART: Duration = Duration::from_secs(1);
 const MODELS_APART: u64 = 6 * 60 * 60 * 1000;
 const HOVER: Duration = Duration::from_millis(180);
 const WATCH: Duration = Duration::from_secs(3);
+const TEND: Duration = Duration::from_secs(1);
 /// Milliseconds.
 const LIMITS_FRESH: u64 = 30 * 1000;
 const LIMITS_APART: u64 = 5 * 60 * 1000;
@@ -449,6 +451,13 @@ pub struct Workspace {
     tapped: Option<Instant>,
     dragging: Option<CardDrag>,
     questions: Vec<Pending>,
+    away: Vec<team::Away>,
+    boards: team::Boards,
+    board_scroll: ScrollHandle,
+    crew: Option<team::Crew>,
+    prompt_shown: &'static str,
+    writes_to: Option<String>,
+    answers_post: Option<u64>,
     new_folder: Option<PathBuf>,
     new_in: Option<String>,
     new_draft: String,
@@ -500,7 +509,7 @@ impl Workspace {
             Shelf::default()
         });
         let before = shelf.clone();
-        let kept = jobs.iter().filter(|j| j.trashed_at.is_none());
+        let kept = jobs.iter().filter(|j| j.is_listed());
         kept.for_each(|job| shelf.settle(job));
         if shelf != before
             && let Err(error) = backend.store.save_shelf(&shelf)
@@ -660,6 +669,13 @@ impl Workspace {
             tapped: None,
             dragging: None,
             questions: Vec::new(),
+            away: Vec::new(),
+            boards: Default::default(),
+            board_scroll: ScrollHandle::new(),
+            crew: None,
+            prompt_shown: to_user::PROMPT,
+            writes_to: None,
+            answers_post: None,
             new_folder,
             new_in: None,
             new_draft: String::new(),
@@ -718,11 +734,12 @@ impl Workspace {
         let root = backend.store.root().to_path_buf();
         let listener = backend.runtime.spawn(approval::listen(root, tx));
         cx.spawn(async move |this, cx| {
-            while let Ok(pending) = rx.recv().await {
-                if this
-                    .update(cx, |this, cx| this.question_arrived(pending, cx))
-                    .is_err()
-                {
+            while let Ok(arrived) = rx.recv().await {
+                let told = this.update(cx, |this, cx| match arrived {
+                    Arrived::Question(pending) => this.question_arrived(pending, cx),
+                    Arrived::Errand(sent) => this.errand_arrived(sent, cx),
+                });
+                if told.is_err() {
                     listener.abort();
                     return;
                 }
@@ -831,15 +848,20 @@ impl Workspace {
         }
     }
 
-    fn question_arrived(&mut self, pending: Pending, cx: &mut Context<Self>) {
+    fn question_arrived(&mut self, mut pending: Pending, cx: &mut Context<Self>) {
         let ask_first = self.settings.ask_first;
         let allowed = self.permits.allows(&pending.question.permit);
+        let Some(job) = self.job(&pending.question.job).filter(|j| j.is_running()) else {
+            return;
+        };
+        if job.under.is_some() {
+            let question = &mut pending.question;
+            question.reason = to_user::asked_by(&job.title, &question.reason);
+            question.job = self.head_of(&question.job);
+        }
         let Some(job) = self.job_mut(&pending.question.job) else {
             return;
         };
-        if !job.is_running() {
-            return;
-        }
         if !ask_first || allowed {
             pending.reply.send(true).ok();
             return;
@@ -855,8 +877,13 @@ impl Workspace {
 
     pub fn question(&self) -> Option<&approval::Question> {
         let id = self.selected.as_ref()?;
-        let mut questions = self.questions.iter().map(|p| &p.question);
-        questions.find(|q| q.job == *id)
+        let mut questions = self.questions.iter();
+        let pending = questions.find(|p| p.question.job == *id || p.from == *id);
+        pending.map(|p| &p.question)
+    }
+
+    fn is_asked(&self, id: &str) -> bool {
+        self.questions.iter().any(|p| p.question.job == id)
     }
 
     pub fn answer_question(&mut self, yes: bool, cx: &mut Context<Self>) {
@@ -866,15 +893,19 @@ impl Workspace {
     }
 
     fn answer_question_of(&mut self, id: &str, yes: bool, cx: &mut Context<Self>) {
-        let Some(ix) = self.questions.iter().position(|p| p.question.job == id) else {
+        let mut questions = self.questions.iter();
+        let Some(ix) = questions.position(|p| p.question.job == id || p.from == id) else {
             return;
         };
-        let Pending { question, reply } = self.questions.remove(ix);
+        let Pending {
+            question, reply, ..
+        } = self.questions.remove(ix);
+        let id = question.job.as_str();
         reply.send(yes).ok();
         if !yes {
             self.note_refusal(id, question.agent, question.reason, question.permit, cx);
         }
-        let more = self.questions.iter().any(|p| p.question.job == id);
+        let more = self.is_asked(id);
         if let Some(job) = self.job_mut(id) {
             job.asking = more;
         }
@@ -974,9 +1005,12 @@ impl Workspace {
     }
 
     fn drop_questions(&mut self, id: &str) {
-        self.questions.retain(|p| p.question.job != id);
-        if let Some(job) = self.job_mut(id) {
-            job.asking = false;
+        self.questions
+            .retain(|p| p.question.job != id && p.from != id);
+        let head = self.head_of(id);
+        let asks = self.is_asked(&head);
+        if let Some(job) = self.job_mut(&head) {
+            job.asking = asks;
         }
     }
 
@@ -1624,6 +1658,7 @@ impl Workspace {
         self.stage = None;
         (self.whole_prompt, self.shown_note) = (false, None);
         self.talk_open = false;
+        (self.writes_to, self.answers_post) = (None, None);
         self.desk_tab.take();
         if let Some(stub) = id
             .as_deref()
@@ -1980,8 +2015,16 @@ impl Workspace {
         self.read_limits(0, cx);
         self.read_models(cx);
         cx.spawn(async move |this, cx| {
-            while this.update(cx, |this, cx| this.watch(cx)).is_ok() {
-                cx.background_executor().timer(WATCH).await;
+            loop {
+                let busy = this.update(cx, |this, cx| {
+                    this.watch(cx);
+                    this.tend_swarms(cx)
+                });
+                let Ok(busy) = busy else {
+                    return;
+                };
+                let wait = if busy { TEND } else { WATCH };
+                cx.background_executor().timer(wait).await;
             }
         })
         .detach();
@@ -2338,7 +2381,13 @@ impl Workspace {
         if prompt.is_empty() {
             return;
         }
-        if self.send(prompt, self.settings.targets.clone(), cx) {
+        let swarm = self.selected_job().filter(|job| job.swarm.is_some());
+        let sent = match (swarm.map(|job| job.id.clone()), self.crew()) {
+            (Some(id), _) => self.write_on_board(&id, prompt, cx),
+            (None, Some(crew)) => self.start_swarm(prompt, crew, cx),
+            (None, None) => self.send(prompt, self.settings.targets.clone(), cx),
+        };
+        if sent {
             self.new_draft.clear();
             self.attached.clear();
             self.set_draft(String::new(), cx);
@@ -2522,8 +2571,11 @@ impl Workspace {
         };
         let (provider, model) = (answer.provider, answer.model.clone());
         let (effort, fast) = (answer.effort.clone(), answer.fast.clone());
+        let alone = self.job(&key.0).is_some_and(|job| job.under.is_some());
+        let answer_reads = alone && self.answer_mut(&key).is_some_and(|a| a.reads);
         let checked = self.checked_by(&key);
         let writer = self.writer_beside(&key).map(|a| a.provider);
+        let only_reads = answer_reads || writer.is_some();
         if checked.is_some_and(|a| a.status == AnswerStatus::Running) {
             self.to_check.insert(key, more);
             return;
@@ -2573,7 +2625,8 @@ impl Workspace {
             Some(rules) => to_model::with_rules(&rules, &system),
             None => system,
         };
-        let (system, prompt) = match crate::store::manners(self.backend.store.root()) {
+        let manners = crate::store::manners(self.backend.store.root());
+        let (system, prompt) = match manners.filter(|_| !alone) {
             Some(manners) => (
                 to_model::with_manners(&manners, &system),
                 to_model::reminded(&manners, &prompt),
@@ -2591,8 +2644,9 @@ impl Workspace {
             files,
             prompt,
             folder: self.folder_of(job),
-            reads: writer.is_some(),
+            reads: only_reads,
             patience: self.settings.patience(),
+            team: self.team_for(job),
         };
         let last = job
             .turns
@@ -2804,7 +2858,9 @@ impl Workspace {
         if finished || added {
             self.rewrite(key, cx);
         }
-        match limited.filter(|_| self.settings.go_on_at_reset) {
+        // A sub-agent reports its limit to the agent that started it.
+        let reports = self.job(&key.0).map(|job| self.team_for(job)) == Some(agents::Team::Alone);
+        match limited.filter(|_| self.settings.go_on_at_reset && !reports) {
             Some(Some(resets)) => self.resume_at_reset(&key.0, provider, resets, cx),
             Some(None) => self.look_up_reset(key, provider, cx),
             None => {}
@@ -2826,6 +2882,13 @@ impl Workspace {
         }
         if self.send_queue(&key.0, cx) {
             return;
+        }
+        if self.job(&key.0).is_some_and(|job| job.under.is_some()) {
+            self.save_job(&key.0, cx);
+            return self.agent_rests(&key.0, cx);
+        }
+        if !self.job(&key.0).is_some_and(Job::is_running) {
+            self.stop_under(&key.0, to_user::STOP, cx);
         }
         let rests = self.watches.iter().any(|w| w.limit && w.job == key.0);
         if let Some(job) = self.job_mut(&key.0).filter(|j| !j.is_running()) {
@@ -2990,9 +3053,14 @@ impl Workspace {
     }
 
     pub fn stop(&mut self, by: &str, cx: &mut Context<Self>) {
-        let Some(id) = self.selected.clone() else {
-            return;
-        };
+        if let Some(id) = self.selected.clone() {
+            self.stop_job(&id, by, cx);
+        }
+    }
+
+    fn stop_job(&mut self, id: &str, by: &str, cx: &mut Context<Self>) {
+        let id = id.to_string();
+        self.stop_under(&id, by, cx);
         self.running.retain(|key, task| {
             if key.0 == id {
                 task.task.abort();
@@ -3016,7 +3084,10 @@ impl Workspace {
         let stopped: Vec<_> = self.written.keys().filter(|k| k.0 == id).cloned().collect();
         stopped.iter().for_each(|key| self.rewrite(key, cx));
         self.save_job(&id, cx);
-        self.send_queue(&id, cx);
+        let goes_on = self.send_queue(&id, cx);
+        if !goes_on && self.job(&id).is_some_and(|job| job.under.is_some()) {
+            self.agent_rests(&id, cx);
+        }
         cx.notify();
     }
 

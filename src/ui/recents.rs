@@ -81,7 +81,7 @@ impl Workspace {
     }
 
     pub fn recents(&self) -> Vec<&Job> {
-        let jobs = self.jobs.iter().filter(|job| job.trashed_at.is_none());
+        let jobs = self.jobs.iter().filter(|job| job.is_listed());
         let mut jobs: Vec<_> = jobs.collect();
         let order = self.recents.order.iter().enumerate();
         let order: HashMap<_, _> = order.map(|(ix, id)| (id.as_str(), ix)).collect();

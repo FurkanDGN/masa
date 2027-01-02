@@ -65,6 +65,8 @@ Ajanlar akış, grafik, karşılaştırma ve zaman çizelgesi çizebilir. Çizim
 - Claude ve Gemini mesajı çalışırken okur, ChatGPT cevabı bitince.
 - Başka bir ajan seçip yazarsan çalışan durur, yeni ajan sohbete devam eder.
 - Limit dolarsa sohbet, limit yenilenince devam eder.
+- "Alt ajan kullan" yazarsan ajan işi bölüp en fazla altı ajana verir, cevapları toplar.
+- **Swarm** 2–8 ajanı aynı hedefte çalıştırır. Görevleri bölüşür, panoda konuşurlar; panoya sen de yazarsın.
 
 ### Sohbet listesi
 

@@ -72,6 +72,7 @@ pub enum Tool {
     Find,
     Open,
     Use,
+    Board,
     Other,
 }
 
@@ -308,8 +309,29 @@ pub struct Job {
     pub archived: bool,
     #[serde(default)]
     pub trashed_at: Option<u64>,
+    /// The chat this agent works for; such chats are not listed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub under: Option<Under>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swarm: Option<Swarm>,
     #[serde(skip)]
     pub asking: bool,
+    /// Agents of the swarm are at work.
+    #[serde(skip)]
+    pub busy: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Under {
+    pub job: String,
+    pub turn: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Swarm {
+    pub goal: String,
+    pub minutes: u64,
+    pub ends_at: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -368,7 +390,7 @@ impl Job {
     pub fn new(prompt: &str) -> Self {
         let now = now_millis();
         Self {
-            id: format!("{now:x}-{:x}", std::process::id()),
+            id: format!("{:x}-{:x}", crate::door::stamp(), std::process::id()),
             title: title_from(prompt),
             named: false,
             updated_at: now,
@@ -381,7 +403,10 @@ impl Job {
             folder: None,
             archived: false,
             trashed_at: None,
+            under: None,
+            swarm: None,
             asking: false,
+            busy: false,
         }
     }
 
@@ -395,7 +420,11 @@ impl Job {
     }
 
     pub fn is_parked(&self) -> bool {
-        self.turns.is_empty() && !self.archived
+        self.turns.is_empty() && !self.archived && self.swarm.is_none()
+    }
+
+    pub fn is_listed(&self) -> bool {
+        self.trashed_at.is_none() && self.under.is_none()
     }
 
     pub fn days_left(&self) -> Option<u64> {
@@ -404,10 +433,8 @@ impl Job {
     }
 
     pub fn is_running(&self) -> bool {
-        self.turns
-            .iter()
-            .flat_map(|t| &t.answers)
-            .any(|a| a.status == AnswerStatus::Running)
+        let mut answers = self.turns.iter().flat_map(|t| &t.answers);
+        self.busy || answers.any(|a| a.status == AnswerStatus::Running)
     }
 
     pub fn waiting(&self) -> Option<Waiting> {

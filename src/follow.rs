@@ -1,6 +1,6 @@
 use crate::texts::{to_model, to_user};
 use crate::{
-    agents::{self, Agents, Event, Request},
+    agents::{self, Agents, Event, Request, Team},
     alarm::{self, Alarm},
     model::{Engine, Job, Provider, Waiting, now_millis},
     store::{Store, write_json},
@@ -285,9 +285,7 @@ impl Follow {
     pub fn brief(&self, jobs: &[Job], store: &Store) -> String {
         let since = now_millis().saturating_sub(LOOK_BACK);
         let mut parts = vec![to_model::HELPER_TASK.to_string()];
-        let live = jobs
-            .iter()
-            .filter(|j| j.trashed_at.is_none() && !j.is_running());
+        let live = jobs.iter().filter(|j| j.is_listed() && !j.is_running());
         for job in live
             .filter(|j| j.is_parked() || (j.updated_at > since && !stopped_by_user(j)))
             .take(JOBS)
@@ -417,7 +415,7 @@ pub fn reply(text: &str) -> Reply {
 
 pub fn state(jobs: &[Job], watches: &[Watch], alarms: &[Alarm], limits: &str) -> String {
     let now = now_millis();
-    let mut live: Vec<_> = jobs.iter().filter(|j| j.trashed_at.is_none()).collect();
+    let mut live: Vec<_> = jobs.iter().filter(|j| j.is_listed()).collect();
     live.sort_by_key(|j| {
         let busy = j.is_running() || j.waiting().is_some();
         (!busy, std::cmp::Reverse(j.updated_at))
@@ -472,6 +470,7 @@ pub async fn talk(
         folder: agents.root.join("takip"),
         reads: false,
         patience: None,
+        team: Team::Alone,
     };
     let (_, silent) = async_channel::bounded(1);
     agents::run(agents, request, silent, events).await;
@@ -547,6 +546,7 @@ async fn ask(
         folder: agents.root.join("takip"),
         reads,
         patience: None,
+        team: Team::Alone,
     };
     let listen = async {
         let mut text = String::new();

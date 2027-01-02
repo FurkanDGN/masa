@@ -336,7 +336,8 @@ impl Workspace {
         }
         let muted = cx.theme().muted_foreground;
         let working = jobs.iter().filter(|j| j.is_running() && !j.asking).count();
-        let waiting = jobs.len() - working;
+        let waits = |j: &&&Job| !here(j) && !(j.is_running() && !j.asking);
+        let waiting = jobs.iter().filter(waits).count();
         let open = self.peeking == Some(true);
         let head = h_flex()
             .h(px(32.))

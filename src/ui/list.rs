@@ -190,7 +190,7 @@ impl Workspace {
     pub(super) fn jobs_in(&self, project: &str) -> Vec<&Job> {
         let places = self.shelf.places();
         let spot = self.shelf.find(project);
-        let jobs = self.jobs.iter().filter(|j| j.trashed_at.is_none());
+        let jobs = self.jobs.iter().filter(|j| j.is_listed());
         jobs.filter(|j| spot.is_some() && places.of(j) == spot)
             .collect()
     }

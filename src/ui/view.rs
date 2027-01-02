@@ -44,7 +44,7 @@ pub(super) fn rail_order<'a>(jobs: &'a [Job], query: &str, trash: bool) -> Vec<&
     let query = Query::new(query);
     let mut order: Vec<_> = jobs
         .iter()
-        .filter(|j| j.trashed_at.is_some() == trash)
+        .filter(|j| j.under.is_none() && j.trashed_at.is_some() == trash)
         .filter(|j| query.is_in(&j.title))
         .collect();
     order.sort_by_key(|j| match (j.waiting(), j.is_parked()) {
@@ -80,6 +80,7 @@ pub(super) fn doing(job: &Job) -> String {
                 None => to_user::WRITING.into(),
             }
         }
+        (None, None) if job.busy => to_user::WORKING.into(),
         (None, None) => String::new(),
     }
 }
@@ -916,7 +917,7 @@ impl Workspace {
         let waiting: Vec<usize> = self
             .jobs
             .iter()
-            .filter(|j| j.trashed_at.is_none() && j.waiting().is_some())
+            .filter(|j| j.is_listed() && j.waiting().is_some())
             .filter_map(|j| Some(places.of(j)?.0))
             .collect();
         let (accent, muted) = (cx.theme().primary, cx.theme().muted_foreground);
@@ -1361,6 +1362,7 @@ impl Workspace {
             Some(Waiting::Failed) => Some(to_user::FAILED),
             Some(Waiting::Finished) => Some(to_user::FINISHED),
             None if running.is_some() => Some(to_user::WRITING),
+            None if job.busy => Some(to_user::WORKING),
             None if parked => Some(to_user::PARKED),
             None => None,
         };
@@ -1399,6 +1401,10 @@ impl Workspace {
             )
             .when_some(running.filter(|_| mark.is_none()), |this, provider| {
                 let dot = breathing_dot("running", provider_color(provider));
+                this.child(div().pr_4().child(dot))
+            })
+            .when(job.busy && mark.is_none(), |this| {
+                let dot = breathing_dot("running", cx.theme().foreground);
                 this.child(div().pr_4().child(dot))
             })
             .when_some(days_left, |this, days| {
@@ -1496,6 +1502,7 @@ impl Workspace {
             .flex_shrink_0()
             .px_6()
             .gap_4()
+            .children(self.back_to_head(cx))
             .child(h_flex().flex_1().min_w_0().children(turns))
             .when(self.selected.is_some(), |this| {
                 this.child(
@@ -1528,6 +1535,10 @@ impl Workspace {
             if !here && show.read(cx).playing {
                 show.update(cx, |show, _| show.put_off());
             }
+        }
+        let swarm = self.selected_job().filter(|job| job.swarm.is_some());
+        if let Some(desk) = swarm.and_then(|job| self.swarm_desk(job, cx)) {
+            return desk;
         }
         let viewed = self
             .viewed_turn()
@@ -1798,19 +1809,24 @@ impl Workspace {
             _ => steps.len(),
         };
         let rows = steps.iter().enumerate();
-        let rows = rows.filter(|(ix, step)| *ix >= shown || step.running);
+        let errand = |step: &Step| to_user::names_of_sub_agents(&step.what).is_some();
+        let rows = rows.filter(|(ix, step)| *ix >= shown || step.running || errand(step));
         let rows = rows.map(|(ix, step)| {
+            if let Some(team) = self.sub_agents_view(key, step, cx) {
+                return team;
+            }
             let one = (key.clone(), start + ix, false);
             let open = self.open_steps.contains(&one);
             let tool = step.tool.unwrap_or(Tool::Other);
             let icon = match tool {
-                Tool::Read => IconName::BookOpen,
-                Tool::Write => IconName::FileText,
-                Tool::Run => IconName::SquareTerminal,
-                Tool::Web | Tool::Page => IconName::Globe,
-                Tool::Find => IconName::Search,
-                Tool::Open => IconName::FolderOpen,
-                Tool::Use | Tool::Other => IconName::Settings2,
+                Tool::Read => Icon::new(IconName::BookOpen),
+                Tool::Write => Icon::new(IconName::FileText),
+                Tool::Run => Icon::new(IconName::SquareTerminal),
+                Tool::Web | Tool::Page => Icon::new(IconName::Globe),
+                Tool::Find => Icon::new(IconName::Search),
+                Tool::Open => Icon::new(IconName::FolderOpen),
+                Tool::Board => Icon::new(gpui_kit::assets::IconName::MessageSquare),
+                Tool::Use | Tool::Other => Icon::new(IconName::Settings2),
             };
             let mark = match (step.running, step.failed) {
                 (true, _) => {
@@ -1821,7 +1837,7 @@ impl Workspace {
                     .small()
                     .text_color(cx.theme().danger)
                     .into_any_element(),
-                _ => Icon::new(icon).small().into_any_element(),
+                _ => icon.small().into_any_element(),
             };
             let line = h_flex()
                 .id(SharedString::from(format!("step-{id}-{ix}")))
@@ -1922,7 +1938,8 @@ impl Workspace {
                     .text_color(muted)
                     .child(last.trim().to_string())
             });
-            v_flex().w_full().child(line).children(last).children(whole)
+            let row = v_flex().w_full().child(line);
+            row.children(last).children(whole).into_any_element()
         });
         v_flex()
             .w_full()
@@ -2426,7 +2443,7 @@ impl Workspace {
         let questions = pieces[after..].iter();
         let questions = questions.filter(|piece| matches!(piece, Piece::Choices(_)));
         let (mut asked, questions) = (0, questions.count());
-        let pieces: Vec<_> = pieces
+        let mut pieces: Vec<_> = pieces
             .into_iter()
             .enumerate()
             .filter_map(|(ix, piece)| match piece {
@@ -2483,6 +2500,8 @@ impl Workspace {
                 ),
             })
             .collect();
+        let others = (!state.narrow).then(|| self.other_sub_agents(&key, cx));
+        pieces.extend(others.flatten());
         let held = self.to_check.contains_key(&key);
         let status = match answer.status {
             AnswerStatus::Running if held => {
@@ -3388,7 +3407,10 @@ impl Workspace {
         let working = answers.filter(|a| a.status == AnswerStatus::Running);
         let working: Vec<_> = working.map(|a| a.provider).collect();
         let heard = self.selected.as_ref().is_some_and(|id| self.is_heard(id));
+        let board = self.selected_job().is_some_and(|job| job.swarm.is_some());
         let (label, tip) = match (busy, over) {
+            _ if board => (to_user::WRITE_ON_BOARD, "Enter".into()),
+            _ if self.crew().is_some() => (to_user::START_SWARM, "Enter".into()),
             (_, true) => (
                 to_user::HAND_OVER,
                 to_user::let_go_on(&working, &self.settings.targets),
@@ -3397,7 +3419,7 @@ impl Workspace {
             (true, false) => (to_user::SAY_AFTER, to_user::ENTER_SAYS_AFTER.into()),
             (false, false) => (to_user::SEND, "Enter".into()),
         };
-        let hint = (busy && !empty).then(|| SharedString::from(tip.clone()));
+        let hint = (busy && !empty && !board).then(|| SharedString::from(tip.clone()));
         let send = Button::new("send")
             .primary()
             .small()
@@ -3472,6 +3494,8 @@ impl Workspace {
                     .rounded(cx.theme().radius * 2.)
                     .border_1()
                     .border_color(cx.theme().border)
+                    .children(self.crew_view(cx))
+                    .children(self.board_target(cx))
                     .when(!attached.is_empty(), |this| {
                         this.child(h_flex().flex_wrap().gap_2().children(attached))
                     })
@@ -3486,8 +3510,9 @@ impl Workspace {
                             .relative()
                             .flex_wrap()
                             .gap_1()
-                            .child(self.folder_button(cx))
+                            .when(!board, |this| this.child(self.folder_button(cx)))
                             .child(self.attach_button(cx))
+                            .children(self.crew_button(cx))
                             .child(
                                 h_flex()
                                     .ml_auto()
@@ -3505,7 +3530,9 @@ impl Workspace {
                                         )
                                     })
                                     .when(busy, |this| this.child(stop))
-                                    .child(self.engine_button(busy, cx))
+                                    .when(!board && self.crew().is_none(), |this| {
+                                        this.child(self.engine_button(busy, cx))
+                                    })
                                     .child(
                                         div()
                                             .debug_selector(|| "send".into())
@@ -3550,6 +3577,16 @@ impl Render for Workspace {
             .clone()
             .and_then(|drag| self.drop_tray(&drag, cx));
         self.tidy_toasts();
+        let prompt = match self.crew() {
+            Some(_) => to_user::SWARM_GOAL,
+            None => to_user::PROMPT,
+        };
+        if self.prompt_shown != prompt {
+            self.prompt_shown = prompt;
+            self.composer.update(cx, |state, cx| {
+                state.set_placeholder(prompt, window, cx);
+            });
+        }
         let pill = self.pill(cx);
         let settings = self.settings_page.as_ref();
         let settings = settings.map(|(page, _)| page.clone().into_any_element());

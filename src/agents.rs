@@ -94,6 +94,19 @@ pub struct Request {
     pub folder: PathBuf,
     pub reads: bool,
     pub patience: Option<u32>,
+    pub team: Team,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Team {
+    #[default]
+    Alone,
+    /// May give work to sub-agents.
+    Leads,
+    Swarm {
+        id: String,
+        name: String,
+    },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -201,6 +214,10 @@ fi
     }
 
     fn door_env(&self, request: &Request) -> Value {
+        let (swarm, name) = match &request.team {
+            Team::Swarm { id, name } => (id.as_str(), name.as_str()),
+            _ => ("", ""),
+        };
         json!({
             live::FOLDER: self.printed(request),
             "MASA_HOME": self.root,
@@ -208,6 +225,9 @@ fi
             "MASA_AGENT": request.provider.name(),
             "MASA_FOLDER": request.folder,
             "MASA_READS": if request.reads { "1" } else { "" },
+            "MASA_LEADS": if request.team == Team::Leads { "1" } else { "" },
+            "MASA_SWARM": swarm,
+            "MASA_NAME": name,
             "MASA_PATIENCE": request.patience.map(|s| s.to_string()).unwrap_or_default(),
         })
     }
@@ -1081,6 +1101,27 @@ pub(crate) fn step(id: &str, tool: &str, input: &Value) -> Event {
             String::new(),
         ),
         "izle" => (Tool::Other, first(["neden", "komut"]), text("komut").into()),
+        "ajan" => {
+            let names = input["isler"].as_array().into_iter().flatten();
+            let names: Vec<_> = names.filter_map(|task| task["ad"].as_str()).collect();
+            let what = to_user::sub_agents(&names.join(", "));
+            (Tool::Other, what, format!("masa/ajan\n{input:#}"))
+        }
+        "pano_yaz" => (
+            Tool::Board,
+            to_user::posted(&short(text("metin"))),
+            text("metin").into(),
+        ),
+        "pano_oku" => (Tool::Board, String::new(), String::new()),
+        "gorev" => {
+            let no = input["no"].to_string();
+            let about = match text("is") {
+                "" => no.trim_matches('"'),
+                what => what,
+            };
+            let what = to_user::on_the_work_list(text("yap"), &short(about));
+            (Tool::Board, what, String::new())
+        }
         "bul" => (Tool::Find, short(text("ne")), text("ne").into()),
         "ac" => (Tool::Open, short(text("isim")), text("isim").into()),
         "cagir" => {
@@ -1089,7 +1130,10 @@ pub(crate) fn step(id: &str, tool: &str, input: &Value) -> Event {
         }
         _ => (Tool::Use, named.replace('_', " "), format!("{input:#}")),
     };
-    let what = if what.is_empty() { named.into() } else { what };
+    let what = match what.is_empty() && kind != Tool::Board {
+        true => named.into(),
+        false => what,
+    };
     Event::Step {
         id: id.into(),
         tool: kind,
