@@ -109,7 +109,6 @@ pub fn order(sort: Sort) -> &'static str {
 }
 pub const RENAME_AREA: &str = "Alanı yeniden adlandır";
 pub const MOVE_TO: &str = "Projeye taşı";
-pub const CHATS: &str = "Sohbetler";
 pub const NEW_SHORT: &str = "Yeni";
 pub const FIND: &str = "Ara";
 pub const KEYS: &str = "Kısayollar";

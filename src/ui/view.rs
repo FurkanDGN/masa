@@ -649,20 +649,6 @@ impl Workspace {
                     .w(px(RAIL_OPEN))
                     .h(px(RAIL_BUTTON))
                     .flex_shrink_0()
-                    .when(!open, |this| {
-                        this.child(
-                            div()
-                                .id("open-list")
-                                .role(Role::Button)
-                                .aria_label(to_user::CHATS)
-                                .cursor_pointer()
-                                .child(self.rail_icon(IconName::Menu, to_user::CHATS, cx))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.rail_open = true;
-                                    cx.notify();
-                                })),
-                        )
-                    })
                     .when(open, |this| {
                         this.px_2()
                             .gap_1()
