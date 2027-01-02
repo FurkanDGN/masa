@@ -5,7 +5,7 @@ use crate::{
     texts::to_user,
 };
 
-const SHOWN: usize = 8;
+const SHOWN: usize = 5;
 
 struct Listing<'a> {
     pinned: Vec<&'a Job>,
@@ -265,7 +265,7 @@ impl Workspace {
     }
 
     fn rest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_page.is_some() || self.question().is_some() {
+        if self.page_is_open() || self.question().is_some() {
             self.desk_focus.focus(window, cx);
         } else {
             self.composer

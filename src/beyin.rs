@@ -100,13 +100,50 @@ pub async fn save(vault: &Path, event_id: &str, summary: &str, notes: &[Note]) -
     run(vault, &args).await.map(drop)
 }
 
-/// Beyin names receipt files by hash, so the note is found by its event id.
-pub fn saved_note(vault: &Path, event_id: &str) -> Option<PathBuf> {
-    let id = format!("\"event_id\": \"{event_id}\"");
-    let files = std::fs::read_dir(vault.join("receipts")).ok()?;
-    files
-        .filter_map(|entry| Some(entry.ok()?.path()))
-        .find(|path| std::fs::read_to_string(path).is_ok_and(|text| text.contains(&id)))
+#[derive(Clone, Debug, PartialEq)]
+pub struct Saved {
+    pub path: PathBuf,
+    pub event_id: String,
+    pub job: Option<String>,
+    pub title: String,
+    pub text: String,
+    pub at: u64,
+}
+
+pub fn saved(vault: &Path) -> Vec<Saved> {
+    let files = std::fs::read_dir(vault.join("receipts"));
+    let files = files.into_iter().flatten().filter_map(|entry| {
+        let path = entry.ok()?.path();
+        let at = path.metadata().ok()?.modified().ok()?;
+        let at = at.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as u64;
+        parse(path.clone(), &std::fs::read_to_string(&path).ok()?, at)
+    });
+    let mut saved: Vec<_> = files.collect();
+    saved.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.path.cmp(&b.path)));
+    saved
+}
+
+fn parse(path: PathBuf, file: &str, at: u64) -> Option<Saved> {
+    let (head, body) = file.strip_prefix("---\n")?.split_once("\n---\n")?;
+    let head: serde_json::Value = serde_json::from_str(head).ok()?;
+    let event_id = head["event_id"].as_str()?.to_string();
+    let question = body.find(to_user::QUESTION);
+    let text = body[question.unwrap_or(0)..].trim().to_string();
+    let title = text.lines().next().unwrap_or_default();
+    let title = title.strip_prefix(to_user::QUESTION).unwrap_or(title);
+    let title = title.trim().to_string();
+    let job = event_id.strip_prefix("masa-");
+    let job = job
+        .and_then(|id| id.rsplitn(3, '-').nth(2))
+        .map(String::from);
+    Some(Saved {
+        path,
+        job,
+        title,
+        text,
+        at,
+        event_id,
+    })
 }
 
 const RELEASES: &str = "https://api.github.com/repos/avenoxai/avenoxbeyin/releases/latest";
@@ -259,17 +296,20 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_note_is_found_by_its_event_id() {
+    fn saved_notes_are_listed_with_their_question_and_chat() {
         let vault = tempfile::tempdir().unwrap();
         let receipts = vault.path().join("receipts");
         fs::create_dir(&receipts).unwrap();
-        for (file, id) in [("x.md", "masa-a-0-1"), ("y.md", "masa-a-0-10")] {
-            let text = format!("---\n{{\n  \"event_id\": \"{id}\"\n}}\n---\n");
-            fs::write(receipts.join(file), text).unwrap();
-        }
-        let note = |id| saved_note(vault.path(), id);
-        assert_eq!(note("masa-a-0-1"), Some(receipts.join("x.md")));
-        assert_eq!(note("masa-b-0-0"), None);
+        let body = to_user::saved_answer("Kaç gün?", crate::model::Provider::Claude, "Üç.");
+        let text =
+            format!("---\n{{\n  \"event_id\": \"masa-1a-2b-0-1\"\n}}\n---\nNeden\n\n{body}\n");
+        fs::write(receipts.join("x.md"), text).unwrap();
+        fs::write(receipts.join("bozuk.md"), "---").unwrap();
+        let saved = saved(vault.path());
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].title, "Kaç gün?");
+        assert_eq!(saved[0].text, body);
+        assert_eq!(saved[0].job.as_deref(), Some("1a-2b"));
     }
 
     #[test]

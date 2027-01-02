@@ -1,6 +1,7 @@
 mod aside;
 mod desk;
 mod list;
+mod notes;
 mod recents;
 mod scroll;
 mod settings;
@@ -39,6 +40,7 @@ use gpui_kit::{
     *,
 };
 use list::{Naming, Row};
+use notes::{NotesEvent, NotesPage};
 use settings::{SettingsEvent, SettingsPage};
 use show::Show;
 use std::{
@@ -362,6 +364,7 @@ pub struct Workspace {
     open_groups: HashSet<desk::Group>,
     alarms: Vec<Alarm>,
     settings_page: Option<(Entity<SettingsPage>, Subscription)>,
+    notes_page: Option<(Entity<NotesPage>, Subscription)>,
     notice: Option<SharedString>,
     viewing: Option<usize>,
     open_card: Option<usize>,
@@ -381,6 +384,7 @@ pub struct Workspace {
     search: Entity<InputState>,
     searching: bool,
     show_trash: bool,
+    row_is_dragged: bool,
     stage: Option<DrawingKey>,
     stage_focus: FocusHandle,
     desk_focus: FocusHandle,
@@ -558,6 +562,7 @@ impl Workspace {
             open_groups: HashSet::new(),
             alarms,
             settings_page: None,
+            notes_page: None,
             notice: (!problems.is_empty()).then(|| problems.join(" ").into()),
             viewing: None,
             open_card: None,
@@ -577,6 +582,7 @@ impl Workspace {
             search,
             searching: false,
             show_trash: false,
+            row_is_dragged: false,
             stage: None,
             whole_prompt: false,
             escaped: None,
@@ -1480,7 +1486,7 @@ impl Workspace {
     }
 
     fn mark_seen(&mut self, cx: &mut Context<Self>) {
-        if !self.window_active || self.settings_page.is_some() {
+        if !self.window_active || self.page_is_open() {
             return;
         }
         let Some(id) = self.selected.clone() else {
@@ -1531,7 +1537,7 @@ impl Workspace {
             self.has_looked(id);
         }
         self.selected = id;
-        self.settings_page = None;
+        (self.settings_page, self.notes_page) = (None, None);
         self.show_latest();
         self.mark_seen(cx);
         let draft = match self.selected_job() {
@@ -1779,8 +1785,8 @@ impl Workspace {
             self.leave_search(window, cx);
         } else if self.navigating {
             self.close_list(window, cx);
-        } else if self.settings_page.is_some() {
-            self.close_settings(window, cx);
+        } else if self.page_is_open() {
+            self.close_page(window, cx);
         } else if !held && self.question().is_some() {
             self.answer_question(false, cx);
         } else if !held && self.selected_job().is_some_and(Job::is_running) {
@@ -1820,7 +1826,7 @@ impl Workspace {
 
     fn arrows_are_free(&self, cx: &App) -> bool {
         !self.searching
-            && self.settings_page.is_none()
+            && !self.page_is_open()
             && self.composer.read(cx).value().is_empty()
             && self.reply_box.read(cx).value().is_empty()
             && (self.selected.is_some() || self.talk_box.read(cx).value().is_empty())
@@ -2981,24 +2987,57 @@ impl Workspace {
         .detach();
     }
 
-    fn open_note(&mut self, key: &AnswerKey, cx: &mut Context<Self>) {
+    pub fn page_is_open(&self) -> bool {
+        self.settings_page.is_some() || self.notes_page.is_some()
+    }
+
+    fn open_trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_trash = true;
+        self.enter_list(window, cx);
+        cx.notify();
+    }
+
+    pub fn notes_page(&self) -> Option<&Entity<NotesPage>> {
+        self.notes_page.as_ref().map(|(page, _)| page)
+    }
+
+    pub fn open_notes(
+        &mut self,
+        wanted: Option<&AnswerKey>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(vault) = self.settings.vault.clone() else {
             return;
         };
-        let id = note_id(key);
-        let task = self.backend.runtime.spawn(async move {
-            match beyin::saved_note(&vault, &id) {
-                Some(path) => link::open(path).await,
-                None => false,
-            }
-        });
-        cx.spawn(async move |this, cx| {
-            if !task.await.unwrap_or(false) {
-                this.update(cx, |this, cx| this.show_notice(to_user::NOTE_GONE, cx))
-                    .ok();
+        self.close_menu();
+        let page = cx.new(|_| NotesPage::new(vault.join("receipts"), wanted.map(note_id)));
+        let subscription =
+            cx.subscribe_in(&page, window, |this, _, event, window, cx| match event {
+                NotesEvent::Chat(id) if this.job(id).is_none() => {
+                    this.show_notice(to_user::CHAT_IS_GONE, cx)
+                }
+                NotesEvent::Chat(id) => this.select(Some(id.clone()), window, cx),
+                NotesEvent::File(path) => {
+                    this.backend.runtime.spawn(link::open(path.clone()));
+                }
+                NotesEvent::Close => this.close_page(window, cx),
+            });
+        let read = self
+            .backend
+            .runtime
+            .spawn_blocking(move || beyin::saved(&vault));
+        let filled = page.downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok(notes) = read.await {
+                filled.update(cx, |page, cx| page.fill(notes, cx)).ok();
             }
         })
         .detach();
+        self.settings_page = None;
+        self.notes_page = Some((page, subscription));
+        self.notice = None;
+        cx.notify();
     }
 
     fn set_vault(&mut self, vault: Option<PathBuf>, cx: &mut Context<Self>) {
@@ -3064,7 +3103,7 @@ impl Workspace {
         .detach();
     }
 
-    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn close_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let selected = self.selected.clone();
         self.select(selected, window, cx);
     }
@@ -3131,8 +3170,17 @@ impl Workspace {
                 SettingsEvent::Permit(permit, yes) => this.allow_for_good(permit, *yes, cx),
                 SettingsEvent::InstallVault => this.install_vault(cx),
                 SettingsEvent::SignIn(name, url) => this.sign_in(name.clone(), url.clone(), cx),
-                SettingsEvent::Close => this.close_settings(window, cx),
+                SettingsEvent::Keys => {
+                    this.show_keys = true;
+                    cx.notify();
+                }
+                SettingsEvent::Trash => {
+                    this.close_page(window, cx);
+                    this.open_trash(window, cx);
+                }
+                SettingsEvent::Close => this.close_page(window, cx),
             });
+        self.notes_page = None;
         self.settings_page = Some((page, subscription));
         self.notice = None;
         cx.notify();
