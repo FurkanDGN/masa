@@ -77,7 +77,7 @@ Ajanlar akış, grafik, karşılaştırma ve zaman çizelgesi çizebilir. Çizim
 - Silinenler çöp kutusunda 30 gün saklanır.
 - **Ara** (⌘F) başlıklarda ve mesajlarda arar.
 - **Son sohbetler** sağ üsttedir.
-- **Böl** (⌘E) ekranı ikiye ayırır: bir yanda iş, bir yanda kişisel sohbetler. Her yarının mesaj kutusu ayrıdır.
+- Sağ üstteki **Böl** (⌘E) ekranı ikiye ayırır: bir yanda iş, bir yanda kişisel sohbetler. Her yarının mesaj kutusu ayrıdır.
 - Kısayolların listesi için ⌘ tuşuna iki kez bas.
 
 <br clear="right">

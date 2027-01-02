@@ -2391,7 +2391,7 @@ fn each_half_keeps_its_own_area_chat_and_draft(cx: &mut TestAppContext) {
     let halves = world.store.shelf().unwrap().halves.unwrap();
     assert_ne!(halves[0], halves[1]);
 
-    click(cx, "split");
+    click(cx, "close-half-0");
     workspace.read_with(cx, |w, _| {
         assert!(!w.is_split());
         assert_eq!(w.selected(), Some(right.as_str()));

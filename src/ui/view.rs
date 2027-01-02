@@ -6,7 +6,6 @@ use crate::shelf::Sort;
 use crate::shown::{self, Lines, Side};
 use crate::texts::to_user;
 use crate::trace::{self, End, Ink, Ran};
-use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::{
     base::SelectableText,
     component::{
@@ -791,16 +790,6 @@ impl Workspace {
                     .on_click(cx.listener(|this, _, window, cx| this.open_notes(None, window, cx))),
                 )
             })
-            .child({
-                let (icon, names) = match self.is_split() {
-                    true => (Lucide::Square, (to_user::UNSPLIT_SHORT, to_user::UNSPLIT)),
-                    false => (Lucide::Columns2, (to_user::SPLIT_SHORT, to_user::SPLIT)),
-                };
-                let split = self.rail_button("split", icon, names, cx);
-                split
-                    .debug_selector(|| "split".into())
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_split(window, cx)))
-            })
             .child(
                 self.rail_button(
                     "settings",
@@ -1455,7 +1444,7 @@ impl Workspace {
         .into_any_element()
     }
 
-    fn top_bar(&self, beside: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.selected_job().map_or(0, |j| j.turns.len());
         let muted = cx.theme().muted_foreground;
         let turns = self.viewed_turn().filter(|_| count > 1).map(|now| {
@@ -1491,7 +1480,7 @@ impl Workspace {
                     last,
                     cx,
                 ))
-                .when(!self.is_split(), |this| {
+                .when(!self.is_split() && self.wide > 720., |this| {
                     this.child(div().text_xs().opacity(0.6).child("⌘←  ⌘→"))
                 })
         });
@@ -1510,13 +1499,16 @@ impl Workspace {
                     Button::new("recents-open")
                         .ghost()
                         .small()
-                        .when(beside, |this| this.mr(px(super::aside::PILL + 12.)))
+                        .w(px(super::aside::RECENTS))
                         .icon(IconName::PanelRightOpen)
                         .label(to_user::GROUP_RECENT)
                         .on_click(cx.listener(|this, _, window, cx| this.open_recents(window, cx))),
                 )
             })
-            .children(self.close_half_button(cx))
+            .child(match split {
+                true => self.close_half_button(cx).into_any_element(),
+                false => self.split_button(cx).into_any_element(),
+            })
     }
 
     pub(super) fn helper(&self, id: &'static str, size: f32) -> impl IntoElement {
@@ -3577,7 +3569,6 @@ impl Workspace {
                 state.set_placeholder(prompt, window, cx);
             });
         }
-        let beside = !self.is_split() && self.pill(cx).is_some();
         // Once is enough.
         let toast = match self.in_use {
             true => self.toast_view(cx),
@@ -3586,7 +3577,7 @@ impl Workspace {
         v_flex()
             .size_full()
             .relative()
-            .child(self.top_bar(beside, cx))
+            .child(self.top_bar(cx))
             .child(
                 v_flex()
                     .relative()

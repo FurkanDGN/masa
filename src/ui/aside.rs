@@ -15,6 +15,8 @@ use gpui_kit::{
 
 const SLIDE: Duration = Duration::from_millis(260);
 const LINGER: Duration = Duration::from_secs(15);
+/// The width of the button that opens the recent chats.
+pub(super) const RECENTS: f32 = 136.;
 pub(super) const PILL: f32 = 225.;
 const PILL_OPEN: f32 = 380.;
 const LINE: f32 = 50.;
@@ -383,7 +385,7 @@ impl Workspace {
             .occlude()
             .absolute()
             .top(px(10.))
-            .right(px(24.))
+            .right(px(24. + halves::SPLIT + 16. + RECENTS + 16.))
             .overflow_hidden()
             .rounded(px(16.))
             .border_1()
