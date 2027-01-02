@@ -2072,3 +2072,30 @@ fn a_name_that_does_not_fit_shows_whole_under_the_pointer(cx: &mut TestAppContex
     cx.simulate_click(point(px(100.), px(166.)), Modifiers::none());
     assert_eq!(shown(cx), 1, "yalnız sığmayan ismin tamamı görünür");
 }
+
+#[gpui_kit::test]
+fn the_second_agent_and_its_task_are_one_click_each(cx: &mut TestAppContext) {
+    let all = [Provider::Claude, Provider::Chatgpt, Provider::Gemini];
+    let (_world, workspace, cx) = open(cx, "exec sleep 30", &all);
+    workspace.update(cx, |w, cx| {
+        w.settings.targets = vec![Provider::Claude];
+        w.open_menu(Menu::Engine, cx);
+        w.open_engine_page(ui::EnginePage::Others, cx);
+    });
+    cx.run_until_parked();
+    std::thread::sleep(Duration::from_millis(400));
+    let mut click = |name: &'static str| {
+        workspace.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        let place = cx.debug_bounds(name).unwrap();
+        let top = point(place.center().x, place.top() + px(6.));
+        cx.simulate_click(top, Modifiers::none());
+        cx.run_until_parked();
+        workspace.read_with(cx, |w, _| (w.settings.targets.len(), w.settings.way()))
+    };
+    assert_eq!(click("second-Gemini"), (2, Way::Checked));
+    assert_eq!(click("way-Apart"), (2, Way::Apart));
+    assert_eq!(click("second-ChatGPT"), (3, Way::Apart));
+    assert_eq!(click("way-Alone"), (1, Way::Alone));
+    assert_eq!(click("way-Checked"), (2, Way::Checked));
+}

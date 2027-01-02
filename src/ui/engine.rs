@@ -1,4 +1,5 @@
 use super::{
+    glide::glide,
     view::{dot, provider_color},
     *,
 };
@@ -12,7 +13,10 @@ use gpui_kit::{
 };
 
 const ARRIVE: Duration = Duration::from_millis(180);
-const SLIDE: Duration = Duration::from_millis(160);
+const SLIDE: Duration = Duration::from_millis(260);
+const TURN: f32 = 28.;
+const TAB: f32 = (WIDTH - 2. - 12.) / 3.;
+const TAB_HIGH: f32 = 30.;
 const WIDTH: f32 = 272.;
 const PAD: f32 = 12.;
 const TRACK: f32 = WIDTH - 2. * PAD - 2.;
@@ -20,6 +24,8 @@ const KNOB: f32 = 26.;
 const BAR: f32 = 22.;
 const DOT: f32 = 4.;
 const REACH: f32 = 44.;
+/// Together as wide as the track.
+const WAYS: [(Way, f32); 3] = [(Way::Alone, 48.), (Way::Checked, 90.), (Way::Apart, 108.)];
 
 /// The middle of the knob, from the left end of the track.
 fn place(step: usize, steps: usize) -> f32 {
@@ -68,21 +74,24 @@ impl Workspace {
     }
 
     pub fn open_engine_page(&mut self, page: EnginePage, cx: &mut Context<Self>) {
-        (self.engine_page, self.slid_from) = (page, None);
+        let depth = |page, other: bool| match page {
+            EnginePage::Effort if other => 2,
+            EnginePage::Effort => 0,
+            EnginePage::Others => 1,
+            EnginePage::Models => 3,
+            EnginePage::OldModels => 4,
+        };
+        let other = self.other_agent().is_some();
+        let (from, to) = (depth(self.engine_page, other), depth(page, other));
+        self.engine_turn = if to < from { -TURN } else { TURN };
+        self.engine_page = page;
         cx.notify();
     }
 
     fn slide_to(&mut self, provider: Provider, level: String, cx: &mut Context<Self>) {
-        let now = self.engine(provider).effort;
-        if now == level {
-            return;
+        if self.engine(provider).effort != level {
+            self.set_effort(provider, level, cx);
         }
-        let model = self.known_model(provider, &self.settings.model(provider));
-        self.slid_from = model.and_then(|model| {
-            let at = model.efforts.iter().position(|e| e.level == now)?;
-            Some(place(at, model.efforts.len()))
-        });
-        self.set_effort(provider, level, cx);
     }
 
     /// Short while an agent works, so that the buttons of that time fit in the row.
@@ -164,11 +173,12 @@ impl Workspace {
             let effort = self.engine_page == EnginePage::Effort;
             let writers = effort && self.other_agent().is_none();
             let back = self.other_agent().filter(|_| effort);
-            v_flex()
+            let page = v_flex()
                 .children(back.map(|other| self.back_row(other.name(), EnginePage::Others, cx)))
                 .when(writers, |this| this.child(self.engine_tabs(cx)))
                 .child(page)
-                .when(writers, |this| this.child(self.more_rows(cx)))
+                .when(writers, |this| this.child(self.more_rows(cx)));
+            self.turning_page(page)
         });
         let menu = div()
             .id("engine-menu")
@@ -202,30 +212,84 @@ impl Workspace {
         deferred(menu)
     }
 
+    /// The menu grows and shrinks with its page, and the page comes from the side it is on.
+    fn turning_page(&self, page: Div) -> impl IntoElement + use<> {
+        let turn = self.engine_turn;
+        let name = SharedString::from(format!("page-{:?}-{:?}", self.engine_page, self.engine_of));
+        let slide = Animation::new(SLIDE).with_easing(ease_out_quint());
+        let page = page
+            .relative()
+            .with_animation(name, slide, move |this, delta| {
+                if turn == 0. {
+                    return this;
+                }
+                this.left(px(turn * (1. - delta))).opacity(delta)
+            });
+        let seen = self.engine_height.clone();
+        let high = seen.get();
+        let measure = canvas(
+            move |bounds, window, _| {
+                let high = f32::from(bounds.size.height);
+                if (seen.replace(high) - high).abs() > 0.5 {
+                    window.on_next_frame(|window, _| window.refresh());
+                }
+            },
+            |_, _, _, _| {},
+        );
+        let page = div()
+            .relative()
+            .w_full()
+            .flex_shrink_0()
+            .child(measure.absolute().size_full())
+            .child(page);
+        let page = Cell::new(Some(page));
+        let key = if high == 0. {
+            "unmeasured"
+        } else {
+            "page-height"
+        };
+        glide(key, high, SLIDE, move |now| {
+            v_flex()
+                .overflow_hidden()
+                .when(now > 0., |this| this.h(px(now)))
+                .children(page.take())
+        })
+    }
+
     fn engine_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let now = self.settings.targets.first().copied();
+        let now = self.settings.targets.first();
+        let at = Provider::ALL.iter().position(|p| Some(p) == now);
         let tabs = Provider::ALL.map(|provider| {
             h_flex()
                 .id(provider.name())
                 .debug_selector(move || format!("agent-{}", provider.name()))
                 .role(Role::Tab)
                 .aria_label(provider.name())
-                .flex_1()
+                .w(px(TAB))
+                .h_full()
                 .justify_center()
                 .gap_1p5()
-                .py_1()
                 .rounded(cx.theme().radius)
                 .cursor_pointer()
-                .when(Some(provider) == now, |this| this.bg(cx.theme().secondary))
-                .hover(|this| this.bg(cx.theme().foreground.opacity(0.08)))
+                .hover(|this| this.bg(cx.theme().foreground.opacity(0.05)))
                 .child(dot(provider_color(provider)))
                 .child(provider.name())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.slid_from = None;
-                    this.set_worker(provider, cx);
-                }))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_worker(provider, cx)))
         });
-        h_flex().px_1p5().pt_1p5().gap_1().children(tabs)
+        let (radius, color) = (cx.theme().radius, cx.theme().secondary);
+        let thumb = at.map(|at| {
+            glide("agent-thumb", at as f32 * TAB, SLIDE, move |left| {
+                let thumb = div().absolute().left(px(left)).w(px(TAB)).h_full();
+                thumb.rounded(radius).bg(color)
+            })
+        });
+        h_flex()
+            .relative()
+            .mx_1p5()
+            .mt_1p5()
+            .h(px(TAB_HIGH))
+            .children(thumb)
+            .children(tabs)
     }
 
     fn back_row(
@@ -279,97 +343,183 @@ impl Workspace {
     }
 
     fn others_page(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let writer = self.settings.targets.first().copied();
+        let targets = &self.settings.targets;
+        let writer = targets.first().copied();
+        let what = to_user::what_happens(targets, self.settings.way());
         let others = Provider::ALL.into_iter().filter(|p| Some(*p) != writer);
-        let others: Vec<_> = others.map(|p| self.other_row(p, cx)).collect();
+        let others: Vec<_> = others.map(|p| self.other_card(p, cx)).collect();
         v_flex()
             .child(self.back_row(to_user::SECOND_AGENT, EnginePage::Effort, cx))
-            .child(v_flex().px_1p5().children(others))
-            .child(div().p_2().child(self.ways(cx)))
+            .child(
+                v_flex()
+                    .p(px(PAD))
+                    .pt_2()
+                    .gap_3()
+                    .child(h_flex().gap_2().children(others))
+                    .child(self.ways(cx))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_center()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(what),
+                    ),
+            )
     }
 
-    fn other_row(&self, provider: Provider, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn other_card(&self, provider: Provider, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let muted = cx.theme().muted_foreground;
         let color = provider_color(provider);
         let on = self.settings.targets.contains(&provider);
-        let engine = on.then(|| {
-            let level = self.engine(provider).effort;
-            h_flex()
-                .id("engine")
-                .role(Role::Button)
-                .aria_label(to_user::NO_MODEL)
-                .h_full()
-                .px_1()
-                .gap_0p5()
-                .rounded(cx.theme().radius)
-                .text_color(muted)
-                .hover(|this| {
-                    this.bg(cx.theme().foreground.opacity(0.1))
-                        .text_color(cx.theme().foreground)
-                })
-                .child(to_user::with_effort(&self.short_model(provider), &level))
-                .child(Icon::new(IconName::ChevronRight).xsmall())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.engine_of = Some(provider);
-                    this.open_engine_page(EnginePage::Effort, cx);
-                }))
+        let level = self.engine(provider).effort;
+        let model = h_flex()
+            .id("engine")
+            .role(Role::Button)
+            .aria_label(to_user::NO_MODEL)
+            .min_w_0()
+            .max_w_full()
+            .gap_0p5()
+            .text_xs()
+            .text_color(muted)
+            .hover(|this| this.text_color(cx.theme().foreground))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .child(to_user::with_effort(&self.short_model(provider), &level)),
+            )
+            .child(Icon::new(IconName::ChevronRight).xsmall())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                if !this.settings.targets.contains(&provider) {
+                    this.toggle_second(provider, cx);
+                }
+                this.engine_of = Some(provider);
+                this.open_engine_page(EnginePage::Effort, cx);
+            }));
+        let name = format!("second-{}", provider.name());
+        let radius = cx.theme().radius * 1.5;
+        let border = cx.theme().border;
+        let lit = glide(format!("lit-{name}"), f32::from(on), SLIDE, move |lit| {
+            let glow = div().absolute().inset_0().rounded(radius);
+            div()
+                .absolute()
+                .inset_0()
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(radius)
+                        .border_1()
+                        .border_color(border),
+                )
+                .child(
+                    glow.border_1()
+                        .border_color(color)
+                        .bg(color.opacity(0.16))
+                        .opacity(lit),
+                )
         });
-        let id = SharedString::from(format!("second-{}", provider.name()));
-        view::menu_row(id, provider.name(), cx)
-            .debug_selector(move || format!("second-{}", provider.name()))
-            .pr_1()
+        let mark = glide(format!("mark-{name}"), f32::from(on), SLIDE, move |lit| {
+            let side = 16.;
+            let check = div().absolute().inset_0().rounded_full().bg(color);
+            div()
+                .relative()
+                .flex_shrink_0()
+                .size(px(side))
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(muted.opacity(0.6 * (1. - lit))),
+                )
+                .child(
+                    check
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .opacity(lit)
+                        .child(
+                            Icon::new(IconName::Check)
+                                .size(px(4. + 7. * lit))
+                                .text_color(gpui_kit::white()),
+                        ),
+                )
+        });
+        v_flex()
+            .id(SharedString::from(name.clone()))
+            .debug_selector(move || name)
+            .role(Role::Button)
+            .aria_label(provider.name())
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .px(px(10.))
+            .py_2()
+            .gap_1()
+            .rounded(radius)
+            .cursor_pointer()
+            .hover(|this| this.bg(cx.theme().foreground.opacity(0.05)))
+            .child(lit)
             .child(
                 h_flex()
-                    .size(px(16.))
-                    .justify_center()
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(if on { color } else { muted })
-                    .when(on, |this| {
-                        this.bg(color).child(
-                            Icon::new(IconName::Check)
-                                .xsmall()
-                                .text_color(gpui_kit::white()),
-                        )
-                    }),
+                    .gap_1p5()
+                    .child(dot(color))
+                    .child(div().flex_1().child(provider.name()))
+                    .child(mark),
             )
-            .child(div().flex_1().child(provider.name()))
-            .children(engine)
+            .child(model)
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_second(provider, cx)))
     }
 
-    /// Visible even without a second agent, so that nothing moves when one is added.
     fn ways(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let muted = cx.theme().muted_foreground;
         let now = self.settings.way();
-        let ways = [Way::Checked, Way::Apart].map(|way| {
+        let mut left = 0.;
+        let mut place = (0., 0.);
+        let ways = WAYS.map(|(way, wide)| {
+            if way == now {
+                place = (left, wide);
+            }
+            left += wide;
             let label = to_user::way(way);
-            div()
+            h_flex()
                 .id(label)
+                .debug_selector(move || format!("way-{way:?}"))
                 .role(Role::Button)
                 .aria_label(label)
-                .flex_1()
-                .text_center()
-                .py_0p5()
-                .rounded(cx.theme().radius)
+                .w(px(wide))
+                .h_full()
+                .justify_center()
                 .text_xs()
-                .map(|this| match way == now {
-                    true => this.bg(cx.theme().background),
-                    false => this.text_color(muted),
+                .cursor_pointer()
+                .when(way != now, |this| {
+                    this.text_color(cx.theme().foreground.opacity(0.7))
+                        .hover(|this| this.text_color(cx.theme().foreground))
                 })
                 .child(label)
-                .when(now != Way::Alone, |this| {
-                    this.cursor_pointer()
-                        .hover(|this| this.text_color(cx.theme().foreground))
-                        .on_click(cx.listener(move |this, _, _, cx| this.choose_way(way, cx)))
-                })
+                .on_click(cx.listener(move |this, _, _, cx| this.choose_way(way, cx)))
+        });
+        let (left, wide) = place;
+        let color = cx.theme().foreground.opacity(0.16);
+        let thumb = glide("way-left", left, SLIDE, move |left| {
+            glide("way-wide", wide, SLIDE, move |wide| {
+                let thumb = div().absolute().top(px(2.)).bottom(px(2.));
+                thumb
+                    .left(px(left + 2.))
+                    .w(px(wide - 4.))
+                    .rounded_full()
+                    .bg(color)
+            })
         });
         h_flex()
-            .p_0p5()
-            .rounded(cx.theme().radius)
+            .relative()
+            .w(px(TRACK))
+            .h(px(28.))
+            .rounded_full()
             .bg(cx.theme().secondary)
-            .when(now == Way::Alone, |this| this.opacity(0.4))
+            .child(thumb)
             .children(ways)
     }
 
@@ -478,7 +628,6 @@ impl Workspace {
         let steps = model.efforts.len();
         let at = model.efforts.iter().position(|e| e.level == now);
         let to = place(at.unwrap_or(0), steps);
-        let from = self.slid_from.unwrap_or(to);
         let top = (REACH - BAR) / 2.;
         let dots = (0..steps).map(|step| {
             div()
@@ -521,29 +670,26 @@ impl Workspace {
                 }))
         });
         let color = provider_color(provider);
-        let moved = SharedString::from(format!("slide-{}-{now}", provider.name()));
-        let slide = || Animation::new(SLIDE).with_easing(ease_out_quint());
-        let between = move |delta: f32| from + (to - from) * delta;
-        let fill = div()
-            .absolute()
-            .left_0()
-            .top(px(top))
-            .h(px(BAR))
-            .rounded_full()
-            .bg(color)
-            .with_animation((moved.clone(), 0usize), slide(), move |this, delta| {
-                this.w(px(between(delta) + KNOB / 2.))
-            });
-        let knob = div()
-            .absolute()
-            .top(px((REACH - KNOB) / 2.))
-            .size(px(KNOB))
-            .rounded_full()
-            .bg(gpui_kit::white())
-            .shadow_md()
-            .with_animation((moved, 1usize), slide(), move |this, delta| {
-                this.left(px(between(delta) - KNOB / 2.))
-            });
+        let fill = glide("effort-fill", to, SLIDE, move |at| {
+            div()
+                .absolute()
+                .left_0()
+                .top(px(top))
+                .h(px(BAR))
+                .w(px(at + KNOB / 2.))
+                .rounded_full()
+                .bg(color)
+        });
+        let knob = glide("effort-knob", to, SLIDE, |at| {
+            div()
+                .absolute()
+                .left(px(at - KNOB / 2.))
+                .top(px((REACH - KNOB) / 2.))
+                .size(px(KNOB))
+                .rounded_full()
+                .bg(gpui_kit::white())
+                .shadow_md()
+        });
         div()
             .relative()
             .w(px(TRACK))
