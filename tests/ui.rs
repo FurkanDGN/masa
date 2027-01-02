@@ -707,6 +707,31 @@ read -r question; echo "$question" > "$here/denetim"; echo '{"id":10,"result":{"
 }
 
 #[gpui_kit::test]
+fn nothing_moves_under_the_pointer_when_agents_are_picked(cx: &mut TestAppContext) {
+    let (_world, workspace, cx) = open(cx, HANGS, &Provider::ALL);
+    let places = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        ["chip-Claude", "chip-ChatGPT", "chip-Gemini", "send"]
+            .map(|name| cx.debug_bounds(name).unwrap())
+    };
+    let before = places(cx);
+    for step in 0..5 {
+        workspace.update(cx, |w, cx| match step {
+            0 => w.toggle_target(Provider::Gemini, cx),
+            1 => w.let_do(Provider::Gemini, cx),
+            2 => w.let_others_check(false, cx),
+            3 => w.toggle_target(Provider::Chatgpt, cx),
+            _ => assert!(w.send("soru".into(), vec![Provider::Chatgpt], cx)),
+        });
+        let now = places(cx);
+        for (old, new) in before.iter().zip(&now) {
+            assert_eq!((old.origin.x, old.size), (new.origin.x, new.size), "{step}");
+        }
+    }
+    workspace.update(cx, |w, cx| w.stop("Esc", cx));
+}
+
+#[gpui_kit::test]
 fn a_refused_thing_can_be_allowed_for_good(cx: &mut TestAppContext) {
     let (world, workspace, cx) = open(cx, HANGS, &[Provider::Chatgpt]);
     let id = workspace.update(cx, |w, cx| {

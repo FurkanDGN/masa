@@ -359,7 +359,9 @@ pub const APART: &str = "Ayrı ayrı";
 pub const IN_TURN_TIP: &str = "İlki işi yapar, bitince öbürü yanlışını arar";
 pub const APART_TIP: &str =
     "Aynı anda, birbirini görmeden cevaplarlar; dosyaları yalnız ilki değiştirir";
-pub const SWAP: &str = "Yer değiştir";
+pub const LET_DO: &str = "İşi bu yapsın";
+pub const OWN_MODEL: &str = "Kendi modeli";
+pub const HAND_OVER: &str = "Devret";
 
 /// What an agent will do beside the others.
 pub fn role(first: bool, check: bool) -> &'static str {
@@ -376,14 +378,6 @@ pub const ENTER_SAYS_NOW: &str = "Çalışan ajan bunu işini bırakmadan okur."
 pub const ENTER_SAYS_AFTER: &str = "Şimdiki cevap bitince gider.";
 pub const CHECK_TIP: &str = "Yeni bölüm açar, bu cevabın yanlışını arar";
 pub const MERGE_TIP: &str = "Yeni bölüm açar, bütün cevaplardan tek cevap yazar · ⌘B";
-
-pub fn send_to(agent: Provider) -> &'static str {
-    match agent {
-        Provider::Claude => "Claude'a gönder",
-        Provider::Chatgpt => "ChatGPT'ye gönder",
-        Provider::Gemini => "Gemini'ye gönder",
-    }
-}
 
 pub fn waits_to_check(writer: Provider) -> String {
     format!("{} bitince denetleyecek", writer.name())
