@@ -363,7 +363,7 @@ impl Workspace {
     fn show_group_of(&mut self, job: &str, cx: &mut Context<Self>) {
         let group = self.project_of(job).filter(|_| !self.shelf.is_pinned(job));
         if let Some(group) = group {
-            self.rail_folds.open(Some(&group), cx.reduce_motion());
+            self.open_group(Side::Left, Some(&group), cx);
         }
         self.put_cursor(Some(Row::Job(job.into())), cx);
     }

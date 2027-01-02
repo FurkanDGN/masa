@@ -1,6 +1,10 @@
 use super::{list::Row, *};
 
 const FOLD: Duration = Duration::from_millis(240);
+/// Points per second, the same for every group however many chats it has.
+const SPEED: f32 = 1500.;
+/// The last stretch of the way, on which a group slows down.
+const BRAKE: f32 = 90.;
 pub(super) const ROW: f32 = 32.;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -26,10 +30,33 @@ impl From<Row> for Part {
     }
 }
 
+/// The edge of a group on its way, in points below its head.
 struct Move {
     from: f32,
     to: f32,
     since: Instant,
+}
+
+impl Move {
+    fn now(&self) -> f32 {
+        let way = self.to - self.from;
+        self.from + way.signum() * gone_way(way.abs(), self.since.elapsed().as_secs_f32())
+    }
+
+    fn is_over(&self) -> bool {
+        self.now() == self.to
+    }
+}
+
+fn gone_way(whole: f32, seconds: f32) -> f32 {
+    let brake = whole.min(BRAKE);
+    let steady = (whole - brake) / SPEED;
+    if seconds <= steady {
+        return seconds * SPEED;
+    }
+    let slow = 2. * brake / SPEED;
+    let left = (1. - (seconds - steady) / slow).max(0.);
+    whole - brake * left * left
 }
 
 /// Keeps the pressed row in its place on the screen while the list moves around it.
@@ -60,14 +87,6 @@ impl Folds {
         self.open.as_deref() == Some(id)
     }
 
-    /// How much of a group is out, from 0 to 1.
-    pub(super) fn share(&self, id: &str) -> f32 {
-        match self.moves.get(id) {
-            Some(way) => way.from + (way.to - way.from) * gone(way.since),
-            None => f32::from(self.is_open(id)),
-        }
-    }
-
     pub(super) fn is_seen(&self, id: &str) -> bool {
         self.is_open(id) || self.moves.contains_key(id)
     }
@@ -78,18 +97,39 @@ impl Folds {
         self.scroll.set_offset(Point::default());
     }
 
-    pub(super) fn open(&mut self, id: Option<&str>, still: bool) {
+    /// Opens a group with so many chats and closes the other one.
+    pub(super) fn open(&mut self, id: Option<&str>, count: usize, parts: &[Part], high: f32) {
         if self.open.as_deref() == id {
             return;
         }
         let since = Instant::now();
-        for (id, to) in [(self.open.clone(), 0.), (id.map(String::from), 1.)] {
-            if let Some(id) = id.filter(|_| !still) {
-                let from = self.share(&id);
-                self.moves.insert(id, Move { from, to, since });
-            }
+        if let Some(old) = self.open.clone() {
+            let head = Row::Project(old.clone());
+            let part = parts.iter().find(|part| part.row == head);
+            let out = part.map_or(0., |part| self.inside_high(part));
+            // What is below the edge of the list would only delay the closing.
+            let top = self.top_of(&head, parts).unwrap_or_default() + ROW;
+            let seen = high - top - f32::from(self.scroll.offset().y);
+            let from = out.min(seen.clamp(0., high));
+            self.moves.insert(
+                old,
+                Move {
+                    from,
+                    to: 0.,
+                    since,
+                },
+            );
+        }
+        if let Some(id) = id {
+            let from = self.moves.get(id).map_or(0., Move::now);
+            let to = (count as f32 * ROW).min(high);
+            self.moves.insert(id.into(), Move { from, to, since });
         }
         self.open = id.map(String::from);
+    }
+
+    pub(super) fn end_moves(&mut self) {
+        self.moves.clear();
     }
 
     /// Brings a row into sight.
@@ -122,7 +162,11 @@ impl Folds {
         let Row::Project(id) = &part.row else {
             return 0.;
         };
-        part.inside.len() as f32 * ROW * self.share(id)
+        let whole = part.inside.len() as f32 * ROW;
+        match self.moves.get(id) {
+            Some(way) => way.now().min(whole),
+            None => whole * f32::from(self.is_open(id)),
+        }
     }
 
     fn whole_high(&self, parts: &[Part]) -> f32 {
@@ -146,7 +190,7 @@ impl Folds {
 
     /// Moves the list on; true while another frame is needed.
     pub(super) fn step(&mut self, parts: impl Fn(&Self) -> Vec<Part>) -> bool {
-        self.moves.retain(|_, way| way.since.elapsed() < FOLD);
+        self.moves.retain(|_, way| !way.is_over());
         let moving = !self.moves.is_empty();
         if self.hold.is_none() && self.sought.is_none() {
             return moving;
@@ -174,7 +218,7 @@ impl Folds {
         if self
             .hold
             .as_ref()
-            .is_some_and(|hold| hold.since.elapsed() >= FOLD)
+            .is_some_and(|hold| !moving && hold.since.elapsed() >= FOLD)
         {
             self.hold = None;
         }
@@ -227,15 +271,31 @@ impl Workspace {
     }
 
     pub(super) fn toggle_group(&mut self, side: Side, id: &str, cx: &mut Context<Self>) {
-        let still = cx.reduce_motion();
-        let mut folds = std::mem::take(self.folds_mut(side));
-        let before = self.parts(side, &folds);
-        let opens = !folds.is_open(id);
-        let count = if opens { self.jobs_in(id).len() } else { 0 };
-        folds.hold(Row::Project(id.into()), &before, count);
-        folds.open(opens.then_some(id), still);
-        *self.folds_mut(side) = folds;
+        let opens = !self.folds(side).is_open(id);
+        let parts = self.parts(side, self.folds(side));
+        let count = if opens { self.count_in(side, id) } else { 0 };
+        let row = Row::Project(id.into());
+        self.folds_mut(side).hold(row, &parts, count);
+        self.open_group(side, opens.then_some(id), cx);
+    }
+
+    pub(super) fn open_group(&mut self, side: Side, id: Option<&str>, cx: &mut Context<Self>) {
+        let count = id.map_or(0, |id| self.count_in(side, id));
+        let parts = self.parts(side, self.folds(side));
+        let folds = self.folds_mut(side);
+        let high = f32::from(folds.scroll.bounds().size.height);
+        folds.open(id, count, &parts, high);
+        if cx.reduce_motion() {
+            folds.end_moves();
+        }
         cx.notify();
+    }
+
+    /// Pinned chats stand above the groups of the left list.
+    fn count_in(&self, side: Side, id: &str) -> usize {
+        let apart = |job: &&Job| side == Side::Left && self.shelf.is_pinned(&job.id);
+        let jobs = self.jobs_in(id).into_iter();
+        jobs.filter(|job| !apart(job)).count()
     }
 
     /// The wheel takes over from a list that is still moving.
@@ -281,5 +341,38 @@ impl Workspace {
             top += inside;
         }
         lines
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Folds, Part, ROW, Row, SPEED, gone_way};
+
+    #[test]
+    fn every_group_opens_at_the_same_speed() {
+        for seconds in [0.01, 0.03, 0.05] {
+            let (some, many) = (gone_way(200., seconds), gone_way(700., seconds));
+            assert!((some - many).abs() < 0.01, "{some} {many}");
+        }
+        for whole in [0., 32., 90., 700.] {
+            assert_eq!(gone_way(whole, 1.), whole);
+        }
+        let last = gone_way(700., 0.46) - gone_way(700., 0.45);
+        assert!(last < SPEED * 0.01, "sonunda yavaşlar");
+    }
+
+    #[test]
+    fn the_open_group_closes_step_by_step() {
+        let parts = ["a", "b"].map(|id| Part {
+            inside: vec![Row::NewProject; 10],
+            ..Part::from(Row::Project(id.into()))
+        });
+        let mut folds = Folds::default();
+        folds.open(Some("a"), 10, &parts, 600.);
+        folds.end_moves();
+        assert_eq!(folds.inside_high(&parts[0]), 10. * ROW);
+        folds.open(Some("b"), 10, &parts, 600.);
+        assert!(folds.inside_high(&parts[0]) > 5. * ROW);
+        assert!(folds.inside_high(&parts[1]) < 5. * ROW);
     }
 }

@@ -1227,8 +1227,11 @@ impl Workspace {
         let waiting = !open && jobs.iter().any(|j| j.waiting().is_some());
         let running = !open && jobs.iter().any(|j| j.is_running() || j.busy);
         let (accent, muted) = (cx.theme().primary, cx.theme().muted_foreground);
-        let turned = radians(folds.share(id) * std::f32::consts::FRAC_PI_2);
-        let folded = Icon::new(IconName::ChevronRight).rotate(turned);
+        let arrow = SharedString::from(format!("arrow-{id}"));
+        let folded = glide(arrow, f32::from(open), SLIDE, move |turn| {
+            let icon = Icon::new(IconName::ChevronRight).xsmall().text_color(muted);
+            icon.rotate(radians(turn * std::f32::consts::FRAC_PI_2))
+        });
         let icon = match open {
             _ if project.loose => Lucide::MessagesSquare,
             true => Lucide::FolderOpen,
@@ -1271,6 +1274,9 @@ impl Workspace {
         .child(whole_name("name", project.name.clone(), project.name.clone(), 0.).flex_1())
         .when(waiting && left, |this| {
             let unread = div().flex_shrink_0().text_xs().child(to_user::UNREAD_HERE);
+            let unread = unread.when(!loose, |this| {
+                this.group_hover("project", |this| this.opacity(0.))
+            });
             this.child(unread.text_color(cx.theme().warning))
         })
         .when(waiting && !left, |this| {
@@ -1288,9 +1294,9 @@ impl Workspace {
             let area = div().flex_shrink_0().max_w(px(90.)).truncate().child(area);
             area.text_xs().text_color(muted)
         }))
-        .child(div().pr_1().child(folded.xsmall().text_color(muted)))
+        .child(div().pr_1().child(folded))
         .when(left && !loose, |this| {
-            this.child(self.row_button("project", NEW_HERE + 20., menu.clone(), cx))
+            this.child(self.row_button("project", NEW_HERE + 26., menu.clone(), cx))
         })
         .child(
             h_flex()
