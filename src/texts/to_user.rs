@@ -749,6 +749,7 @@ pub fn time_left(seconds: u64) -> String {
 }
 
 pub const GOES_ON_AT_RESET: &str = "Limit yenilenince devam edecek";
+pub const OPENED_AGAIN: &str = "Masa yeniden açıldı, devam ediyor";
 pub const LIMIT_STARTED_OVER: &str = "Limit yenilendi, devam ediyor";
 
 pub fn job_rests(title: &str) -> String {

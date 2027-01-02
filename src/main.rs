@@ -8,7 +8,7 @@ use masa::{
     store::{Settings, Store},
     texts::to_user,
     trace,
-    ui::{self, Backend, Workspace},
+    ui::{self, Backend, Screen, Workspace},
 };
 use std::{os::unix::process::CommandExt as _, path::Path, process::Command};
 
@@ -80,6 +80,7 @@ fn main() -> Result<()> {
         anyhow::bail!(to_user::ALREADY_OPEN);
     };
     store.tidy();
+    let screen = Screen::load(&root);
     let backend = Backend {
         store,
         agents: Agents::find(root),
@@ -92,8 +93,11 @@ fn main() -> Result<()> {
             gpui_kit::init(cx);
             cx.set_reduce_motion(system_reduces_motion());
             ui::bind_keys(cx);
+            let usual = || WindowBounds::centered(None, size(px(1120.), px(760.)), cx);
+            let (bounds, display) = screen.window(cx).unzip();
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::centered(None, size(px(1120.), px(760.)), cx)),
+                window_bounds: Some(bounds.unwrap_or_else(usual)),
+                display_id: display,
                 window_min_size: Some(size(px(720.), px(480.))),
                 titlebar: Some(TitlebarOptions {
                     title: Some(to_user::APP.into()),
@@ -106,6 +110,7 @@ fn main() -> Result<()> {
                 window.observe_window_appearance(ui::follow_system).detach();
                 cx.new(|cx| {
                     let mut workspace = Workspace::new(backend, window, cx);
+                    workspace.come_back(window, cx);
                     workspace.start_helper(cx);
                     workspace.listen_for_clicks(window, cx);
                     workspace.start_island(window, cx);

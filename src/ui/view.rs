@@ -2424,6 +2424,11 @@ impl Workspace {
         if !single && place.size.is_none() && answer.status != AnswerStatus::Running {
             (place.loose, place.size) = (true, Some(size));
         }
+        if let Some((top, since)) = &mut place.back {
+            place.scroll.set_offset(point(px(0.), *top));
+            let since = *since.get_or_insert_with(Instant::now);
+            place.back.take_if(|_| since.elapsed() >= SETTLE);
+        }
         let left = place.scroll.max_offset().y + place.scroll.offset().y;
         let at_end = left <= px(AT_END);
         let settled = |at: &mut Instant| at.elapsed() > unfold::FOLD * 2;
@@ -2849,6 +2854,7 @@ impl Workspace {
                 page_scrolls(event, window);
                 if let Some(place) = this.places.get_mut(&wheeled) {
                     place.moved = true;
+                    place.back = None;
                 }
                 cx.notify();
             }))
@@ -3015,7 +3021,7 @@ impl Workspace {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             match saved {
-                                true => this.open_notes(Some(&save_key), window, cx),
+                                true => this.open_notes(Some(note_id(&save_key)), window, cx),
                                 false => this.save_to_beyin(save_key.clone(), cx),
                             }
                         })),

@@ -182,13 +182,13 @@ impl Store {
                 Ok(mut job) => {
                     for answer in job.turns.iter_mut().flat_map(|t| &mut t.answers) {
                         if answer.status == AnswerStatus::Running {
-                            answer.status = AnswerStatus::Stopped;
+                            (answer.status, answer.cut) = (AnswerStatus::Stopped, true);
+                            let steps = answer.steps.iter_mut();
+                            steps.for_each(|step| step.running = false);
                         }
                     }
-                    if !job.queue.is_empty() {
-                        let unsent = job.queue.drain(..).chain([job.draft.clone()]);
-                        let unsent: Vec<_> = unsent.filter(|text| !text.is_empty()).collect();
-                        job.draft = attach::merge(&unsent);
+                    if !job.was_cut() {
+                        job.take_back_queue();
                     }
                     jobs.push(job);
                 }
@@ -259,7 +259,7 @@ impl Store {
     }
 }
 
-fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
+pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     let bytes = fs::read(path).with_context(|| to_user::not_read(path))?;
     serde_json::from_slice(&bytes).with_context(|| to_user::broken(path))
 }

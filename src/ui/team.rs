@@ -42,7 +42,7 @@ pub(super) struct Away {
 }
 
 /// The agents picked for a swarm that is not started yet.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Crew {
     pub counts: [usize; 3],
     pub minutes: u64,

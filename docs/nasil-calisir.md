@@ -11,6 +11,7 @@ Masa tek bir Rust programıdır. Aynı program pencere, ajanlara verilen MCP sun
 | `src/ui/desk.rs` | Ana ekran ve maskotla konuşma |
 | `src/ui/list.rs` | Sol taraftaki sohbet listesi |
 | `src/ui/recents.rs` | Son sohbetler |
+| `src/ui/screen.rs` | Açılışta son ekran ve yarım kalan işler |
 | `src/ui/aside.rs` | Bildirim kartları, çalışan sohbetler menüsü |
 | `src/ui/settings.rs` | Ayarlar |
 | `src/ui/show.rs`, `src/figure.rs` | Çizimler |
@@ -44,6 +45,7 @@ Konum: `~/Library/Application Support/masa`. `MASA_HOME` ile değişir.
 | --- | --- |
 | `jobs/`, `arsiv/`, `arsiv.json` | Sohbetler ve arşiv |
 | `duzen.json` | Alanlar, projeler |
+| `ekran.json` | Son ekran |
 | `settings.json` | Ayarlar |
 | `bakilanlar.json` | Son sohbetlerin sırası |
 | `izinler.json` | Kalıcı izinler ve reddedilenler |

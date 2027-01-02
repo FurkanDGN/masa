@@ -423,6 +423,11 @@ pub fn finished_behind(id: u64, output: &str) -> String {
 pub const LIMIT_STARTED_OVER: &str = "Kullanıcı yazmadı. Kullanım limitin dolduğu için yarıda kalmıştın, limit yenilendi. \
 Kaldığın yerden sürdür; yaptığını yeniden yapma.";
 
+pub const OPENED_AGAIN: &str = "Kullanıcı yazmadı. Masa kapandığı için yarıda kalmıştın, şimdi yeniden açıldı. \
+Kaldığın yerden sürdür; yaptığını yeniden yapma.";
+pub const OPENED_AGAIN_SAID: &str = "Masa kapandığı için yarıda kalmıştın, şimdi yeniden açıldı. \
+Kaldığın yerden sürdür, yaptığını yeniden yapma. Kullanıcı bu arada şunu yazmıştı:";
+
 pub fn so_far(asked: &str, answered: &str, said: &str) -> String {
     let answered = match answered.trim() {
         "" => String::new(),

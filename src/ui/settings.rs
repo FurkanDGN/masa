@@ -68,8 +68,8 @@ struct Link {
     message: Option<SharedString>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Tab {
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) enum Tab {
     Agents,
     Permits,
     Connections,
@@ -196,6 +196,15 @@ impl SettingsPage {
             installed_vault,
             installing,
         }
+    }
+
+    pub(super) fn tab(&self) -> Tab {
+        self.tab
+    }
+
+    pub(super) fn show_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        self.tab = tab;
+        cx.notify();
     }
 
     pub fn show_window_tab(&mut self, cx: &mut Context<Self>) {
