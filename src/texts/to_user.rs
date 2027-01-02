@@ -161,8 +161,15 @@ pub const MERGE: &str = "Birleştir";
 pub const RETRY: &str = "Tekrar dene";
 pub const COPY: &str = "Kopyala";
 pub const COPIED: &str = "Kopyalandı.";
-pub const SAVED_TO_NOTES: &str = "Kaydedildi, notu aç";
-pub const NOTE_GONE: &str = "Kaydedilen not bulunamadı.";
+pub const SAVED_TO_NOTES: &str = "Kaydedildi, aç";
+pub const QUESTION: &str = "Soru: ";
+pub const NO_SAVED_NOTES: &str =
+    "Kayıt yok. Bir cevabın altındaki kaydet düğmesine basınca burada listelenir.";
+pub const CHAT_IS_GONE: &str = "Bu sohbet silinmiş.";
+pub const GO_TO_CHAT: &str = "Sohbete git";
+pub const OPEN_FILE: &str = "Dosyayı aç";
+pub const OPEN_FOLDER: &str = "Klasörü aç";
+pub const LIST_OPTIONS: &str = "Sırala, alan ekle, çöp kutusu";
 
 pub fn save_to(vault: &Path) -> String {
     let name = vault.file_name().unwrap_or_default().to_string_lossy();
@@ -336,7 +343,10 @@ pub fn not_on_this_mac(program: &str) -> String {
 }
 
 pub fn saved_answer(question: &str, author: Provider, answer: &str) -> String {
-    format!("Soru: {question}\n\n{} cevabı:\n{answer}", author.name())
+    format!(
+        "{QUESTION}{question}\n\n{} cevabı:\n{answer}",
+        author.name()
+    )
 }
 
 pub fn answer_of(provider: Provider) -> String {

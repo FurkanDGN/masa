@@ -174,7 +174,7 @@ impl Workspace {
 
     fn recent_line(&self, job: &Job, cx: &mut Context<Self>) -> AnyElement {
         let id = job.id.clone();
-        let here = self.settings_page.is_none() && self.selected.as_ref() == Some(&id);
+        let here = !self.page_is_open() && self.selected.as_ref() == Some(&id);
         let mark = match (job.waiting(), job.working()) {
             (Some(Waiting::Asking), _) => Some(dot(cx.theme().warning).into_any_element()),
             (Some(Waiting::Failed), _) => Some(dot(cx.theme().danger).into_any_element()),

@@ -559,6 +559,46 @@ fn the_attach_button_lists_files_and_a_second_click_takes_one_back(cx: &mut Test
 }
 
 #[gpui_kit::test]
+fn saved_answers_are_listed_and_lead_back_to_their_chat(cx: &mut TestAppContext) {
+    cx.update(ui::bind_keys);
+    let (_world, workspace, cx) = open(cx, ANSWERS, &[Provider::Chatgpt]);
+    workspace.update(cx, |w, cx| {
+        assert!(w.send("bir".into(), vec![Provider::Chatgpt], cx));
+    });
+    settle(&workspace, cx);
+    let vault = tempfile::tempdir().unwrap();
+    let receipts = vault.path().join("receipts");
+    fs::create_dir(&receipts).unwrap();
+    let id = workspace.read_with(cx, |w, _| w.recents()[0].id.clone());
+    let note = format!("---\n{{\"event_id\": \"masa-{id}-0-0\"}}\n---\nSoru: bir\n\nCevap\n");
+    fs::write(receipts.join("x.md"), note).unwrap();
+    let key = (id.clone(), 0, 0);
+    cx.update(|window, cx| {
+        workspace.update(cx, |w, cx| {
+            w.settings.vault = Some(vault.path().into());
+            w.open_notes(Some(&key), window, cx);
+            assert!(w.page_is_open());
+        })
+    });
+    let opened = |cx: &mut VisualTestContext| {
+        workspace.read_with(cx, |w, cx| {
+            w.notes_page().unwrap().read(cx).opened().cloned()
+        })
+    };
+    for _ in 0..500 {
+        cx.run_until_parked();
+        if opened(cx).is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let note = opened(cx).expect("not listelenmedi");
+    assert_eq!((note.title.as_str(), note.job), ("bir", Some(id)));
+    cx.simulate_keystrokes("escape");
+    assert!(!workspace.read_with(cx, |w, _| w.page_is_open()));
+}
+
+#[gpui_kit::test]
 fn the_right_edge_opens_what_was_looked_at_last(cx: &mut TestAppContext) {
     let (world, workspace, cx) = open(cx, ANSWERS, &[Provider::Chatgpt]);
     for prompt in ["bir", "iki", "üç"] {

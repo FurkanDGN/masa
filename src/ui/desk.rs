@@ -202,7 +202,7 @@ impl Workspace {
                         this.save_follow(cx);
                     }
                     this.talk.offers = reply.offers;
-                    if reply.now && this.selected.is_none() && this.settings_page.is_none() {
+                    if reply.now && this.selected.is_none() && !this.page_is_open() {
                         this.take_offer(0, window, cx);
                     }
                 }

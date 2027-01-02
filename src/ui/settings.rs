@@ -43,6 +43,8 @@ pub enum SettingsEvent {
     Vault(Option<PathBuf>),
     InstallVault,
     SignIn(String, String),
+    Keys,
+    Trash,
     Close,
 }
 
@@ -816,7 +818,18 @@ impl Render for SettingsPage {
                     .child(
                         h_flex()
                             .justify_between()
-                            .child(div().text_xl().child(to_user::SETTINGS))
+                            .gap_2()
+                            .child(div().flex_1().text_xl().child(to_user::SETTINGS))
+                            .child(
+                                Button::new("keys").ghost().label(to_user::KEYS).on_click(
+                                    cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Keys)),
+                                ),
+                            )
+                            .child(
+                                Button::new("trash").ghost().label(to_user::TRASH).on_click(
+                                    cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Trash)),
+                                ),
+                            )
                             .child(close.on_click(
                                 cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Close)),
                             )),
