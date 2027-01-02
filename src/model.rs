@@ -653,6 +653,12 @@ mod tests {
     }
 
     #[test]
+    fn the_guide_for_servers_names_the_real_file() {
+        let guide = crate::texts::to_model::adding_servers(&"/ev/mcp.json");
+        assert!(guide.contains("yol = \"/ev/mcp.json\"") && !guide.contains("{dosya}"));
+    }
+
+    #[test]
     fn waiting_puts_failures_first_and_ignores_running() {
         let mut job = Job::new("a");
         job.unread = true;
