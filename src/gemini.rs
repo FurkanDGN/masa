@@ -180,6 +180,10 @@ impl Talk {
                 self.part = part.into();
                 vec![Event::Text(format!("{gap}{text}"))]
             }
+            Some("agent_thought_chunk") => match update["content"]["text"].as_str() {
+                Some(text) if !text.is_empty() => vec![Event::Thought(text.into())],
+                _ => vec![],
+            },
             Some("tool_call") => vec![step(id, &update["name"], &update["rawInput"])],
             Some("tool_call_update") => {
                 let failed = match update["status"].as_str() {

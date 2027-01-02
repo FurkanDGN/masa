@@ -1042,8 +1042,7 @@ fn said(job: &Job) -> String {
     let Some(answer) = answer else {
         return String::new();
     };
-    let from = answer.steps.iter().map(|step| step.at).max().unwrap_or(0);
-    let last = answer.text[answer.text.floor_char_boundary(from)..].trim();
+    let last = answer.last_words().trim();
     match answer.status == AnswerStatus::Done && !last.is_empty() {
         true => last.into(),
         false => answer.told(),

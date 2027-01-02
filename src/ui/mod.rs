@@ -1,6 +1,7 @@
 mod aside;
 pub mod desk;
 mod engine;
+mod gauge;
 mod glide;
 mod halves;
 mod list;
@@ -305,6 +306,7 @@ pub enum Menu {
     Folders,
     Files,
     Engine,
+    Limits,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -388,7 +390,6 @@ pub struct Workspace {
     picked: HashMap<PathBuf, PathBuf>,
     watches: Vec<Watch>,
     looking_at: HashSet<String>,
-    show_limits: bool,
     attached: Vec<PathBuf>,
     written: HashMap<AnswerKey, Vec<Piece>>,
     picks: HashMap<AnswerKey, BTreeMap<usize, usize>>,
@@ -601,7 +602,6 @@ impl Workspace {
             picked: HashMap::new(),
             watches: Vec::new(),
             looking_at: HashSet::new(),
-            show_limits: false,
             written: HashMap::new(),
             picks: HashMap::new(),
             shows: HashMap::new(),
@@ -1120,14 +1120,6 @@ impl Workspace {
         true
     }
 
-    fn toggle_limits(&mut self, cx: &mut Context<Self>) {
-        self.show_limits = !self.show_limits;
-        if self.show_limits {
-            self.read_limits(LIMITS_FRESH, cx);
-        }
-        cx.notify();
-    }
-
     fn read_models(&mut self, cx: &mut Context<Self>) {
         if now_millis() < self.models_read_at.saturating_add(MODELS_APART) {
             return;
@@ -1180,6 +1172,7 @@ impl Workspace {
                 self.read_models(cx);
                 self.read_limits(LIMITS_FRESH, cx);
             }
+            Menu::Limits => self.read_limits(LIMITS_FRESH, cx),
         }
         cx.notify();
     }
@@ -1379,16 +1372,6 @@ impl Workspace {
             })
             .detach();
         }
-    }
-
-    fn highest_limit(&self, provider: Provider) -> Option<u32> {
-        let limits = self.limits.get(&provider)?.as_ref().ok()?;
-        let now = now_millis() / 1000;
-        let current = limits.iter().filter(|l| l.resets.is_none_or(|at| at > now));
-        current
-            .map(|l| l.used)
-            .max()
-            .filter(|used| *used >= NEARLY_FULL)
     }
 
     pub fn watch(&mut self, cx: &mut Context<Self>) {
@@ -1924,7 +1907,7 @@ impl Workspace {
     }
 
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.menu == Some(Menu::Engine) {
+        if matches!(self.menu, Some(Menu::Engine | Menu::Limits)) {
             self.escaped = Some(Instant::now());
             self.close_menu();
             cx.notify();
@@ -1932,10 +1915,6 @@ impl Workspace {
         }
         if self.reply_box.focus_handle(cx).is_focused(window) {
             self.dismiss_toast(window, cx);
-            return;
-        }
-        if std::mem::take(&mut self.show_limits) {
-            cx.notify();
             return;
         }
         // Ignore key repeat: one press must not both close a panel and stop the agent.
@@ -2787,7 +2766,15 @@ impl Workspace {
         let (mut session, mut lost_session) = (None, false);
         let mut limited = None;
         for event in events {
+            if !matches!(event, Event::Thought(_) | Event::Progress { .. }) {
+                answer.end_thought();
+            }
             match event {
+                Event::Thought(text) => {
+                    let before = answer.steps.len();
+                    answer.think(&text);
+                    added |= answer.steps.len() > before;
+                }
                 Event::Text(text) => {
                     answer.text.push_str(&text);
                     added = true;
@@ -2797,9 +2784,15 @@ impl Workspace {
                     tool,
                     what,
                     detail,
+                }
+                | Event::Draft {
+                    id,
+                    tool,
+                    what,
+                    detail,
                 } => {
                     let at = answer.text.len();
-                    answer.steps.push(Step {
+                    answer.take_step(Step {
                         tool: Some(tool),
                         detail,
                         id,

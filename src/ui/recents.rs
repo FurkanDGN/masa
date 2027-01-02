@@ -189,7 +189,7 @@ impl Workspace {
             (Some(Waiting::Asking), _) => Some(to_user::ASKING),
             (Some(Waiting::Failed), _) => Some(to_user::FAILED),
             (Some(Waiting::Finished), _) => Some(to_user::FINISHED),
-            (None, Some(_)) => Some(to_user::WRITING),
+            (None, Some(answer)) => Some(super::view::busy_with(answer)),
             (None, None) => None,
         };
         let ago = to_user::ago(now_millis().saturating_sub(job.updated_at));

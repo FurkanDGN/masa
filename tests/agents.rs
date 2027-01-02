@@ -105,6 +105,7 @@ fn claude_waits_for_what_went_behind() {
 fn reads_codex() {
     let lines = r#"{"type":"thread.started","thread_id":"t1"}
 {"type":"item.completed","item":{"type":"agent_message","text":"bakıyorum"}}
+{"type":"item.completed","item":{"id":"i0","type":"reasoning","text":"Önce listele."}}
 {"type":"item.started","item":{"id":"i1","type":"command_execution","command":"/bin/zsh -lc 'cd /a && B=1; ls -a'"}}
 {"type":"item.completed","item":{"id":"i1","type":"command_execution","aggregated_output":"yok\n","exit_code":1}}
 {"type":"item.completed","item":{"type":"agent_message","text":"oldu"}}
@@ -112,6 +113,7 @@ fn reads_codex() {
     let expected = vec![
         Event::Session("t1".into()),
         text("bakıyorum"),
+        Event::Thought("Önce listele.\n\n".into()),
         Event::Step {
             id: "i1".into(),
             tool: Tool::Run,
@@ -877,4 +879,31 @@ async fn sub_agents_work_while_their_chief_goes_on() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!("cevap gelmedi");
+}
+
+#[test]
+fn shows_claude_thinking_and_calling_before_the_call_is_whole() {
+    let lines = r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"thinking","thinking":""}}}
+{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":""}}}
+{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"Önce bak"}}}
+{"type":"stream_event","event":{"type":"content_block_stop"}}
+{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","id":"w","name":"Write","input":{}}}}
+{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":""}}}
+{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\"file_path\": \"/a/b.txt\", \"con"}}}
+{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"tent\": \"bir\\niki ve \\"}}}
+{"type":"stream_event","event":{"type":"content_block_stop"}}
+{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","id":"c","name":"mcp__masa__calistir","input":{}}}}"#;
+    let draft = |id: &str, tool, what: &str, detail: &str| Event::Draft {
+        id: id.into(),
+        tool,
+        what: what.into(),
+        detail: detail.into(),
+    };
+    let expected = [
+        Event::Thought("Önce bak".into()),
+        draft("w", Tool::Write, "", ""),
+        draft("w", Tool::Write, "b.txt", "/a/b.txt\n\nbir\niki ve"),
+        draft("c", Tool::Run, "", ""),
+    ];
+    assert_eq!(read(Provider::Claude, lines), expected);
 }

@@ -64,6 +64,16 @@ fn only_background_left(answer: &Answer) -> bool {
     answer.works_behind() && quiet && spoke
 }
 
+pub(super) fn busy_with(answer: &Answer) -> &'static str {
+    let step = answer.steps.last().filter(|s| answer.text.len() <= s.at);
+    match step.and_then(|step| step.tool) {
+        Some(Tool::Think) => to_user::THINKING,
+        Some(_) if step.is_some_and(|step| step.running) => to_user::WORKING,
+        _ if step.is_some() || answer.text.is_empty() => to_user::THINKING,
+        _ => to_user::WRITING,
+    }
+}
+
 pub(super) fn doing(job: &Job) -> String {
     match (job.waiting(), job.working()) {
         (Some(Waiting::Asking), _) => to_user::ASKING.into(),
@@ -75,6 +85,7 @@ pub(super) fn doing(job: &Job) -> String {
             }
             let step = answer.steps.last().filter(|s| answer.text.len() <= s.at);
             match step.and_then(|s| Some((s.tool?, s))) {
+                Some((Tool::Think, _)) => to_user::THINKING.into(),
                 Some((tool, step)) => to_user::step(tool, &step.what, step.running),
                 None if answer.text.is_empty() => to_user::THINKING.into(),
                 None => to_user::WRITING.into(),
@@ -91,10 +102,8 @@ pub(super) fn last_words(job: &Job) -> String {
         if let Some(error) = &answer.error {
             return error.clone();
         }
-        let from = answer.steps.iter().map(|s| s.at).max().unwrap_or(0);
-        let from = answer.text.floor_char_boundary(from);
         let mut words = String::new();
-        for part in crate::figure::split(&answer.text[from..], false) {
+        for part in crate::figure::split(answer.last_words(), false) {
             if let crate::figure::Part::Text(text) = part {
                 words.push_str(text);
             }
@@ -1340,14 +1349,15 @@ impl Workspace {
         let running = job
             .turns
             .last()
-            .and_then(|t| t.answers.iter().find(|a| a.status == AnswerStatus::Running))
-            .map(|a| a.provider);
+            .and_then(|t| t.answers.iter().find(|a| a.status == AnswerStatus::Running));
+        let busy = running.map(busy_with);
+        let running = running.map(|a| a.provider);
         let state = match waiting {
             _ if days_left.is_some() => None,
             Some(Waiting::Asking) => Some(to_user::ASKING),
             Some(Waiting::Failed) => Some(to_user::FAILED),
             Some(Waiting::Finished) => Some(to_user::FINISHED),
-            None if running.is_some() => Some(to_user::WRITING),
+            None if busy.is_some() => busy,
             None if job.busy => Some(to_user::WORKING),
             None if parked => Some(to_user::PARKED),
             None => None,
@@ -1777,8 +1787,10 @@ impl Workspace {
         let muted = cx.theme().muted_foreground;
         let group = (key.clone(), start, true);
         let open = self.open_steps.contains(&group);
-        let head = (steps.len() > FEW).then(|| {
-            let tools: Vec<_> = steps.iter().filter_map(|s| s.tool).collect();
+        let thinks = |step: &Step| step.tool == Some(Tool::Think);
+        let tools: Vec<_> = steps.iter().filter_map(|s| s.tool).collect();
+        let calls = tools.iter().filter(|tool| **tool != Tool::Think).count();
+        let head = (calls > FEW).then(|| {
             let arrow = if open {
                 IconName::ChevronDown
             } else {
@@ -1805,7 +1817,10 @@ impl Workspace {
         };
         let rows = steps.iter().enumerate();
         let errand = |step: &Step| to_user::names_of_sub_agents(&step.what).is_some();
-        let rows = rows.filter(|(ix, step)| *ix >= shown || step.running || errand(step));
+        let thought = steps.iter().rposition(thinks).filter(|_| live);
+        let rows = rows.filter(|(ix, step)| {
+            *ix >= shown || step.running || errand(step) || thought == Some(*ix)
+        });
         let rows = rows.map(|(ix, step)| {
             if let Some(team) = self.sub_agents_view(key, step, cx) {
                 return team;
@@ -1813,6 +1828,11 @@ impl Workspace {
             let one = (key.clone(), start + ix, false);
             let open = self.open_steps.contains(&one);
             let tool = step.tool.unwrap_or(Tool::Other);
+            if tool == Tool::Think {
+                let name = format!("{id}-{ix}");
+                let latest = thought == Some(ix);
+                return self.thought_view(&name, step, one, latest, color, cx);
+            }
             let icon = match tool {
                 Tool::Read => Icon::new(IconName::BookOpen),
                 Tool::Write => Icon::new(IconName::FileText),
@@ -1821,7 +1841,7 @@ impl Workspace {
                 Tool::Find => Icon::new(IconName::Search),
                 Tool::Open => Icon::new(IconName::FolderOpen),
                 Tool::Board => Icon::new(gpui_kit::assets::IconName::MessageSquare),
-                Tool::Use | Tool::Other => Icon::new(IconName::Settings2),
+                Tool::Use | Tool::Think | Tool::Other => Icon::new(IconName::Settings2),
             };
             let mark = match (step.running, step.failed) {
                 (true, _) => {
@@ -1919,11 +1939,11 @@ impl Workspace {
                 let whole = scroll_box(SharedString::from(format!("whole-{id}-{ix}")), whole);
                 div().ml_6().my_1().child(whole.on(ground, radius))
             });
-            let last = step
-                .output
-                .lines()
-                .rev()
-                .find(|line| !line.trim().is_empty());
+            let written = match tool == Tool::Write && step.running {
+                true => &step.detail,
+                false => &step.output,
+            };
+            let last = written.lines().rev().find(|line| !line.trim().is_empty());
             let last = last.filter(|_| step.running && !open).map(|last| {
                 div()
                     .ml_6()
@@ -1943,6 +1963,68 @@ impl Workspace {
             .text_color(muted)
             .children(head)
             .children(rows)
+            .into_any_element()
+    }
+
+    fn thought_view(
+        &self,
+        name: &str,
+        step: &Step,
+        key: (AnswerKey, usize, bool),
+        latest: bool,
+        color: Hsla,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        const SHORT: usize = 320;
+        let long = step.detail.chars().count() > SHORT;
+        let opens = !step.running && (long || !latest);
+        let open = self.open_steps.contains(&key);
+        let text = step.detail.trim().replace("**", "");
+        let text = match long && !open && !step.running {
+            true => text.chars().take(SHORT).collect::<String>() + "…",
+            false => text,
+        };
+        let mark = match step.running {
+            true => {
+                let dot = breathing_dot(SharedString::from(format!("thinks-{name}")), color);
+                div().px_1().child(dot).into_any_element()
+            }
+            false => Icon::new(gpui_kit::assets::IconName::Brain)
+                .small()
+                .into_any_element(),
+        };
+        let head = h_flex()
+            .id(SharedString::from(format!("thought-{name}")))
+            .gap_2()
+            .py_0p5()
+            .child(mark)
+            .child(to_user::step(Tool::Think, "", step.running))
+            .when(opens, |this| {
+                let arrow = match open {
+                    true => IconName::ChevronDown,
+                    false => IconName::ChevronRight,
+                };
+                this.role(Role::Button)
+                    .cursor_pointer()
+                    .hover(|this| this.text_color(cx.theme().foreground))
+                    .child(Icon::new(arrow).xsmall())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_steps(key.clone(), cx)
+                    }))
+            });
+        v_flex()
+            .debug_selector(|| "thought".into())
+            .w_full()
+            .pb_1()
+            .child(head)
+            .when(step.running || latest || open, |this| {
+                this.child(
+                    div()
+                        .ml_6()
+                        .child(words(format!("thought-words-{name}"), text)),
+                )
+            })
             .into_any_element()
     }
 
@@ -2504,11 +2586,10 @@ impl Workspace {
                 writer.map(|a| to_user::waits_to_check(a.provider))
             }
             AnswerStatus::Running if answer.checks => Some(to_user::CHECKING.into()),
-            AnswerStatus::Running if answer.text.is_empty() => Some(to_user::THINKING.to_string()),
             AnswerStatus::Running if only_background_left(answer) => {
                 Some(to_user::WAITS_FOR_COMMAND.into())
             }
-            AnswerStatus::Running => Some(to_user::WRITING.into()),
+            AnswerStatus::Running => Some(busy_with(answer).into()),
             AnswerStatus::Stopped => Some(match &answer.stopped_by {
                 Some(by) => to_user::stopped_by(by),
                 None => to_user::STOPPED.into(),
@@ -3049,7 +3130,7 @@ impl Workspace {
             .id(match menu {
                 Menu::Folders => "folder-place",
                 Menu::Files => "attach-place",
-                Menu::Engine => "agents-place",
+                Menu::Engine | Menu::Limits => "agents-place",
             })
             .relative()
             .on_hover(
@@ -3071,13 +3152,13 @@ impl Workspace {
                 let names = folders.map(|folder| folder_name(folder));
                 (names.collect(), self.file_tab)
             }
-            Menu::Engine => (vec![], 0),
+            Menu::Engine | Menu::Limits => (vec![], 0),
         };
         let chosen = chosen.min(names.len().saturating_sub(1));
         let (rows, note) = match menu {
             Menu::Folders => self.folder_rows(chosen, cx),
             Menu::Files => self.file_rows(chosen, cx),
-            Menu::Engine => (vec![], None),
+            Menu::Engine | Menu::Limits => (vec![], None),
         };
         let tabs = names.into_iter().enumerate().map(|(ix, name)| {
             div()
@@ -3101,7 +3182,7 @@ impl Workspace {
                     match menu {
                         Menu::Folders => this.show_folders_of(ix, cx),
                         Menu::Files => this.file_tab = ix,
-                        Menu::Engine => {}
+                        Menu::Engine | Menu::Limits => {}
                     }
                     cx.notify();
                 }))
@@ -3129,12 +3210,12 @@ impl Workspace {
                     .child(to_user::CHANGE_FOLDERS)
                     .on_click(cx.listener(|this, _, window, cx| this.change_folders(window, cx))),
             ],
-            Menu::Engine => vec![],
+            Menu::Engine | Menu::Limits => vec![],
         };
         let (list_id, motion) = match menu {
             Menu::Folders => ("folder-rows", "folder-menu"),
             Menu::Files => ("file-rows", "file-menu"),
-            Menu::Engine => ("agent-rows", "agent-menu"),
+            Menu::Engine | Menu::Limits => ("agent-rows", "agent-menu"),
         };
         let list = v_flex()
             .id("menu")
@@ -3269,73 +3350,6 @@ impl Workspace {
         (rows.collect(), note)
     }
 
-    fn limits_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        let now = crate::model::now_millis() / 1000;
-        let here = Provider::ALL.into_iter().filter(|p| self.has_agent(*p));
-        let columns = here.map(|provider| {
-            let rows: Vec<_> = match self.limits.get(&provider) {
-                None => vec![div().text_color(muted).child(to_user::ASKING_LIMITS)],
-                Some(Err(error)) => vec![div().text_color(muted).child(error.clone())],
-                Some(Ok(limits)) => limits
-                    .iter()
-                    .map(|limit| {
-                        let left = limit.resets.map(|at| at.saturating_sub(now));
-                        let used = if left == Some(0) { 0 } else { limit.used };
-                        let color = match used >= NEARLY_FULL {
-                            true => cx.theme().danger,
-                            false => provider_color(provider),
-                        };
-                        let part = relative(used.min(100) as f32 / 100.);
-                        let left = left.filter(|left| *left > 0).map(to_user::starts_over);
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                h_flex()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(div().min_w_0().truncate().child(limit.name.clone()))
-                                    .child(div().flex_shrink_0().child(to_user::used(used))),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .h_1()
-                                    .rounded_full()
-                                    .bg(cx.theme().foreground.opacity(0.12))
-                                    .child(div().h_full().w(part).rounded_full().bg(color)),
-                            )
-                            .children(
-                                left.map(|left| div().text_xs().text_color(muted).child(left)),
-                            )
-                    })
-                    .collect(),
-            };
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap_3()
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(dot(provider_color(provider)))
-                        .child(provider.name()),
-                )
-                .children(rows)
-        });
-        h_flex()
-            .w_full()
-            .items_start()
-            .gap_6()
-            .p_4()
-            .text_sm()
-            .rounded(cx.theme().radius * 2.)
-            .border_1()
-            .border_color(cx.theme().border)
-            .children(columns)
-    }
-
     fn composer_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.selected_job().is_some_and(Job::is_running);
         let empty = self.typed(cx).is_empty();
@@ -3392,9 +3406,6 @@ impl Workspace {
                     )
             })
             .collect();
-        let limits = self
-            .show_limits
-            .then(|| self.limits_view(cx).into_any_element());
         let this = cx.entity().downgrade();
         let over = !empty && self.hands_over(&self.settings.targets);
         let answers = self.selected_job().into_iter().flat_map(|job| &job.turns);
@@ -3465,7 +3476,6 @@ impl Workspace {
             }))
             .children(waiting)
             .children(watches)
-            .children(limits)
             .when_some(self.notice.clone(), |this, notice| {
                 this.child(
                     h_flex()
@@ -3521,7 +3531,8 @@ impl Workspace {
                                     .when(narrow, |this| this.w_full().flex_wrap().justify_end())
                                     .when(narrow && engine, |this| {
                                         let engine = self.engine_button(busy, cx);
-                                        this.child(div().mr_auto().child(engine))
+                                        let engine = h_flex().mr_auto().gap_1().child(engine);
+                                        this.child(engine.child(self.limits_button(cx)))
                                     })
                                     .when(!empty, |this| {
                                         this.child(
@@ -3537,7 +3548,8 @@ impl Workspace {
                                     })
                                     .when(busy, |this| this.child(stop))
                                     .when(!narrow && engine, |this| {
-                                        this.child(self.engine_button(busy, cx))
+                                        this.child(self.limits_button(cx))
+                                            .child(self.engine_button(busy, cx))
                                     })
                                     .child(
                                         div()

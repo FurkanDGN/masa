@@ -534,7 +534,35 @@ pub fn new_job_in(project: &str) -> String {
     format!("{project} için yeni sohbet")
 }
 
+/// Calls whose line makes sense only when it is complete.
+pub fn begun(tool: &str) -> Option<&'static str> {
+    match tool {
+        "yaz" => Some("Komuta yazıyor"),
+        "pano_yaz" => Some("Panoya yazıyor"),
+        "gorev" => Some("Görev listesini güncelliyor"),
+        "ajan" => Some("Alt ajanlara iş veriyor"),
+        _ => None,
+    }
+}
+
 pub fn step(tool: Tool, what: &str, running: bool) -> String {
+    let unnamed = match tool {
+        _ if !what.is_empty() => None,
+        Tool::Board => None,
+        Tool::Think if running => Some("Düşünüyor"),
+        Tool::Think => Some("Düşündü"),
+        _ if !running => Some("Yarım kalan araç çağrısı"),
+        Tool::Read => Some("Dosya okuyor"),
+        Tool::Write => Some("Dosya yazıyor"),
+        Tool::Run => Some("Komut yazıyor"),
+        Tool::Web => Some("Web'de arıyor"),
+        Tool::Page => Some("Sayfa açıyor"),
+        Tool::Find => Some("Araç arıyor"),
+        Tool::Open | Tool::Use | Tool::Other => Some("Araç çağırıyor"),
+    };
+    if let Some(unnamed) = unnamed {
+        return unnamed.into();
+    }
     let (now, done) = match tool {
         Tool::Read => ("okuyor", "okudu"),
         Tool::Write => ("yazıyor", "yazdı"),
@@ -545,7 +573,7 @@ pub fn step(tool: Tool, what: &str, running: bool) -> String {
         Tool::Use => ("kullanıyor", "kullandı"),
         Tool::Board if !what.is_empty() => return what.into(),
         Tool::Board => return if running { READS_BOARD } else { READ_BOARD }.into(),
-        Tool::Run | Tool::Other => return what.into(),
+        Tool::Run | Tool::Think | Tool::Other => return what.into(),
     };
     let verb = if running { now } else { done };
     match tool {
@@ -694,7 +722,7 @@ pub fn not_attached(error: &impl Display) -> String {
 pub const NO_ONE: &str = "Yok";
 pub const SECOND_AGENT: &str = "İkinci ajan";
 pub const LIMITS: &str = "Limitler";
-pub const LIMITS_KEY: &str = "Kullanım limitleri  ⇧⌘L";
+pub const RESETS_IN: &str = "Sıfırlanmasına kalan";
 pub const ASKING_LIMITS: &str = "Yükleniyor…";
 pub const NO_LIMITS: &str = "limit bilgisi yok";
 pub const LIMITS_TOO_LATE: &str = "limit bilgisi alınamadı";
@@ -725,11 +753,7 @@ pub fn used(percent: u32) -> String {
     format!("%{percent} doldu")
 }
 
-pub fn starts_over(seconds: u64) -> String {
-    format!("{} sonra sıfırlanır", time_left(seconds))
-}
-
-fn time_left(seconds: u64) -> String {
+pub fn time_left(seconds: u64) -> String {
     let minutes = seconds.div_ceil(60);
     let (days, hours, rest) = (minutes / (24 * 60), minutes / 60 % 24, minutes % 60);
     match (days, hours) {

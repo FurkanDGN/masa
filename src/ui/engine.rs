@@ -108,7 +108,6 @@ impl Workspace {
         let name = writer.map_or(to_user::PICK_WHO, |writer| writer.name());
         let model = writer.map(|writer| self.short_model(writer));
         let others = self.others_do().filter(|_| !short);
-        let full = targets.iter().filter_map(|p| self.highest_limit(*p)).max();
         let button = Button::new("engine")
             .ghost()
             .small()
@@ -129,10 +128,6 @@ impl Workspace {
                     .children(others.map(|others| {
                         let others = div().child(format!("· {others}"));
                         others.text_color(muted)
-                    }))
-                    .children(full.map(|used| {
-                        let used = div().child(format!("%{used}"));
-                        used.text_color(cx.theme().danger)
                     }))
                     .child(Icon::new(IconName::ChevronDown).xsmall()),
             )
@@ -314,8 +309,6 @@ impl Workspace {
     fn more_rows(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let muted = cx.theme().muted_foreground;
         let others = self.others_do().unwrap_or(to_user::NO_ONE.into());
-        let full = self.settings.targets.iter();
-        let full = full.filter_map(|p| self.highest_limit(*p)).max();
         let row = |id: &'static str, title: &'static str, cx: &App| {
             view::menu_row(id, title, cx).child(div().flex_1().child(title))
         };
@@ -324,22 +317,11 @@ impl Workspace {
             .child(div().text_color(muted).child(others))
             .child(Icon::new(IconName::ChevronRight).xsmall())
             .on_click(cx.listener(|this, _, _, cx| this.open_engine_page(EnginePage::Others, cx)));
-        let limits = row("limits", to_user::LIMITS, cx)
-            .children(full.map(|used| {
-                let used = div().child(format!("%{used}"));
-                used.text_color(cx.theme().danger)
-            }))
-            .child(Icon::new(IconName::ChevronRight).xsmall())
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.close_menu();
-                this.toggle_limits(cx)
-            }));
         v_flex()
             .p_1p5()
             .border_t_1()
             .border_color(cx.theme().border)
             .child(second)
-            .child(limits)
     }
 
     fn others_page(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {

@@ -26,7 +26,6 @@ pub(super) struct Half {
     composer: Entity<TextareaState>,
     attached: Vec<PathBuf>,
     menu: Option<Menu>,
-    show_limits: bool,
     desk_tab: Cell<Option<desk::Group>>,
     tab_places: desk::TabPlaces,
     tabs_left: Rc<Cell<f32>>,
@@ -104,7 +103,6 @@ impl Workspace {
         swap(&mut self.composer, &mut half.composer);
         swap(&mut self.attached, &mut half.attached);
         swap(&mut self.menu, &mut half.menu);
-        swap(&mut self.show_limits, &mut half.show_limits);
         swap(&mut self.desk_tab, &mut half.desk_tab);
         swap(&mut self.tab_places, &mut half.tab_places);
         swap(&mut self.tabs_left, &mut half.tabs_left);
@@ -186,7 +184,6 @@ impl Workspace {
             composer,
             attached: Vec::new(),
             menu: None,
-            show_limits: false,
             desk_tab: Cell::default(),
             tab_places: Default::default(),
             tabs_left: Rc::default(),
