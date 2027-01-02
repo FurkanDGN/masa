@@ -2,7 +2,6 @@
 use crate::model::Way;
 use crate::model::{Provider, Tool, now_millis};
 use crate::permits::Permit;
-use crate::shelf::Sort;
 use crate::trace::End;
 use crate::watch::Watch;
 use std::{fmt::Display, path::Path};
@@ -35,7 +34,7 @@ pub const SHORTCUTS: [(&str, &[(&str, &str)]); 4] = [
             ("Enter", "Sohbete gir"),
             ("⌘N", "Projede yeni sohbet"),
             ("Tab", "Diğer alana geç"),
-            ("⌘P  ⇧⌘S", "Sabitle, sırala"),
+            ("⌘P", "Sabitle"),
             ("⌘X  ⌘V", "Kes, yapıştır"),
             ("⌥↑  ⌥↓", "Yukarı, aşağı taşı"),
             ("⌥←  ⌥→", "Alanı sola, sağa taşı"),
@@ -85,33 +84,19 @@ pub const AREA_WORK: &str = "İş";
 pub const AREA_PERSONAL: &str = "Kişisel";
 pub const NO_FOLDER_PROJECT: &str = "Klasörsüz";
 pub const NAME: &str = "Adı";
-pub const NEW_AREA_KEY: &str = "Yeni alan  ⌥⌘N";
-pub fn rest_of_jobs(left_out: usize) -> String {
-    match left_out {
-        0 => "Daha az göster".into(),
-        _ => format!("{left_out} sohbet daha"),
-    }
-}
+pub const NEW_AREA: &str = "Yeni alan  ⌥⌘N";
 pub const NEW_PROJECT: &str = "+ Yeni proje";
 pub const REMOVE_AREA: &str = "Alanı sil";
 pub const PROJECT_NOT_EMPTY: &str = "Projede sohbet var. Önce taşı veya çöpe at.";
 pub const PIN: &str = "Sabitle  ⌘P";
 pub const PINNED: &str = "Sabitlenenler";
 pub const UNPIN: &str = "Sabitlemeyi kaldır  ⌘P";
-pub fn order(sort: Sort) -> &'static str {
-    match sort {
-        Sort::Manual => "Elle",
-        Sort::Recent => "Son kullanılan",
-        Sort::Name => "Ada göre",
-    }
-}
-pub const RENAME_AREA: &str = "Alanı yeniden adlandır";
 pub const MOVE_TO: &str = "Projeye taşı";
 pub const NEW_SHORT: &str = "Yeni";
 pub const FIND: &str = "Ara";
 pub const KEYS: &str = "Kısayollar";
-pub const TRASH_SHORT: &str = "Çöp";
 pub const BACK: &str = "Geri";
+pub const TRASH_SHORT: &str = "Çöp";
 pub const TRASH_EMPTY: &str = "Çöp kutusu boş. Silinenler 30 gün saklanır.";
 pub const SEARCHING_MESSAGES: &str = "Mesajlarda aranıyor";
 pub const RECENT_CHATS: &str = "Son sohbetler";
@@ -177,7 +162,6 @@ pub const CHAT_IS_GONE: &str = "Bu sohbet silinmiş.";
 pub const GO_TO_CHAT: &str = "Sohbete git";
 pub const OPEN_FILE: &str = "Dosyayı aç";
 pub const OPEN_FOLDER: &str = "Klasörü aç";
-pub const LIST_OPTIONS: &str = "Düzenle";
 pub const SEARCH_KEYS: &str = "↑ ↓ seç     Enter aç     Esc kapat";
 
 pub fn save_to(vault: &Path) -> String {

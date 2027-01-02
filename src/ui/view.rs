@@ -1,12 +1,16 @@
-use super::scroll::{page_scrolls, scroll_box};
 use super::*;
+use super::{
+    folds::{ROW, Side},
+    glide::glide,
+    scroll::{page_scrolls, scroll_box},
+};
 use crate::attach;
 use crate::model::Tool;
-use crate::shelf::Sort;
-use crate::shown::{self, Lines, Side, Told};
+use crate::shown::{self, Lines, Told};
 use crate::texts::to_user;
 use crate::trace::{self, End, Ink, Ran};
 use gpui_kit::{
+    assets::IconName as Lucide,
     base::SelectableText,
     component::{
         ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
@@ -28,11 +32,11 @@ const NARROW: f32 = 930.;
 const ENTER: Duration = Duration::from_millis(180);
 const RAIL: f32 = 68.;
 const RAIL_BUTTON: f32 = 46.;
-const RAIL_OPEN: f32 = 290.;
-const ROW: f32 = 32.;
+pub(super) const RAIL_OPEN: f32 = 290.;
 const INDENT: f32 = 42.;
 const OUTDENT: f32 = 18.;
-const INSET: f32 = 8.;
+pub(super) const INSET: f32 = 8.;
+const SLIDE: Duration = Duration::from_millis(260);
 const FADE: f32 = 56.;
 pub(super) const AT_END: f32 = 12.;
 const SETTLE: Duration = Duration::from_millis(700);
@@ -245,9 +249,9 @@ fn written_view(id: &str, detail: &str, running: bool, cx: &App) -> Div {
     };
     let blocks = blocks.into_iter().enumerate().map(|(ix, (side, text))| {
         let color = match side {
-            Side::Same => transparent_black(),
-            Side::Gone => theme.danger,
-            Side::New => provider_color(Provider::Chatgpt),
+            shown::Side::Same => transparent_black(),
+            shown::Side::Gone => theme.danger,
+            shown::Side::New => provider_color(Provider::Chatgpt),
         };
         div()
             .flex_shrink_0()
@@ -257,7 +261,7 @@ fn written_view(id: &str, detail: &str, running: bool, cx: &App) -> Div {
             .border_l_2()
             .border_color(color)
             .bg(color.opacity(color.a * 0.14))
-            .when(side != Side::New, |this| {
+            .when(side != shown::Side::New, |this| {
                 this.text_color(theme.muted_foreground)
             })
             .child(words(format!("lines-{id}-{ix}"), text))
@@ -493,7 +497,7 @@ pub(super) fn menu_row(id: impl Into<ElementId>, name: &str, cx: &App) -> Statef
         .hover(|this| this.bg(cx.theme().foreground.opacity(0.08)))
 }
 
-fn section(name: &'static str, cx: &App) -> AnyElement {
+pub(super) fn section(name: &'static str, cx: &App) -> AnyElement {
     h_flex()
         .size_full()
         .items_end()
@@ -626,11 +630,11 @@ fn pin_mark(color: Hsla) -> Div {
 type RowMenu = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
 
 impl Workspace {
-    fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let open = self.rail_open || self.navigating;
+    fn rail(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = self.rail_is_out();
         let on_stage = !self.page_is_open() && self.helper_is_seen();
         let trash = self.show_trash;
-        let count = self.rows(open).len();
+        let lines = self.lines(Side::Left, window, cx);
         let naming = self.naming.is_some();
         let danger = cx.theme().danger;
         v_flex()
@@ -675,20 +679,9 @@ impl Workspace {
                     .w(px(RAIL_OPEN))
                     .h(px(RAIL_BUTTON))
                     .flex_shrink_0()
-                    .when(open, |this| {
-                        this.px_2()
-                            .gap_1()
-                            .child(
-                                h_flex()
-                                    .id("areas")
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_1()
-                                    .overflow_x_scroll()
-                                    .children(self.area_tabs(cx)),
-                            )
-                            .child(self.order_menu(cx))
-                    }),
+                    .px(px(INSET))
+                    .when(open && trash, |this| this.child(self.way_back(cx)))
+                    .when(open && !trash, |this| this.child(self.area_switch(cx))),
             )
             .child(
                 div()
@@ -700,30 +693,22 @@ impl Workspace {
                     .flex_1()
                     .min_h_0()
                     .my_1()
-                    .when(open && count == 0, |this| {
+                    .when(open && lines.is_empty(), |this| {
                         let empty = div().px(px(OUTDENT)).py_2().text_sm();
-                        let text = match trash {
-                            true => to_user::TRASH_EMPTY,
-                            false => to_user::NOTHING_FOUND,
-                        };
-                        this.child(empty.text_color(cx.theme().muted_foreground).child(text))
+                        let muted = cx.theme().muted_foreground;
+                        this.child(empty.text_color(muted).child(to_user::TRASH_EMPTY))
                     })
                     .child(
-                        uniform_list(
-                            "jobs",
-                            count,
-                            cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
-                                let rows = this.rows(open);
-                                let rows = rows.into_iter().skip(range.start).take(range.len());
-                                rows.map(|row| this.rail_item(row, open, window, cx))
-                                    .collect::<Vec<_>>()
-                            }),
-                        )
-                        .track_scroll(&self.rail_scroll)
-                        .size_full(),
+                        div()
+                            .id("jobs")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.rail_folds.scroll)
+                            .on_scroll(cx.listener(|this, _, _, _| this.let_scroll(Side::Left)))
+                            .children(lines),
                     )
                     .children(
-                        fades(&self.rail_scroll.0.borrow().base_handle, cx.theme().sidebar)
+                        fades(&self.rail_folds.scroll, cx.theme().sidebar)
                             .into_iter()
                             .flatten(),
                     )
@@ -772,21 +757,7 @@ impl Workspace {
                         .on_click(cx.listener(|this, _, window, cx| this.ask_helper(window, cx))),
                 )
             })
-            .when(trash, |this| {
-                this.child(
-                    self.rail_button(
-                        "trash",
-                        IconName::ArrowLeft,
-                        (to_user::BACK, to_user::BACK_TO_JOBS),
-                        cx,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_trash = false;
-                        cx.notify();
-                    })),
-                )
-            })
-            .when(!trash && self.row_is_dragged, |this| {
+            .when(open, |this| {
                 this.child(
                     self.rail_button(
                         "trash",
@@ -794,6 +765,11 @@ impl Workspace {
                         (to_user::TRASH_SHORT, to_user::TRASH),
                         cx,
                     )
+                    .when(trash, |this| this.bg(cx.theme().sidebar_accent))
+                    .on_click(cx.listener(|this, _, window, cx| match this.show_trash {
+                        true => this.leave_trash(cx),
+                        false => this.open_trash(window, cx),
+                    }))
                     .drag_over::<RowDrag>(move |this, _, _, _| {
                         this.bg(danger.opacity(0.35)).text_color(danger)
                     })
@@ -862,6 +838,10 @@ impl Workspace {
                 }
                 this.update(cx, |this, cx| {
                     this.rail_waits = None;
+                    if !this.navigating {
+                        this.rail_folds.reset();
+                        this.show_trash = false;
+                    }
                     this.rail_open = true;
                     cx.notify();
                 })
@@ -886,12 +866,16 @@ impl Workspace {
         self.settings_page.is_some()
     }
 
+    pub(super) fn rail_is_out(&self) -> bool {
+        self.rail_open || self.navigating
+    }
+
     pub fn rail_is_open(&self) -> bool {
         self.rail_open
     }
 
     fn rail_icon(&self, icon: impl Into<Icon>, short: &'static str, cx: &App) -> Div {
-        let open = self.rail_open || self.navigating;
+        let open = self.rail_is_out();
         v_flex()
             .w(px(RAIL))
             .flex_shrink_0()
@@ -913,6 +897,7 @@ impl Workspace {
     ) -> Stateful<Div> {
         h_flex()
             .id(id)
+            .debug_selector(move || format!("rail-{id}"))
             .role(Role::Button)
             .aria_label(label)
             .w(px(RAIL_OPEN))
@@ -925,24 +910,67 @@ impl Workspace {
             .child(div().flex_1().child(label))
     }
 
-    fn area_tabs(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn way_back(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        h_flex()
+            .id("leave-trash")
+            .debug_selector(|| "leave-trash".into())
+            .role(Role::Button)
+            .aria_label(to_user::BACK_TO_JOBS)
+            .w_full()
+            .h(px(ROW))
+            .px(px(OUTDENT - INSET))
+            .gap_2()
+            .rounded(cx.theme().radius)
+            .cursor_pointer()
+            .text_sm()
+            .bg(cx.theme().sidebar_accent)
+            .child(Icon::new(IconName::ArrowLeft).small())
+            .child(to_user::BACK_TO_JOBS)
+            .on_click(cx.listener(|this, _, _, cx| this.leave_trash(cx)))
+    }
+
+    fn leave_trash(&mut self, cx: &mut Context<Self>) {
+        self.show_trash = false;
+        self.cursor = None;
+        self.rail_folds.reset();
+        cx.notify();
+    }
+
+    fn area_menu(&self, id: &str, cx: &mut Context<Self>) -> RowMenu {
+        let (masa, id) = (cx.entity(), id.to_string());
+        Rc::new(move |menu, _, _| {
+            let (named, added, id) = (masa.clone(), masa.clone(), id.clone());
+            // Deferred: the closing menu restores the previous focus.
+            let rename = PopupMenuItem::new(to_user::RENAME).on_click(move |_, window, cx| {
+                let (masa, id) = (named.clone(), id.clone());
+                window.defer(cx, move |window, cx| {
+                    masa.update(cx, |this, cx| this.rename(Naming::Area(id), window, cx))
+                });
+            });
+            let add = PopupMenuItem::new(to_user::NEW_AREA).on_click(move |_, window, cx| {
+                let masa = added.clone();
+                window.defer(cx, move |window, cx| {
+                    masa.update(cx, |this, cx| this.new_area(window, cx))
+                });
+            });
+            menu.item(rename).item(add)
+        })
+    }
+
+    fn area_switch(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let places = self.shelf.places();
-        let waiting: Vec<usize> = self
-            .jobs
-            .iter()
-            .filter(|j| j.is_listed() && j.waiting().is_some())
-            .filter_map(|j| Some(places.of(j)?.0))
-            .collect();
-        let (accent, muted) = (cx.theme().primary, cx.theme().muted_foreground);
-        let mut tabs: Vec<AnyElement> = Vec::new();
+        let listed = self.jobs.iter().filter(|j| j.is_listed());
+        let waiting = listed.filter(|j| j.waiting().is_some());
+        let waiting: HashSet<usize> = waiting.filter_map(|j| Some(places.of(j)?.0)).collect();
+        let accent = cx.theme().primary;
+        let wide = (RAIL_OPEN - 2. * INSET) / self.shelf.areas.len() as f32;
+        let mut areas: Vec<AnyElement> = Vec::new();
         for (ix, area) in self.shelf.areas.iter().enumerate() {
             let here = ix == self.shelf.area;
             if self.naming == Some(Naming::Area(area.id.clone())) {
-                let name = div().w(px(120.)).flex_shrink_0();
-                tabs.push(
-                    name.child(Input::new(&self.name).small())
-                        .into_any_element(),
-                );
+                let name = div().w(px(wide)).px_1().flex_shrink_0();
+                let name = name.child(Input::new(&self.name).small());
+                areas.push(name.into_any_element());
                 continue;
             }
             let (id, onto) = (area.id.clone(), area.id.clone());
@@ -950,24 +978,27 @@ impl Workspace {
                 id: area.id.clone(),
                 name: area.name.clone().into(),
             };
-            let tab = h_flex()
+            let menu = self.area_menu(&area.id, cx);
+            let part = h_flex()
                 .id(SharedString::from(format!("area-{}", area.id)))
-                .role(Role::Button)
+                .debug_selector(move || format!("area-{ix}"))
+                .role(Role::Tab)
                 .aria_label(area.name.clone())
+                .aria_selected(here)
+                .w(px(wide))
+                .h_full()
                 .flex_shrink_0()
-                .h(px(28.))
-                .px_3()
+                .px_2()
                 .gap_2()
-                .rounded(cx.theme().radius)
+                .justify_center()
+                .rounded_full()
                 .cursor_pointer()
                 .text_sm()
-                .when(here, |this| {
-                    this.bg(cx.theme().sidebar_accent)
-                        .font_weight(FontWeight::SEMIBOLD)
+                .when(!here, |this| {
+                    this.text_color(cx.theme().foreground.opacity(0.7))
                 })
-                .when(!here, |this| this.text_color(muted))
-                .hover(|this| this.bg(cx.theme().sidebar_accent))
-                .child(area.name.clone())
+                .hover(|this| this.text_color(cx.theme().foreground))
+                .child(div().min_w_0().truncate().child(area.name.clone()))
                 .when(!here && waiting.contains(&ix), |this| {
                     this.child(dot(cx.theme().warning))
                         .tooltip(|window, cx| Tooltip::new(to_user::UNREAD_HERE).build(window, cx))
@@ -995,20 +1026,36 @@ impl Workspace {
                         2 => this.rename(Naming::Area(id.clone()), window, cx),
                         _ => this.show_area(ix, cx),
                     }
-                }));
-            tabs.push(tab.into_any_element());
+                }))
+                .context_menu(move |built, window, cx| menu(built, window, cx));
+            areas.push(part.into_any_element());
         }
-        tabs
+        let color = cx.theme().foreground.opacity(0.16);
+        let left = self.shelf.area as f32 * wide;
+        let thumb = glide("area-left", left, SLIDE, move |left| {
+            let thumb = div().absolute().top(px(2.)).bottom(px(2.));
+            let thumb = thumb.left(px(left + 2.)).w(px(wide - 4.));
+            thumb.rounded_full().bg(color)
+        });
+        h_flex()
+            .relative()
+            .w_full()
+            .h(px(ROW))
+            .rounded_full()
+            .bg(cx.theme().foreground.opacity(0.06))
+            .child(thumb)
+            .children(areas)
     }
 
-    fn rail_item(
+    pub(super) fn list_item(
         &self,
+        side: Side,
         row: Row,
-        open: bool,
+        high: f32,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let reached = open
+        let reached = side == Side::Left
             && self.navigating
             && self.rail_focus.is_focused(window)
             && self.cursor.as_ref() == Some(&row);
@@ -1029,34 +1076,14 @@ impl Workspace {
                 .child(label)
         };
         let item = match &row {
-            Row::Pins => Some(section(to_user::PINNED, cx)),
-            Row::Projects => Some(section(to_user::PROJECTS, cx)),
-            Row::Job(id) => self.job(id).map(|job| self.rail_row(job, open, cx)),
-            Row::Project(id) => Some(self.project_row(id, cx)),
-            Row::Rest(id, left_out) => {
-                let (id, all) = (id.clone(), *left_out > 0);
-                let label = to_user::rest_of_jobs(*left_out);
-                Some(
-                    h_flex()
-                        .id(SharedString::from(format!("rest-{id}")))
-                        .role(Role::Button)
-                        .aria_label(label.clone())
-                        .size_full()
-                        .pl(px(INDENT))
-                        .text_xs()
-                        .cursor_pointer()
-                        .text_color(cx.theme().muted_foreground)
-                        .hover(|this| {
-                            this.bg(cx.theme().sidebar_accent)
-                                .text_color(cx.theme().foreground)
-                        })
-                        .child(label)
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.show_rest(id.clone(), all, cx)),
-                        )
-                        .into_any_element(),
-                )
+            Row::Section(name) => Some(section(name, cx)),
+            Row::Gap => {
+                let line = div().w_full().h(px(1.)).bg(cx.theme().sidebar_border);
+                let place = h_flex().size_full().px(px(OUTDENT));
+                Some(place.child(line).into_any_element())
             }
+            Row::Job(id) => self.job(id).map(|job| self.rail_row(side, job, cx)),
+            Row::Project(id) => Some(self.project_row(side, id, cx)),
             Row::NewProject => Some(
                 plain(to_user::NEW_PROJECT)
                     .on_click(cx.listener(|this, _, window, cx| this.new_project(window, cx)))
@@ -1073,7 +1100,8 @@ impl Workspace {
         div()
             .relative()
             .w(px(RAIL_OPEN))
-            .h(px(ROW))
+            .h(px(high))
+            .flex_shrink_0()
             .when(held, |this| this.opacity(0.45))
             .when(reached, |this| {
                 this.child(
@@ -1114,6 +1142,9 @@ impl Workspace {
             match &row {
                 Row::Project(id) => {
                     let shelf = &masa.read(cx).shelf;
+                    if shelf.project(id).is_none_or(|p| p.loose) {
+                        return menu;
+                    }
                     let pinned = shelf.project(id).is_some_and(|p| p.pinned);
                     menu.item(pin(pinned))
                         .item(act(to_user::RENAME, |this, row, window, cx| {
@@ -1131,7 +1162,9 @@ impl Workspace {
                     let this = masa.read(cx);
                     let pinned = this.shelf.is_pinned(id);
                     let own = this.project_of(id);
-                    let projects = this.shelf.current().projects.iter();
+                    let spot = own.as_deref().and_then(|own| this.shelf.find(own));
+                    let area = spot.map_or(this.shelf.area, |spot| spot.0);
+                    let projects = this.shelf.areas[area].projects.iter();
                     let others = projects.filter(|p| own.as_ref() != Some(&p.id));
                     let others: Vec<_> = others.map(|p| (p.id.clone(), p.name.clone())).collect();
                     let menu = menu
@@ -1184,71 +1217,22 @@ impl Workspace {
         )
     }
 
-    fn order_menu(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let (masa, now) = (cx.entity(), self.shelf.sort);
-        let area = self.shelf.current().id.clone();
-        Button::new("sort")
-            .ghost()
-            .xsmall()
-            .label(to_user::LIST_OPTIONS)
-            .dropdown_caret(true)
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                let orders = [Sort::Manual, Sort::Recent, Sort::Name];
-                let menu = orders.into_iter().fold(menu, |menu, sort| {
-                    let masa = masa.clone();
-                    let item = PopupMenuItem::new(to_user::order(sort)).checked(sort == now);
-                    menu.item(item.on_click(move |_, _, cx| {
-                        masa.update(cx, |this, cx| this.sort_by(sort, cx))
-                    }))
-                });
-                let (named, area) = (masa.clone(), area.clone());
-                let (added, emptied) = (masa.clone(), masa.clone());
-                menu.separator()
-                    .item(PopupMenuItem::new(to_user::RENAME_AREA).on_click(
-                        move |_, window, cx| {
-                            let (masa, area) = (named.clone(), area.clone());
-                            window.defer(cx, move |window, cx| {
-                                masa.update(cx, |this, cx| {
-                                    this.rename(Naming::Area(area), window, cx)
-                                })
-                            });
-                        },
-                    ))
-                    .item(PopupMenuItem::new(to_user::NEW_AREA_KEY).on_click(
-                        move |_, window, cx| {
-                            let masa = added.clone();
-                            window.defer(cx, move |window, cx| {
-                                masa.update(cx, |this, cx| this.new_area(window, cx))
-                            });
-                        },
-                    ))
-                    .separator()
-                    .item(
-                        PopupMenuItem::new(to_user::TRASH).on_click(move |_, window, cx| {
-                            let masa = emptied.clone();
-                            window.defer(cx, move |window, cx| {
-                                masa.update(cx, |this, cx| this.open_trash(window, cx))
-                            });
-                        }),
-                    )
-            })
-    }
-
-    fn project_row(&self, id: &str, cx: &mut Context<Self>) -> AnyElement {
+    fn project_row(&self, side: Side, id: &str, cx: &mut Context<Self>) -> AnyElement {
         let Some(project) = self.shelf.project(id) else {
             return div().into_any_element();
         };
         let jobs = self.jobs_in(id);
-        let waiting = !project.open && jobs.iter().any(|j| j.waiting().is_some());
-        let running = !project.open && jobs.iter().any(|j| j.is_running());
+        let folds = self.folds(side);
+        let (open, left) = (folds.is_open(id), side == Side::Left);
+        let waiting = !open && jobs.iter().any(|j| j.waiting().is_some());
+        let running = !open && jobs.iter().any(|j| j.is_running() || j.busy);
         let (accent, muted) = (cx.theme().primary, cx.theme().muted_foreground);
-        let folded = match project.open {
-            true => IconName::ChevronDown,
-            false => IconName::ChevronRight,
-        };
-        let arrow = match project.open {
-            true => IconName::FolderOpen,
-            false => IconName::Folder,
+        let turned = radians(folds.share(id) * std::f32::consts::FRAC_PI_2);
+        let folded = Icon::new(IconName::ChevronRight).rotate(turned);
+        let icon = match open {
+            _ if project.loose => Lucide::MessagesSquare,
+            true => Lucide::FolderOpen,
+            false => Lucide::Folder,
         };
         let row = h_flex()
             .relative()
@@ -1261,7 +1245,7 @@ impl Workspace {
             .pl(px(OUTDENT - INSET))
             .gap_2()
             .text_sm();
-        if self.naming == Some(Naming::Project(id.into())) {
+        if left && self.naming == Some(Naming::Project(id.into())) {
             let name = div().flex_1().pr_3().child(Input::new(&self.name).small());
             return row.child(name).into_any_element();
         }
@@ -1272,62 +1256,81 @@ impl Workspace {
         let (target, clicked) = (id.to_string(), id.to_string());
         let (here, new_in) = (id.to_string(), id.to_string());
         let menu = self.row_menu(&Row::Project(id.into()), cx);
-        let pinned = project.pinned;
-        row.role(Role::Button)
-            .aria_label(project.name.clone())
-            .cursor_pointer()
-            .hover(|this| this.bg(cx.theme().sidebar_accent))
-            .child(Icon::new(arrow).small().text_color(muted))
-            .child(whole_name("name", project.name.clone(), project.name.clone(), 0.).flex_1())
-            .when(waiting, |this| {
-                let unread = div().flex_shrink_0().text_xs().child(to_user::UNREAD_HERE);
-                this.child(unread.text_color(cx.theme().warning))
-            })
-            .when(running && !waiting, |this| {
-                this.child(breathing_dot("project-running", accent))
-            })
-            .when(pinned, |this| this.child(pin_mark(muted).pr_1()))
-            .child(
-                div()
-                    .pr_1()
-                    .child(Icon::new(folded).xsmall().text_color(muted)),
+        let (pinned, loose) = (project.pinned, project.loose);
+        let area = self.shelf.find(id).filter(|_| !left);
+        let area = area.map(|spot| self.shelf.areas[spot.0].name.clone());
+        row.debug_selector({
+            let name = format!("group-{side:?}-{}", project.name);
+            move || name.clone()
+        })
+        .role(Role::Button)
+        .aria_label(project.name.clone())
+        .cursor_pointer()
+        .hover(|this| this.bg(cx.theme().sidebar_accent))
+        .child(Icon::new(icon).small().text_color(muted))
+        .child(whole_name("name", project.name.clone(), project.name.clone(), 0.).flex_1())
+        .when(waiting && left, |this| {
+            let unread = div().flex_shrink_0().text_xs().child(to_user::UNREAD_HERE);
+            this.child(unread.text_color(cx.theme().warning))
+        })
+        .when(waiting && !left, |this| {
+            let mark = div().id("unread").flex_shrink_0();
+            let mark = mark.child(dot(cx.theme().warning));
+            this.child(
+                mark.tooltip(|window, cx| Tooltip::new(to_user::UNREAD_HERE).build(window, cx)),
             )
-            .child(self.row_button("project", NEW_HERE, menu.clone(), cx))
-            .child(
-                h_flex()
-                    .id("new-here")
-                    .debug_selector(move || format!("new-in-{new_in}"))
-                    .flex_shrink_0()
-                    .w(px(NEW_HERE))
-                    .h_full()
-                    .justify_center()
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(
-                        Button::new("new")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Plus)
-                            .tooltip(to_user::NEW_JOB_HERE)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.new_job_in(&here, window, cx)
-                            })),
-                    ),
-            )
-            .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
-            .drag_over::<RowDrag>(move |this, _, _, _| this.bg(accent.opacity(0.35)))
-            .on_drop(cx.listener(move |this, drag: &RowDrag, _, cx| {
-                this.drop_on(drag.row.clone(), Some(Row::Project(target.clone())), cx)
-            }))
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle_project(&clicked, cx)))
-            .context_menu(move |built, window, cx| menu(built, window, cx))
-            .into_any_element()
+        })
+        .when(running && !waiting, |this| {
+            this.child(breathing_dot("project-running", accent))
+        })
+        .when(pinned && left, |this| this.child(pin_mark(muted).pr_1()))
+        .children(area.map(|area| {
+            let area = div().flex_shrink_0().max_w(px(90.)).truncate().child(area);
+            area.text_xs().text_color(muted)
+        }))
+        .child(div().pr_1().child(folded.xsmall().text_color(muted)))
+        .when(left && !loose, |this| {
+            this.child(self.row_button("project", NEW_HERE + 20., menu.clone(), cx))
+        })
+        .child(
+            h_flex()
+                .id("new-here")
+                .debug_selector(move || match left {
+                    true => format!("new-in-{new_in}"),
+                    false => format!("new-in-{new_in}-right"),
+                })
+                .flex_shrink_0()
+                .w(px(NEW_HERE))
+                .h_full()
+                .justify_center()
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(
+                    Button::new("new")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Plus)
+                        .tooltip(to_user::NEW_JOB_HERE)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.new_job_in(&here, window, cx)
+                        })),
+                ),
+        )
+        .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+        .drag_over::<RowDrag>(move |this, _, _, _| this.bg(accent.opacity(0.35)))
+        .on_drop(cx.listener(move |this, drag: &RowDrag, _, cx| {
+            this.drop_on(drag.row.clone(), Some(Row::Project(target.clone())), cx)
+        }))
+        .on_click(cx.listener(move |this, _, _, cx| this.toggle_group(side, &clicked, cx)))
+        .map(|this| match left && !loose {
+            true => this
+                .context_menu(move |built, window, cx| menu(built, window, cx))
+                .into_any_element(),
+            false => this.into_any_element(),
+        })
     }
 
     fn scroll_while_dragging(&mut self, event: &DragMoveEvent<RowDrag>, cx: &mut Context<Self>) {
-        if !std::mem::replace(&mut self.row_is_dragged, true) {
-            cx.notify();
-        }
         let (at, bounds) = (event.event.position, event.bounds);
         if !bounds.contains(&at) {
             return;
@@ -1337,23 +1340,24 @@ impl Workspace {
             _ if at.y > bounds.bottom() - px(ROW) => px(-14.),
             _ => return,
         };
-        let handle = self.rail_scroll.0.borrow().base_handle.clone();
+        let handle = self.rail_folds.scroll.clone();
         let mut offset = handle.offset();
         offset.y = (offset.y + by).clamp(-handle.max_offset().y, px(0.));
         handle.set_offset(offset);
         cx.notify();
     }
 
-    fn rail_row(&self, job: &Job, open: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn rail_row(&self, side: Side, job: &Job, cx: &mut Context<Self>) -> AnyElement {
         let id = job.id.clone();
         let restore_id = id.clone();
         let days_left = job.days_left();
+        let left = side == Side::Left;
         let drag = RowDrag {
             row: Row::Job(id.clone()),
             name: job.title.clone().into(),
         };
-        let target = (!self.show_trash).then(|| job.id.clone());
-        let pinned = self.shelf.is_pinned(&job.id);
+        let target = (left && !self.show_trash).then(|| job.id.clone());
+        let pinned = left && self.shelf.is_pinned(&job.id);
         let menu = self.row_menu(&Row::Job(job.id.clone()), cx);
         let accent = cx.theme().primary;
         let selected = !self.page_is_open() && self.selected.as_ref() == Some(&job.id);
@@ -1383,6 +1387,10 @@ impl Workspace {
         let muted = cx.theme().muted_foreground;
         let row = h_flex()
             .id(SharedString::from(format!("job-{}", job.id)))
+            .debug_selector({
+                let name = format!("row-{side:?}-{}", job.title);
+                move || name.clone()
+            })
             .group("job")
             .role(Role::Button)
             .aria_label(job.title.clone())
@@ -1398,7 +1406,7 @@ impl Workspace {
                 true => OUTDENT - INSET,
                 false => INDENT - INSET,
             }))
-            .when(selected && open, |this| this.bg(cx.theme().sidebar_accent))
+            .when(selected, |this| this.bg(cx.theme().sidebar_accent))
             .hover(|this| this.bg(cx.theme().sidebar_accent))
             .child(
                 whole_name("name", job.title.clone(), job.whole_title(), 0.)
@@ -1436,13 +1444,31 @@ impl Workspace {
                         ),
                     )
             })
-            .when(open && days_left.is_none(), |this| {
+            .when(left && days_left.is_none(), |this| {
                 this.child(self.row_button("job", 0., menu.clone(), cx))
             })
-            .when(days_left.is_none(), |this| {
+            .when(!left, |this| {
+                let ago = to_user::ago(now_millis().saturating_sub(job.updated_at));
+                this.child(
+                    h_flex()
+                        .absolute()
+                        .right_0()
+                        .top_0()
+                        .h_full()
+                        .px_2()
+                        .rounded(cx.theme().radius)
+                        .bg(cx.theme().sidebar_accent)
+                        .invisible()
+                        .text_xs()
+                        .text_color(muted)
+                        .group_hover("job", |this| this.visible())
+                        .child(ago),
+                )
+            })
+            .when(left && days_left.is_none(), |this| {
                 this.on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
             })
-            .when_some(target.filter(|_| open), |this, target| {
+            .when_some(target, |this, target| {
                 this.drag_over::<RowDrag>(move |this, _, _, _| this.bg(accent.opacity(0.2)))
                     .on_drop(cx.listener(move |this, drag: &RowDrag, _, cx| {
                         this.drop_on(drag.row.clone(), Some(Row::Job(target.clone())), cx)
@@ -1464,12 +1490,7 @@ impl Workspace {
                 back.on_click(move |_, _, cx| masa.update(cx, |this, cx| this.restore(&id, cx))),
             )
         });
-        row.with_animation(
-            SharedString::from(format!("row-{}-{}", job.id, waiting.is_some())),
-            Animation::new(ENTER).with_easing(ease_out_quint()),
-            |this, delta| this.opacity(delta).left(px((1. - delta) * -14.)),
-        )
-        .into_any_element()
+        row.into_any_element()
     }
 
     fn top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1530,7 +1551,7 @@ impl Workspace {
                         .w(px(super::aside::RECENTS))
                         .icon(IconName::PanelRightOpen)
                         .label(to_user::GROUP_RECENT)
-                        .on_click(cx.listener(|this, _, window, cx| this.open_recents(window, cx))),
+                        .on_click(cx.listener(|this, _, _, cx| this.open_recents(cx))),
                 )
             })
             .child(match split {
@@ -3669,9 +3690,9 @@ impl Render for Workspace {
                 .update(cx, |state, cx| state.focus(window, cx));
         }
         self.refocus = false;
+        self.step_folds(window);
         if !cx.has_active_drag() {
             self.dragging = None;
-            self.row_is_dragged = false;
         }
         self.tidy_toasts();
         let full = f32::from(window.viewport_size().width) - RAIL;
@@ -3701,7 +3722,7 @@ impl Render for Workspace {
                     .size_full()
                     .child(chats)
                     .children(pill)
-                    .child(self.recents_view(cx))
+                    .child(self.recents_view(window, cx))
                     .into_any_element()
             }
         };
@@ -3803,7 +3824,6 @@ impl Render for Workspace {
                 cx.listener(|this, _: &ListNew, window, cx| this.new_job_at_cursor(window, cx)),
             )
             .on_action(cx.listener(|this, _: &ListPin, _, cx| this.pin_cursor(cx)))
-            .on_action(cx.listener(|this, _: &ListSort, _, cx| this.next_sort(cx)))
             .on_action(cx.listener(|this, _: &ListTrash, window, cx| this.trash_cursor(window, cx)))
             .on_action(cx.listener(|this, _: &RenameArea, window, cx| {
                 let id = this.shelf.current().id.clone();
@@ -3871,7 +3891,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &OpenSecond, window, cx| this.pick(1, window, cx)))
             .on_action(cx.listener(|this, _: &OpenThird, window, cx| this.pick(2, window, cx)))
             .child(div().size_full().child(main))
-            .child(self.rail(cx))
+            .child(self.rail(window, cx))
             .children(self.stage_view(window, cx))
             .when(self.searching, |this| this.child(self.search_view(cx)))
             .when(self.show_keys, |this| this.child(self.key_sheet(cx)))

@@ -2,8 +2,8 @@ extern crate gpui_kit as gpui;
 
 use gpui_kit::{
     AppContext as _, ClipboardItem, Entity, Image, ImageFormat, Modifiers, MouseButton,
-    MouseDownEvent, MouseExitEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent,
-    SystemNotificationResponse, TestAppContext, VisualTestContext, component::Root, point, px,
+    MouseExitEvent, Pixels, Point, ScrollDelta, ScrollEvent, SystemNotificationResponse,
+    TestAppContext, VisualTestContext, component::Root, point, px,
 };
 use masa::island::Press;
 use masa::permits::{Permit, Permits};
@@ -815,38 +815,160 @@ fn the_right_edge_opens_what_was_looked_at_last(cx: &mut TestAppContext) {
     assert!(!rest(size.width / 3., cx));
 }
 
-#[gpui_kit::test]
-fn the_list_at_the_right_grows_while_scrolling(cx: &mut TestAppContext) {
-    let (_world, workspace, cx) = open(cx, ANSWERS, &[Provider::Chatgpt]);
+fn out(workspace: &Entity<Workspace>, right: bool, cx: &mut VisualTestContext) {
+    cx.update(|_, cx| cx.set_reduce_motion(true));
     let size = cx.update(|window, _| window.viewport_size());
-    let count = f32::from(size.height) as usize / 30 * 2 + 20;
-    for ix in 0..count {
-        cx.update(|window, cx| {
-            workspace.update(cx, |w, cx| {
-                w.select(None, window, cx);
-                assert!(w.send(format!("iş {ix}"), vec![Provider::Chatgpt], cx));
-            })
-        });
-        settle(&workspace, cx);
-    }
-    let at = point(size.width - px(20.), size.height / 2.);
-    cx.simulate_mouse_move(at, None, Modifiers::none());
-    cx.executor().advance_clock(Duration::from_secs(1));
-    cx.run_until_parked();
-    let shown = |cx: &mut VisualTestContext| {
-        workspace.read_with(cx, |w, _| (w.recents_shown(), w.recents().len()))
-    };
-    let (first, all) = shown(cx);
-    assert!(first < all, "{first} {all}");
-    for _ in 0..30 {
-        cx.simulate_event(ScrollEvent {
-            position: at,
-            delta: ScrollDelta::Pixels(point(px(0.), px(-300.))),
-            ..Default::default()
-        });
+    let edge = if right { size.width - px(6.) } else { px(6.) };
+    for _ in 0..3 {
+        cx.simulate_mouse_move(point(edge, px(300.)), None, Modifiers::none());
+        cx.executor().advance_clock(Duration::from_millis(250));
         cx.run_until_parked();
     }
-    assert_eq!(shown(cx), (all, all));
+    std::thread::sleep(Duration::from_millis(250));
+    redraw(workspace, cx);
+}
+
+fn redraw(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
+    for _ in 0..2 {
+        workspace.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+    }
+}
+
+fn press(workspace: &Entity<Workspace>, name: &str, cx: &mut VisualTestContext) {
+    redraw(workspace, cx);
+    let at = middle(name, cx).unwrap_or_else(|| panic!("{name} ekranda yok"));
+    cx.simulate_click(at, Modifiers::none());
+    redraw(workspace, cx);
+}
+
+fn middle(name: &str, cx: &mut VisualTestContext) -> Option<Point<Pixels>> {
+    let bounds = cx.debug_bounds(String::from(name).leak())?;
+    Some(point(bounds.left() + px(60.), bounds.center().y))
+}
+
+fn groups(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> [Option<String>; 2] {
+    workspace.read_with(cx, |w, _| {
+        w.open_groups().map(|name| name.map(String::from))
+    })
+}
+
+#[gpui_kit::test]
+fn groups_come_closed_and_only_one_is_open(cx: &mut TestAppContext) {
+    let (_world, workspace, cx) = open(cx, ANSWERS, &[]);
+    two_projects(&workspace, cx);
+    for (right, side) in [(false, "Left"), (true, "Right")] {
+        let (api, web) = (format!("group-{side}-api"), format!("group-{side}-web"));
+        out(&workspace, right, cx);
+        let name = |open: &str| {
+            let open = Some(String::from(open));
+            if right { [None, open] } else { [open, None] }
+        };
+        assert_eq!(groups(&workspace, cx), [None, None]);
+        press(&workspace, &web, cx);
+        assert_eq!(groups(&workspace, cx), name("web"));
+        press(&workspace, &api, cx);
+        assert_eq!(groups(&workspace, cx), name("api"), "öbürü kapanır");
+        press(&workspace, &api, cx);
+        assert_eq!(groups(&workspace, cx), [None, None]);
+        press(&workspace, &api, cx);
+        cx.simulate_mouse_move(point(px(600.), px(300.)), None, Modifiers::none());
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        out(&workspace, right, cx);
+        assert_eq!(groups(&workspace, cx), [None, None], "liste kapalı gelir");
+        cx.simulate_mouse_move(point(px(600.), px(300.)), None, Modifiers::none());
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+    }
+}
+
+#[gpui_kit::test]
+fn a_group_opens_and_closes_smoothly(cx: &mut TestAppContext) {
+    let (_world, workspace, cx) = open(cx, ANSWERS, &[]);
+    two_projects(&workspace, cx);
+    out(&workspace, false, cx);
+    cx.update(|_, cx| cx.set_reduce_motion(false));
+    let top = |name: &str, cx: &mut VisualTestContext| {
+        redraw(&workspace, cx);
+        cx.debug_bounds(String::from(name).leak()).unwrap().top()
+    };
+    let (api, web) = (top("group-Left-api", cx), top("group-Left-web", cx));
+    press(&workspace, "group-Left-api", cx);
+    let begun = top("group-Left-web", cx);
+    assert!(begun < web + px(32.), "birden açılmaz");
+    std::thread::sleep(Duration::from_millis(260));
+    assert_eq!(top("group-Left-web", cx), web + px(32.));
+    assert_eq!(top("group-Left-api", cx), api);
+    press(&workspace, "group-Left-web", cx);
+    std::thread::sleep(Duration::from_millis(260));
+    assert_eq!(top("group-Left-web", cx), web);
+}
+
+#[gpui_kit::test]
+fn a_long_group_is_reached_to_its_end(cx: &mut TestAppContext) {
+    let (_world, workspace, cx) = open(cx, ANSWERS, &[]);
+    cx.update(|_, cx| ui::bind_keys(cx));
+    for ix in 10..70 {
+        workspace.update(cx, |w, cx| w.set_folder("/yok/is/uzun".into(), cx));
+        cx.simulate_input(&format!("fikir {ix}"));
+        workspace.update_in(cx, |w, window, cx| w.defer_message(window, cx));
+    }
+    let size = cx.update(|window, _| window.viewport_size());
+    for (right, side, x) in [
+        (false, "Left", px(100.)),
+        (true, "Right", size.width - px(100.)),
+    ] {
+        out(&workspace, right, cx);
+        press(&workspace, &format!("group-{side}-uzun"), cx);
+        for _ in 0..30 {
+            cx.simulate_event(ScrollEvent {
+                position: point(x, size.height / 2.),
+                delta: ScrollDelta::Pixels(point(px(0.), px(-300.))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+        }
+        let last = format!("row-{side}-fikir {}", if right { 10 } else { 69 });
+        press(&workspace, &last, cx);
+        workspace.update_in(cx, |w, window, cx| {
+            let at = w
+                .jobs()
+                .iter()
+                .find(|j| Some(j.id.as_str()) == w.selected());
+            assert!(last.ends_with(&at.unwrap().title));
+            w.select(None, window, cx);
+        });
+        cx.simulate_mouse_move(point(px(600.), px(300.)), None, Modifiers::none());
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+    }
+    cx.simulate_keystrokes("cmd-l right");
+    for _ in 0..60 {
+        cx.simulate_keystrokes("down");
+    }
+    redraw(&workspace, cx);
+    let at = middle("row-Left-fikir 69", cx).unwrap();
+    assert!(at.y < size.height - px(100.), "imleç görünür kalır");
+}
+
+#[gpui_kit::test]
+fn the_trash_is_left_by_its_button(cx: &mut TestAppContext) {
+    let (_world, workspace, cx) = open(cx, ANSWERS, &[]);
+    cx.update(|_, cx| ui::bind_keys(cx));
+    two_projects(&workspace, cx);
+    workspace.update_in(cx, |w, window, cx| {
+        let id = w.jobs()[0].id.clone();
+        w.trash(&id, window, cx);
+    });
+    out(&workspace, false, cx);
+    press(&workspace, "rail-trash", cx);
+    assert!(middle("row-Left-fikir", cx).is_some());
+    assert!(middle("group-Left-api", cx).is_none());
+    press(&workspace, "leave-trash", cx);
+    assert!(middle("group-Left-api", cx).is_some());
+    press(&workspace, "area-1", cx);
+    workspace.read_with(cx, |w, _| assert_eq!(w.shelf().area, 1));
 }
 
 #[gpui_kit::test]
@@ -1649,12 +1771,12 @@ fn place(workspace: &Entity<Workspace>, job: usize, cx: &mut VisualTestContext) 
 }
 
 #[gpui_kit::test]
-fn the_list_is_walked_and_sorted_with_the_keyboard(cx: &mut TestAppContext) {
+fn the_list_is_walked_with_the_keyboard(cx: &mut TestAppContext) {
     let (world, workspace, cx) = open(cx, ANSWERS, &[]);
     cx.update(|_, cx| ui::bind_keys(cx));
     two_projects(&workspace, cx);
     assert_eq!(place(&workspace, 0, cx), ["İş", "web"]);
-    cx.simulate_keystrokes("cmd-l right down cmd-x tab");
+    cx.simulate_keystrokes("cmd-l down right down cmd-x tab");
     cx.simulate_keystrokes("cmd-shift-n");
     cx.simulate_input("Benim işim");
     cx.simulate_keystrokes("enter cmd-v");
@@ -1696,8 +1818,10 @@ fn the_mouse_drags_jobs_projects_and_onto_areas(cx: &mut TestAppContext) {
     let (_world, workspace, cx) = open(cx, ANSWERS, &[]);
     cx.update(|_, cx| ui::bind_keys(cx));
     two_projects(&workspace, cx);
-    let row = |n: usize| point(px(100.), px(166. + 32. * n as f32));
-    let drag = |cx: &mut VisualTestContext, from: Point<Pixels>, to: Point<Pixels>| {
+    out(&workspace, false, cx);
+    let drag = |cx: &mut VisualTestContext, from: &str, to: &str| {
+        redraw(&workspace, cx);
+        let (from, to) = (middle(from, cx).unwrap(), middle(to, cx).unwrap());
         cx.simulate_mouse_move(from, None, Modifiers::none());
         cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
         for step in 1..=20 {
@@ -1707,45 +1831,12 @@ fn the_mouse_drags_jobs_projects_and_onto_areas(cx: &mut TestAppContext) {
             cx.run_until_parked();
         }
         cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        redraw(&workspace, cx);
     };
-    for _ in 0..3 {
-        cx.simulate_mouse_move(row(0) - point(px(80.), px(0.)), None, Modifiers::none());
-        cx.executor().advance_clock(Duration::from_millis(250));
-        cx.run_until_parked();
-    }
-    let is_open = |cx: &mut VisualTestContext| {
-        workspace.read_with(cx, |w, _| w.shelf().current().projects[0].open)
-    };
-    let before = is_open(cx);
-    for count in [1, 2] {
-        cx.simulate_event(MouseDownEvent {
-            position: row(0),
-            button: MouseButton::Left,
-            click_count: count,
-            ..Default::default()
-        });
-        cx.simulate_event(MouseUpEvent {
-            position: row(0),
-            button: MouseButton::Left,
-            click_count: count,
-            ..Default::default()
-        });
-        assert_eq!(
-            is_open(cx),
-            before == (count == 2),
-            "her basış açar ya da kapatır"
-        );
-    }
-    cx.simulate_click(row(0), Modifiers::none());
-    drag(cx, row(1), row(2));
+    press(&workspace, "group-Left-web", cx);
+    drag(cx, "row-Left-fikir", "group-Left-api");
     assert_eq!(place(&workspace, 0, cx), ["İş", "api"]);
-    drag(cx, row(1), row(0));
-    let names = workspace.read_with(cx, |w, _| {
-        let projects = &w.shelf().current().projects;
-        projects.iter().map(|p| p.name.clone()).collect::<Vec<_>>()
-    });
-    assert_eq!(names, ["api", "web"]);
-    drag(cx, row(0), point(px(80.), px(123.)));
+    drag(cx, "group-Left-api", "area-1");
     assert_eq!(place(&workspace, 0, cx), ["Kişisel", "api"]);
 }
 
@@ -1774,15 +1865,15 @@ fn a_right_click_throws_a_job_away(cx: &mut TestAppContext) {
             jobs.filter(|j| j.trashed_at.is_some()).count()
         })
     };
-    glide(cx, row(20., 0));
-    cx.simulate_click(row(100., 0), Modifiers::none());
-    cx.simulate_click(row(100., 2), Modifiers::none());
+    out(&workspace, false, cx);
+    press(&workspace, "group-Left-api", cx);
     right_click(cx, row(100., 1));
     cx.simulate_keystrokes("escape");
     for _ in 0..2 {
         cx.simulate_click(row(130., 1) + point(px(0.), px(20.)), Modifiers::none());
     }
     assert_eq!(thrown(cx), 0, "Esc menüyü kapatır");
+    press(&workspace, "group-Left-api", cx);
     right_click(cx, row(240., 1));
     let item = row(240., 1) + point(px(50.), px(20.));
     glide(cx, item);
@@ -1812,7 +1903,7 @@ fn a_new_job_starts_inside_the_chosen_project(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("cmd-k");
     workspace.update(cx, |w, cx| w.set_folder("/yok/is/web".into(), cx));
     cx.simulate_input("ikinci");
-    cx.simulate_keystrokes("cmd-k cmd-l down cmd-n");
+    cx.simulate_keystrokes("cmd-k cmd-l cmd-n");
     cx.simulate_input("selam");
     cx.simulate_keystrokes("enter");
     settle(&workspace, cx);
@@ -1848,16 +1939,16 @@ fn a_new_job_starts_inside_the_chosen_project(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn pinning_and_sorting_decide_what_comes_first(cx: &mut TestAppContext) {
+fn names_and_pins_decide_what_comes_first(cx: &mut TestAppContext) {
     let (world, workspace, cx) = open(cx, ANSWERS, &[]);
     cx.update(|_, cx| ui::bind_keys(cx));
-    for (folder, thought) in [("api", "elma"), ("web", "armut"), ("web", "ceviz")] {
+    for (folder, thought) in [("web", "ceviz"), ("api", "elma"), ("web", "armut")] {
         let folder = Path::new("/yok/is").join(folder);
         workspace.update(cx, |w, cx| w.set_folder(folder, cx));
         cx.simulate_input(thought);
         cx.simulate_keystrokes("cmd-k");
     }
-    let first = |keys: &str, cx: &mut VisualTestContext| {
+    let reached = |keys: &str, cx: &mut VisualTestContext| {
         cx.simulate_keystrokes(keys);
         cx.simulate_keystrokes("enter");
         let title = workspace.read_with(cx, |w, _| {
@@ -1867,20 +1958,22 @@ fn pinning_and_sorting_decide_what_comes_first(cx: &mut TestAppContext) {
         workspace.update_in(cx, |w, window, cx| w.select(None, window, cx));
         title
     };
-    cx.simulate_keystrokes("cmd-l right down down down right escape");
-    assert_eq!(first("cmd-l down", cx), "ceviz");
-    cx.simulate_keystrokes("cmd-l down down alt-up escape");
-    assert_eq!(first("cmd-l down", cx), "armut");
-    cx.simulate_keystrokes("cmd-l cmd-shift-s cmd-shift-s escape");
-    assert_eq!(first("cmd-l down", cx), "elma");
-    cx.simulate_keystrokes("cmd-l down down cmd-p escape");
-    assert_eq!(first("cmd-l down", cx), "armut");
-    cx.simulate_keystrokes("cmd-l down down cmd-p escape");
-    assert_eq!(first("cmd-l", cx), "ceviz");
+    assert_eq!(reached("cmd-l right down", cx), "elma");
+    assert_eq!(reached("cmd-l down right down", cx), "armut");
+    assert_eq!(reached("cmd-l down right down down", cx), "ceviz");
+    cx.simulate_keystrokes("cmd-l down right down down cmd-p escape");
+    assert_eq!(reached("cmd-l", cx), "ceviz");
     let saved = world.store.shelf().unwrap();
     workspace.read_with(cx, |w, _| assert_eq!(*w.shelf(), saved));
     cx.simulate_keystrokes("cmd-l cmd-p escape");
-    assert_eq!(first("cmd-l down", cx), "armut");
+    cx.simulate_keystrokes("cmd-l down cmd-p escape");
+    assert_eq!(
+        reached("cmd-l right down", cx),
+        "armut",
+        "sabitlenen proje üstte"
+    );
+    cx.simulate_keystrokes("cmd-l right down alt-down enter");
+    assert_eq!(place(&workspace, 0, cx)[1], "api");
 }
 
 #[gpui_kit::test]
@@ -2130,7 +2223,8 @@ fn a_name_that_does_not_fit_shows_whole_under_the_pointer(cx: &mut TestAppContex
     assert_eq!(shown(cx), 0, "sığan isim kutu açmaz");
     cx.simulate_input("Menü sayfasının önbelleğini sunucuya taşı ve fiyatları temizle");
     workspace.update_in(cx, |w, window, cx| w.defer_message(window, cx));
-    cx.simulate_click(point(px(100.), px(166.)), Modifiers::none());
+    out(&workspace, false, cx);
+    press(&workspace, "group-Left-web", cx);
     assert_eq!(shown(cx), 1, "yalnız sığmayan ismin tamamı görünür");
 }
 

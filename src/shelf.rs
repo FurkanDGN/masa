@@ -9,27 +9,6 @@ use std::{
 
 pub type Spot = (usize, usize);
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub enum Sort {
-    #[default]
-    #[serde(rename = "elle")]
-    Manual,
-    #[serde(rename = "son")]
-    Recent,
-    #[serde(rename = "ad")]
-    Name,
-}
-
-impl Sort {
-    pub fn next(self) -> Self {
-        match self {
-            Self::Manual => Self::Recent,
-            Self::Recent => Self::Name,
-            Self::Name => Self::Manual,
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Project {
     pub id: String,
@@ -37,14 +16,10 @@ pub struct Project {
     pub name: String,
     #[serde(rename = "klasorler", default)]
     pub folders: Vec<PathBuf>,
-    #[serde(rename = "acik", default)]
-    pub open: bool,
     #[serde(rename = "klasorsuz", default)]
     pub loose: bool,
     #[serde(rename = "igneli", default)]
     pub pinned: bool,
-    #[serde(rename = "sira", default)]
-    pub order: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -66,8 +41,6 @@ pub struct Shelf {
     pub area: usize,
     #[serde(rename = "yerler", default)]
     moved: BTreeMap<String, String>,
-    #[serde(rename = "siralama", default)]
-    pub sort: Sort,
     #[serde(rename = "igneli", default)]
     pub pinned: Vec<String>,
     /// The areas of the two halves while the window is split.
@@ -123,10 +96,8 @@ fn project(name: &str) -> Project {
         id: new_id(),
         name: name.into(),
         folders: Vec::new(),
-        open: false,
         loose: false,
         pinned: false,
-        order: Vec::new(),
     }
 }
 
@@ -136,7 +107,6 @@ impl Default for Shelf {
             areas: vec![area(to_user::AREA_WORK), area(to_user::AREA_PERSONAL)],
             area: 0,
             moved: BTreeMap::new(),
-            sort: Sort::default(),
             pinned: Vec::new(),
             halves: None,
         }
@@ -298,8 +268,7 @@ impl Shelf {
     }
 
     pub fn move_job(&mut self, job: &str, project: &str) {
-        if let Some(target) = self.project_mut(project) {
-            target.open = true;
+        if self.find(project).is_some() {
             self.moved.insert(job.into(), project.into());
         }
     }
@@ -309,15 +278,12 @@ impl Shelf {
         self.move_job(job, &project);
     }
 
-    pub fn move_project(&mut self, id: &str, area: usize, onto: Option<&str>) {
-        let Some((a, p)) = self.find(id).filter(|_| area < self.areas.len()) else {
-            return;
-        };
-        let onto = onto.and_then(|onto| self.find(onto));
-        let project = self.areas[a].projects.remove(p);
-        let projects = &mut self.areas[area].projects;
-        let at = onto.filter(|spot| spot.0 == area).map(|spot| spot.1);
-        projects.insert(at.unwrap_or(projects.len()).min(projects.len()), project);
+    pub fn move_project(&mut self, id: &str, area: usize) {
+        let spot = self.find(id).filter(|spot| spot.0 != area);
+        if let Some((a, p)) = spot.filter(|_| area < self.areas.len()) {
+            let project = self.areas[a].projects.remove(p);
+            self.areas[area].projects.push(project);
+        }
     }
 
     pub fn is_pinned(&self, job: &str) -> bool {
@@ -337,15 +303,6 @@ impl Shelf {
 
     pub fn pin_at(&mut self, job: &str, onto: &str) {
         put_at(&mut self.pinned, job, onto);
-    }
-
-    pub fn set_order(&mut self, projects: &[String]) {
-        self.sort = Sort::Manual;
-        let place = |id: &str| projects.iter().position(|p| p == id);
-        let area = self.area;
-        self.areas[area]
-            .projects
-            .sort_by_key(|p| place(&p.id).unwrap_or(usize::MAX));
     }
 
     pub fn move_area(&mut self, id: &str, onto: &str) {
@@ -457,7 +414,7 @@ mod tests {
         shelf.settle(&web);
         shelf.folder_changed(&web);
         assert_eq!(home(&shelf, &web), at("İş", "Benim"));
-        shelf.move_project(&own, 1, None);
+        shelf.move_project(&own, 1);
         assert_eq!(home(&shelf, &web), at("Kişisel", "Benim"));
         loose.folder = Some("/w/web".into());
         shelf.folder_changed(&loose);

@@ -43,7 +43,7 @@ Konum: `~/Library/Application Support/masa`. `MASA_HOME` ile değişir.
 | Yer | İçerik |
 | --- | --- |
 | `jobs/`, `arsiv/`, `arsiv.json` | Sohbetler ve arşiv |
-| `duzen.json` | Alanlar, projeler, sıralama |
+| `duzen.json` | Alanlar, projeler |
 | `settings.json` | Ayarlar |
 | `bakilanlar.json` | Son sohbetlerin sırası |
 | `izinler.json` | Kalıcı izinler ve reddedilenler |
