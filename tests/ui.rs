@@ -1001,7 +1001,7 @@ fn a_long_group_is_reached_to_its_end(cx: &mut TestAppContext) {
             });
             cx.run_until_parked();
         }
-        let last = format!("row-{side}-fikir {}", if right { 10 } else { 69 });
+        let last = format!("row-{side}-fikir {}", if right { 11 } else { 10 });
         press(&workspace, &last, cx);
         workspace.update_in(cx, |w, window, cx| {
             let at = w
@@ -1020,7 +1020,7 @@ fn a_long_group_is_reached_to_its_end(cx: &mut TestAppContext) {
         cx.simulate_keystrokes("down");
     }
     redraw(&workspace, cx);
-    let at = middle("row-Left-fikir 69", cx).unwrap();
+    let at = middle("row-Left-fikir 10", cx).unwrap();
     assert!(at.y < size.height - px(100.), "imleç görünür kalır");
 }
 
@@ -2014,7 +2014,7 @@ fn a_new_job_starts_inside_the_chosen_project(cx: &mut TestAppContext) {
 fn names_and_pins_decide_what_comes_first(cx: &mut TestAppContext) {
     let (world, workspace, cx) = open(cx, ANSWERS, &[]);
     cx.update(|_, cx| ui::bind_keys(cx));
-    for (folder, thought) in [("web", "ceviz"), ("api", "elma"), ("web", "armut")] {
+    for (folder, thought) in [("web", "armut"), ("api", "elma"), ("web", "ceviz")] {
         let folder = Path::new("/yok/is").join(folder);
         workspace.update(cx, |w, cx| w.set_folder(folder, cx));
         cx.simulate_input(thought);
@@ -2031,17 +2031,17 @@ fn names_and_pins_decide_what_comes_first(cx: &mut TestAppContext) {
         title
     };
     assert_eq!(reached("cmd-l right down", cx), "elma");
-    assert_eq!(reached("cmd-l down right down", cx), "armut");
-    assert_eq!(reached("cmd-l down right down down", cx), "ceviz");
+    assert_eq!(reached("cmd-l down right down", cx), "ceviz");
+    assert_eq!(reached("cmd-l down right down down", cx), "armut");
     cx.simulate_keystrokes("cmd-l down right down down cmd-p escape");
-    assert_eq!(reached("cmd-l", cx), "ceviz");
+    assert_eq!(reached("cmd-l", cx), "armut");
     let saved = world.store.shelf().unwrap();
     workspace.read_with(cx, |w, _| assert_eq!(*w.shelf(), saved));
     cx.simulate_keystrokes("cmd-l cmd-p escape");
     cx.simulate_keystrokes("cmd-l down cmd-p escape");
     assert_eq!(
         reached("cmd-l right down", cx),
-        "armut",
+        "ceviz",
         "sabitlenen proje üstte"
     );
     cx.simulate_keystrokes("cmd-l right down alt-down enter");
