@@ -135,6 +135,7 @@ impl Step {
 pub struct Engine {
     pub model: String,
     pub effort: String,
+    pub fast: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -143,6 +144,8 @@ pub struct Answer {
     pub model: String,
     #[serde(default)]
     pub effort: String,
+    #[serde(default)]
+    pub fast: Option<String>,
     pub text: String,
     pub status: AnswerStatus,
     #[serde(default)]
@@ -167,6 +170,7 @@ impl Answer {
             provider,
             model: engine.model,
             effort: engine.effort,
+            fast: engine.fast,
             text: String::new(),
             status: AnswerStatus::Running,
             error: None,

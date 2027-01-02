@@ -454,29 +454,27 @@ fn another_job_asks_from_the_corner(cx: &mut TestAppContext) {
 fn a_chosen_model_answers_and_is_kept(cx: &mut TestAppContext) {
     let (world, workspace, cx) = open(cx, ANSWERS, &[Provider::Chatgpt]);
     workspace.update(cx, |w, cx| {
-        w.choose_model(Provider::Chatgpt, "gpt-x".into(), cx);
+        w.set_model(Provider::Chatgpt, "gpt-x".into(), cx);
         assert!(w.send("selam".into(), vec![Provider::Chatgpt], cx));
         assert_eq!(w.jobs()[0].turns[0].answers[0].model, "gpt-x");
     });
     settle(&workspace, cx);
     let saved = world.store.settings().unwrap();
     assert_eq!(saved.model(Provider::Chatgpt), "gpt-x");
-    assert!(saved.targets.contains(&Provider::Chatgpt));
     workspace.update(cx, |w, cx| {
-        w.choose_model(Provider::Chatgpt, String::new(), cx)
+        w.set_model(Provider::Chatgpt, String::new(), cx)
     });
     assert!(world.store.settings().unwrap().models.is_empty());
 }
 
 #[gpui_kit::test]
-fn the_models_stay_open_on_the_way_to_them(cx: &mut TestAppContext) {
+fn the_agents_stay_open_on_the_way_to_them(cx: &mut TestAppContext) {
     let (_world, workspace, cx) = open(cx, ANSWERS, &[Provider::Chatgpt]);
     let rest = |cx: &mut VisualTestContext| {
         cx.executor().advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
         workspace.read_with(cx, |w, _| w.menu())
     };
-    let chatgpt = Provider::Chatgpt;
     workspace.update(cx, |w, cx| w.point_at_button(Menu::Agents, true, cx));
     assert_eq!(rest(cx), Some(Menu::Agents));
     workspace.update(cx, |w, cx| {
@@ -484,12 +482,6 @@ fn the_models_stay_open_on_the_way_to_them(cx: &mut TestAppContext) {
         w.point_at_button(Menu::Agents, false, cx);
     });
     assert_eq!(rest(cx), Some(Menu::Agents));
-    workspace.update(cx, |w, cx| {
-        w.settings.targets = vec![Provider::Claude];
-        w.choose_model(chatgpt, "gpt-x".into(), cx);
-        assert_eq!(w.settings.targets, [chatgpt], "tek ajan tek kalır");
-    });
-    assert_eq!(rest(cx), Some(Menu::Agents), "effort da seçilebilsin");
     workspace.update(cx, |w, cx| w.point_at_menu(false, cx));
     assert_eq!(rest(cx), None);
 }
@@ -501,7 +493,7 @@ read -r question
 echo '{"type":"result","subtype":"success","result":"evet"}'"#;
     let (world, workspace, cx) = open(cx, CLAUDE, &[Provider::Claude]);
     workspace.update(cx, |w, cx| {
-        w.choose_effort(Provider::Claude, "xhigh".into(), cx);
+        w.set_effort(Provider::Claude, "xhigh".into(), cx);
         assert!(w.send("selam".into(), vec![Provider::Claude], cx));
         assert_eq!(w.jobs()[0].turns[0].answers[0].effort, "xhigh");
     });
@@ -510,6 +502,49 @@ echo '{"type":"result","subtype":"success","result":"evet"}'"#;
     assert!(asked.contains("--effort xhigh"), "{asked}");
     let saved = world.store.settings().unwrap();
     assert_eq!(saved.effort(Provider::Claude), "xhigh");
+}
+
+#[gpui_kit::test]
+fn the_effort_slides_and_its_menu_waits_for_a_click_elsewhere(cx: &mut TestAppContext) {
+    const CLAUDE: &str = r#"read -r question
+case "$question" in *initialize*) ;; *) exec sleep 60 ;; esac
+echo '{"type":"control_response","response":{"request_id":"initialize","response":{"models":[{"value":"opus","displayName":"Opus 9","supportedEffortLevels":["low","medium","high"]}]}}}'
+sleep 5"#;
+    let (_world, workspace, cx) = open(cx, CLAUDE, &[Provider::Claude]);
+    cx.update(|_, cx| ui::bind_keys(cx));
+    workspace.update(cx, |w, cx| {
+        assert!(w.send("uzun iş".into(), vec![Provider::Claude], cx))
+    });
+    let place = |cx: &mut VisualTestContext, name| {
+        cx.run_until_parked();
+        cx.debug_bounds(name).map(|bounds| bounds.center())
+    };
+    let button = place(cx, "engine").unwrap();
+    cx.simulate_click(button, Modifiers::default());
+    let started = std::time::Instant::now();
+    while place(cx, "effort-high").is_none() {
+        assert!(started.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let high = place(cx, "effort-high").unwrap();
+    cx.simulate_mouse_down(high, MouseButton::Left, Modifiers::default());
+    let effort = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        workspace.read_with(cx, |w, _| w.settings.effort(Provider::Claude))
+    };
+    assert_eq!(effort(cx), "high");
+    let low = place(cx, "effort-low").unwrap();
+    cx.simulate_mouse_move(low, MouseButton::Left, Modifiers::default());
+    assert_eq!(effort(cx), "low", "sürükleyince kayar");
+    cx.simulate_mouse_up(low, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(point(px(300.), px(100.)), None, Modifiers::default());
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    let menu = |cx: &mut VisualTestContext| workspace.read_with(cx, |w, _| w.menu());
+    assert_eq!(menu(cx), Some(Menu::Engine));
+    cx.simulate_keystrokes("escape");
+    assert_eq!(menu(cx), None);
+    workspace.read_with(cx, |w, _| assert!(w.jobs()[0].is_running(), "ajan durmaz"));
 }
 
 #[gpui_kit::test]

@@ -384,11 +384,14 @@ pub fn let_go_on(stops: &[Provider], goes_on: &[Provider]) -> String {
 
 pub const NO_MODEL: &str = "Model seç";
 pub const EFFORT: &str = "Effort";
+pub const OLD_MODELS: &str = "Eski modeller";
+pub const OWN_EFFORT: &str = "Önerilen effort";
+pub const FAST: &str = "Hızlı mod, limiti daha çabuk doldurur";
 
 pub fn with_effort(model: &str, level: &str) -> String {
     match level.is_empty() {
         true => model.into(),
-        false => format!("{model} · {}", effort(level)),
+        false => format!("{model} {}", effort(level)),
     }
 }
 
@@ -421,10 +424,6 @@ pub fn who_answers(targets: &[Provider], way: Way) -> String {
         (Way::Apart, _) => format!("{} ajan cevaplar", targets.len()),
         (Way::Alone, _) => first.into(),
     }
-}
-
-pub fn models_of(provider: Provider) -> String {
-    format!("{} modeli", provider.name())
 }
 
 pub const SAY_NOW: &str = "Şimdi gönder";

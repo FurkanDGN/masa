@@ -86,6 +86,7 @@ pub struct Request {
     pub provider: Provider,
     pub model: String,
     pub effort: String,
+    pub fast: Option<String>,
     pub session: Option<String>,
     pub system: String,
     pub prompt: String,
@@ -330,6 +331,10 @@ fi
             .args(["--json", "--skip-git-repo-check"])
             .args(["--disable", "apps", "--disable", "plugins"])
             .args(["--web-search", "live"]);
+        if let Some(tier) = &request.fast {
+            // `exec resume` does not know --service-tier.
+            command.args(["-c", &format!("service_tier={}", json!(tier))]);
+        }
         let sandbox = match request.reads {
             true => "read-only",
             false => "workspace-write",

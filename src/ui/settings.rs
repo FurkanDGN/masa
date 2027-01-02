@@ -150,6 +150,7 @@ impl SettingsPage {
                 engine: Engine {
                     model: settings.model(provider),
                     effort: settings.effort(provider),
+                    fast: None,
                 },
                 models: models.get(&provider).cloned(),
                 found: agents.has(provider),

@@ -2815,7 +2815,7 @@ impl Workspace {
             .id(match menu {
                 Menu::Folders => "folder-place",
                 Menu::Files => "attach-place",
-                Menu::Agents => "agents-place",
+                Menu::Agents | Menu::Engine => "agents-place",
             })
             .relative()
             .on_hover(
@@ -2837,13 +2837,13 @@ impl Workspace {
                 let names = folders.map(|folder| folder_name(folder));
                 (names.collect(), self.file_tab)
             }
-            Menu::Agents => (vec![], 0),
+            Menu::Agents | Menu::Engine => (vec![], 0),
         };
         let chosen = chosen.min(names.len().saturating_sub(1));
         let (rows, note) = match menu {
             Menu::Folders => self.folder_rows(chosen, cx),
             Menu::Files => self.file_rows(chosen, cx),
-            Menu::Agents => (vec![], None),
+            Menu::Agents | Menu::Engine => (vec![], None),
         };
         let tabs = names.into_iter().enumerate().map(|(ix, name)| {
             div()
@@ -2867,7 +2867,7 @@ impl Workspace {
                     match menu {
                         Menu::Folders => this.folder_tab = ix,
                         Menu::Files => this.file_tab = ix,
-                        Menu::Agents => {}
+                        Menu::Agents | Menu::Engine => {}
                     }
                     cx.notify();
                 }))
@@ -2893,12 +2893,12 @@ impl Workspace {
                         cx.listener(|this, _, window, cx| this.change_file_folders(window, cx)),
                     ),
             ],
-            Menu::Agents => vec![],
+            Menu::Agents | Menu::Engine => vec![],
         };
         let (list_id, motion) = match menu {
             Menu::Folders => ("folder-rows", "folder-menu"),
             Menu::Files => ("file-rows", "file-menu"),
-            Menu::Agents => ("agent-rows", "agent-menu"),
+            Menu::Agents | Menu::Engine => ("agent-rows", "agent-menu"),
         };
         let list = v_flex()
             .id("menu")
@@ -3281,7 +3281,8 @@ impl Workspace {
                                         )
                                     })
                                     .when(busy, |this| this.child(stop))
-                                    .child(self.agents_button(cx))
+                                    .child(self.agents_button(busy, cx))
+                                    .child(self.engine_button(cx))
                                     .child(
                                         div()
                                             .debug_selector(|| "send".into())
