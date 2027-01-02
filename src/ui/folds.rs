@@ -1,10 +1,7 @@
 use super::{list::Row, *};
 
-const FOLD: Duration = Duration::from_millis(240);
-/// Points per second, the same for every group however many chats it has.
-const SPEED: f32 = 1500.;
-/// The last stretch of the way, on which a group slows down.
-const BRAKE: f32 = 90.;
+/// Every group takes as long, however many chats it has.
+pub(super) const FOLD: Duration = Duration::from_millis(190);
 pub(super) const ROW: f32 = 32.;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,24 +36,12 @@ struct Move {
 
 impl Move {
     fn now(&self) -> f32 {
-        let way = self.to - self.from;
-        self.from + way.signum() * gone_way(way.abs(), self.since.elapsed().as_secs_f32())
+        self.from + (self.to - self.from) * gone(self.since)
     }
 
     fn is_over(&self) -> bool {
-        self.now() == self.to
+        self.since.elapsed() >= FOLD
     }
-}
-
-fn gone_way(whole: f32, seconds: f32) -> f32 {
-    let brake = whole.min(BRAKE);
-    let steady = (whole - brake) / SPEED;
-    if seconds <= steady {
-        return seconds * SPEED;
-    }
-    let slow = 2. * brake / SPEED;
-    let left = (1. - (seconds - steady) / slow).max(0.);
-    whole - brake * left * left
 }
 
 /// Keeps the pressed row in its place on the screen while the list moves around it.
@@ -346,19 +331,31 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{Folds, Part, ROW, Row, SPEED, gone_way};
+    use super::{FOLD, Folds, Instant, Move, Part, ROW, Row};
 
     #[test]
-    fn every_group_opens_at_the_same_speed() {
-        for seconds in [0.01, 0.03, 0.05] {
-            let (some, many) = (gone_way(200., seconds), gone_way(700., seconds));
-            assert!((some - many).abs() < 0.01, "{some} {many}");
+    fn every_group_takes_as_long() {
+        for to in [32., 320., 700.] {
+            let since = Instant::now() - FOLD / 4;
+            let share = Move {
+                from: 0.,
+                to,
+                since,
+            }
+            .now()
+                / to;
+            assert!((0.7..0.95).contains(&share), "{share}");
+            let since = Instant::now() - FOLD;
+            assert_eq!(
+                Move {
+                    from: 0.,
+                    to,
+                    since
+                }
+                .now(),
+                to
+            );
         }
-        for whole in [0., 32., 90., 700.] {
-            assert_eq!(gone_way(whole, 1.), whole);
-        }
-        let last = gone_way(700., 0.46) - gone_way(700., 0.45);
-        assert!(last < SPEED * 0.01, "sonunda yavaşlar");
     }
 
     #[test]

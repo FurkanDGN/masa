@@ -1228,7 +1228,7 @@ impl Workspace {
         let running = !open && jobs.iter().any(|j| j.is_running() || j.busy);
         let (accent, muted) = (cx.theme().primary, cx.theme().muted_foreground);
         let arrow = SharedString::from(format!("arrow-{id}"));
-        let folded = glide(arrow, f32::from(open), SLIDE, move |turn| {
+        let folded = glide(arrow, f32::from(open), folds::FOLD, move |turn| {
             let icon = Icon::new(IconName::ChevronRight).xsmall().text_color(muted);
             icon.rotate(radians(turn * std::f32::consts::FRAC_PI_2))
         });
