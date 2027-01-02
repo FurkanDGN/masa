@@ -1,7 +1,9 @@
-use super::{list::Row, *};
+use super::{
+    list::Row,
+    unfold::{FOLD, Move, gone},
+    *,
+};
 
-/// Every group takes as long, however many chats it has.
-pub(super) const FOLD: Duration = Duration::from_millis(190);
 pub(super) const ROW: f32 = 32.;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -27,23 +29,6 @@ impl From<Row> for Part {
     }
 }
 
-/// The edge of a group on its way, in points below its head.
-struct Move {
-    from: f32,
-    to: f32,
-    since: Instant,
-}
-
-impl Move {
-    fn now(&self) -> f32 {
-        self.from + (self.to - self.from) * gone(self.since)
-    }
-
-    fn is_over(&self) -> bool {
-        self.since.elapsed() >= FOLD
-    }
-}
-
 /// Keeps the pressed row in its place on the screen while the list moves around it.
 struct Hold {
     row: Row,
@@ -60,11 +45,6 @@ pub(super) struct Folds {
     hold: Option<Hold>,
     sought: Option<Row>,
     pub(super) scroll: ScrollHandle,
-}
-
-fn gone(since: Instant) -> f32 {
-    let gone = since.elapsed().as_secs_f32() / FOLD.as_secs_f32();
-    ease_out_quint()(gone.min(1.))
 }
 
 impl Folds {

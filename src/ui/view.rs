@@ -3,6 +3,7 @@ use super::{
     folds::{ROW, Side},
     glide::glide,
     scroll::{page_scrolls, scroll_box},
+    unfold::unfold,
 };
 use crate::attach;
 use crate::model::Tool;
@@ -171,6 +172,22 @@ fn attachment(id: &str, file: &std::path::Path, cx: &App) -> Stateful<Div> {
 fn attachments(id: &str, files: &[PathBuf], cx: &App) -> Option<Div> {
     let shown = files.iter().map(|file| attachment(id, file, cx));
     (!files.is_empty()).then(|| h_flex().flex_wrap().gap_2().children(shown))
+}
+
+pub(super) fn turning_arrow(
+    id: String,
+    open: bool,
+    sized: impl Fn(Icon) -> Icon + 'static,
+) -> impl IntoElement {
+    glide(
+        SharedString::from(id),
+        f32::from(open),
+        unfold::FOLD,
+        move |turn| {
+            let arrow = sized(Icon::new(IconName::ChevronRight));
+            arrow.rotate(radians(turn * std::f32::consts::FRAC_PI_2))
+        },
+    )
 }
 
 pub(super) fn words(id: String, text: impl Into<SharedString>) -> SelectableText {
@@ -1229,7 +1246,7 @@ impl Workspace {
         let running = !open && jobs.iter().any(|j| j.is_running() || j.busy);
         let (accent, muted) = (cx.theme().primary, cx.theme().muted_foreground);
         let arrow = SharedString::from(format!("arrow-{id}"));
-        let folded = glide(arrow, f32::from(open), folds::FOLD, move |turn| {
+        let folded = glide(arrow, f32::from(open), unfold::FOLD, move |turn| {
             let icon = Icon::new(IconName::ChevronRight).xsmall().text_color(muted);
             icon.rotate(radians(turn * std::f32::consts::FRAC_PI_2))
         });
@@ -1833,23 +1850,21 @@ impl Workspace {
         let muted = cx.theme().muted_foreground;
         let group = (key.clone(), start, true);
         let open = self.open_steps.contains(&group);
+        let out = self.steps_out(&group);
         let thinks = |step: &Step| step.tool == Some(Tool::Think);
         let tools: Vec<_> = steps.iter().filter_map(|s| s.tool).collect();
         let calls = tools.iter().filter(|tool| **tool != Tool::Think).count();
         let head = (calls > FEW).then(|| {
-            let arrow = if open {
-                IconName::ChevronDown
-            } else {
-                IconName::ChevronRight
-            };
+            let arrow = turning_arrow(format!("steps-arrow-{id}"), open, |arrow| arrow.small());
             h_flex()
                 .id(SharedString::from(format!("steps-{id}")))
+                .debug_selector(|| "steps".into())
                 .role(Role::Button)
                 .gap_2()
                 .py_1()
                 .cursor_pointer()
                 .hover(|this| this.text_color(cx.theme().foreground))
-                .child(Icon::new(arrow).small())
+                .child(arrow)
                 .child(to_user::steps(&tools))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
@@ -1857,7 +1872,7 @@ impl Workspace {
                 }))
         });
         let shown = match () {
-            _ if open || head.is_none() => 0,
+            _ if head.is_none() => 0,
             _ if live => steps.len() - 1,
             _ => steps.len(),
         };
@@ -1866,10 +1881,11 @@ impl Workspace {
             to_user::names_of_sub_agents(&step.what).is_some() || team::suggestion(step).is_some()
         };
         let thought = steps.iter().rposition(thinks).filter(|_| live);
-        let rows = rows.filter(|(ix, step)| {
-            *ix >= shown || step.running || errand(step) || thought == Some(*ix)
-        });
-        let rows = rows.map(|(ix, step)| {
+        let stays = |ix: usize, step: &Step| {
+            ix >= shown || step.running || errand(step) || thought == Some(ix)
+        };
+        let rows = rows.filter(|(ix, step)| out > 0. || stays(*ix, step));
+        let row = |ix: usize, step: &Step, cx: &mut Context<Self>| {
             if let Some(team) = self.sub_agents_view(key, step, cx) {
                 return team;
             }
@@ -1878,6 +1894,7 @@ impl Workspace {
             }
             let one = (key.clone(), start + ix, false);
             let open = self.open_steps.contains(&one);
+            let out = self.steps_out(&one);
             let tool = step.tool.unwrap_or(Tool::Other);
             if tool == Tool::Think {
                 let name = format!("{id}-{ix}");
@@ -1907,6 +1924,7 @@ impl Workspace {
             };
             let line = h_flex()
                 .id(SharedString::from(format!("step-{id}-{ix}")))
+                .debug_selector(move || format!("step-{ix}"))
                 .role(Role::Button)
                 .w_full()
                 .gap_2()
@@ -1921,13 +1939,11 @@ impl Workspace {
                     step.running,
                 )))
                 .children(step.lines().map(|lines| lines_view(lines, cx)))
-                .child(
-                    Icon::new(match open {
-                        true => IconName::ChevronDown,
-                        false => IconName::ChevronRight,
-                    })
-                    .xsmall(),
-                )
+                .child(turning_arrow(
+                    format!("step-arrow-{id}-{ix}"),
+                    open,
+                    |arrow| arrow.xsmall(),
+                ))
                 .when(step.behind, |this| {
                     let color = cx.theme().warning;
                     this.child(
@@ -1948,7 +1964,7 @@ impl Workspace {
                     cx.stop_propagation();
                     this.toggle_steps(one.clone(), cx)
                 }));
-            let whole = open.then(|| {
+            let whole = (out > 0.).then(|| {
                 let written = tool == Tool::Write && !step.failed;
                 let output = match (step.output.is_empty(), step.running) {
                     _ if written && to_user::only_says_written(&step.output) => String::new(),
@@ -2002,7 +2018,22 @@ impl Workspace {
                     .font_family(cx.theme().mono_font_family.clone())
                     .text_xs();
                 let whole = scroll_box(SharedString::from(format!("whole-{id}-{ix}")), whole);
-                div().ml_6().my_1().child(whole.on(ground, radius))
+                let held = key.clone();
+                let whole = div()
+                    .pl_6()
+                    .py_1()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, _| {
+                            if let Some(place) = this.places.get_mut(&held) {
+                                place.loose = true;
+                            }
+                        }),
+                    )
+                    .child(whole.on(ground, radius));
+                let scroll = self.places.get(key).filter(|_| open);
+                let scroll = scroll.map(|place| place.scroll.clone());
+                unfold(format!("unfold-{id}-{ix}"), out, whole).reveal(scroll)
             });
             let written = match tool == Tool::Write && step.running {
                 true => &step.detail,
@@ -2020,14 +2051,42 @@ impl Workspace {
             });
             let row = v_flex().w_full().child(line);
             row.children(last).children(whole).into_any_element()
-        });
+        };
+        let reveal = |open: bool| {
+            let place = self.places.get(key).filter(|_| open);
+            place.map(|place| place.scroll.clone())
+        };
+        // Rows that come and go together are opened as one.
+        let mut shown_rows: Vec<AnyElement> = Vec::new();
+        let mut folded: Vec<AnyElement> = Vec::new();
+        for (ix, step) in rows {
+            let stay = stays(ix, step);
+            if stay && !folded.is_empty() {
+                let rows = v_flex().w_full().children(std::mem::take(&mut folded));
+                let rows = unfold(format!("unfold-rows-{id}-{ix}"), out, rows);
+                shown_rows.push(rows.reveal(reveal(open)).into_any_element());
+            }
+            let row = row(ix, step, cx);
+            match stay {
+                true => shown_rows.push(row),
+                false => folded.push(row),
+            }
+        }
+        if !folded.is_empty() {
+            let rows = unfold(
+                format!("unfold-rows-{id}"),
+                out,
+                v_flex().w_full().children(folded),
+            );
+            shown_rows.push(rows.reveal(reveal(open)).into_any_element());
+        }
         v_flex()
             .w_full()
             .flex_shrink_0()
             .text_sm()
             .text_color(muted)
             .children(head)
-            .children(rows)
+            .children(shown_rows)
             .into_any_element()
     }
 
@@ -2044,6 +2103,7 @@ impl Workspace {
         let long = step.detail.chars().count() > SHORT;
         let opens = !step.running && (long || !latest);
         let open = self.open_steps.contains(&key);
+        let out = self.steps_out(&key);
         let text = step.detail.trim().replace("**", "");
         let text = match long && !open && !step.running {
             true => text.chars().take(SHORT).collect::<String>() + "…",
@@ -2065,14 +2125,12 @@ impl Workspace {
             .child(mark)
             .child(to_user::step(Tool::Think, "", step.running))
             .when(opens, |this| {
-                let arrow = match open {
-                    true => IconName::ChevronDown,
-                    false => IconName::ChevronRight,
-                };
+                let arrow = format!("thought-arrow-{name}");
+                let arrow = turning_arrow(arrow, open, |arrow| arrow.xsmall());
                 this.role(Role::Button)
                     .cursor_pointer()
                     .hover(|this| this.text_color(cx.theme().foreground))
-                    .child(Icon::new(arrow).xsmall())
+                    .child(arrow)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.toggle_steps(key.clone(), cx)
@@ -2083,12 +2141,11 @@ impl Workspace {
             .w_full()
             .pb_1()
             .child(head)
-            .when(step.running || latest || open, |this| {
-                this.child(
-                    div()
-                        .ml_6()
-                        .child(words(format!("thought-words-{name}"), text)),
-                )
+            .when(step.running || latest || out > 0., |this| {
+                let words = words(format!("thought-words-{name}"), text);
+                let out = if step.running || latest { 1. } else { out };
+                let id = format!("unfold-thought-{name}");
+                this.child(unfold(id, out, div().pl_6().child(words)))
             })
             .into_any_element()
     }
@@ -2369,7 +2426,9 @@ impl Workspace {
         }
         let left = place.scroll.max_offset().y + place.scroll.offset().y;
         let at_end = left <= px(AT_END);
-        if std::mem::take(&mut place.moved) {
+        let settled = |at: &mut Instant| at.elapsed() > unfold::FOLD * 2;
+        let closed = place.closed.take_if(settled).is_some();
+        if std::mem::take(&mut place.moved) || closed {
             place.loose = !at_end;
         }
         if !place.loose {

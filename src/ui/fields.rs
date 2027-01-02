@@ -1,11 +1,12 @@
 //! What tools are sent and give back, as names and values.
 use super::{
-    view::{output_view, words},
+    unfold::{self, unfold},
+    view::{output_view, turning_arrow, words},
     *,
 };
 use crate::shown::{self, Mark, Told, is_empty};
 use gpui_kit::{
-    component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex},
+    component::{ActiveTheme as _, Sizable as _, h_flex, v_flex},
     prelude::FluentBuilder as _,
 };
 use serde_json::Value;
@@ -279,15 +280,16 @@ impl Fold {
 impl RenderOnce for Fold {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let id = self.id;
-        let state =
-            window.use_keyed_state(SharedString::from(format!("{id}-open")), cx, |_, _| false);
-        let open = *state.read(cx);
+        let state = window.use_keyed_state(SharedString::from(format!("{id}-open")), cx, |_, _| {
+            (false, None::<unfold::Move>)
+        });
+        let (open, out) = {
+            let (open, way) = state.read(cx);
+            (*open, unfold::share(*open, way.as_ref()))
+        };
         let (muted, border) = (cx.theme().muted_foreground, cx.theme().border);
         let quiet = self.name.is_none() && matches!(self.held, Held::Fields(_));
-        let arrow = match open {
-            true => IconName::ChevronDown,
-            false => IconName::ChevronRight,
-        };
+        let arrow = turning_arrow(format!("{id}-arrow"), open, |arrow| arrow.xsmall());
         let line = h_flex()
             .id(SharedString::from(format!("{id}-line")))
             .debug_selector({
@@ -302,7 +304,7 @@ impl RenderOnce for Fold {
             .font_family(cx.theme().font_family.clone())
             .text_sm()
             .hover(|this| this.bg(cx.theme().accent))
-            .child(Icon::new(arrow).xsmall().text_color(muted))
+            .child(div().text_color(muted).child(arrow))
             .children(
                 self.name
                     .map(|name| div().flex_shrink_0().pr_1().text_color(muted).child(name)),
@@ -317,12 +319,13 @@ impl RenderOnce for Fold {
             )
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
-                state.update(cx, |open, cx| {
+                state.update(cx, |(open, way), cx| {
                     *open = !*open;
+                    *way = unfold::turn(*open, way.as_ref(), cx);
                     cx.notify();
                 })
             });
-        let whole = open.then(|| {
+        let whole = (out > 0.).then(|| {
             let inner = format!("{id}-in");
             let inside =
                 match &self.held {
@@ -335,15 +338,19 @@ impl RenderOnce for Fold {
                         }))
                         .into_any_element(),
                 };
-            div()
+            let inside = div()
                 .ml(px(6.))
                 .pl(px(INDENT - 1.))
-                .my_1()
                 .border_l_1()
                 .border_color(border)
                 .font_family(cx.theme().font_family.clone())
                 .text_sm()
-                .child(inside)
+                .child(inside);
+            unfold(
+                format!("{id}-unfold"),
+                out,
+                div().w_full().py_1().child(inside),
+            )
         });
         v_flex().w_full().child(line).children(whole)
     }
