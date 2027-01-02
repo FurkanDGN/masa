@@ -14,6 +14,50 @@ pub struct Model {
     pub name: String,
     /// The one the agent recommends.
     pub own: bool,
+    /// From the lowest to the highest; empty when the model has no such setting.
+    pub efforts: Vec<Effort>,
+    pub own_effort: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Effort {
+    pub level: String,
+    /// Gemini offers every level as a model of its own.
+    pub model: String,
+}
+
+const LEVELS: [&str; 7] = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+const CLAUDE_EFFORT: &str = "medium";
+
+fn height(level: &str) -> usize {
+    let known = LEVELS.iter().position(|known| *known == level);
+    known.unwrap_or(LEVELS.len())
+}
+
+impl Model {
+    pub fn is(&self, id: &str) -> bool {
+        self.id == id || self.efforts.iter().any(|effort| effort.model == id)
+    }
+
+    /// The highest level that is not above the wanted one.
+    pub fn effort(&self, wanted: &str) -> Option<&Effort> {
+        let own = self.own_effort.as_deref().unwrap_or(CLAUDE_EFFORT);
+        let wanted = height(if wanted.is_empty() { own } else { wanted });
+        let below = self.efforts.iter().rev();
+        let mut below = below.filter(|effort| height(&effort.level) <= wanted);
+        below.next().or(self.efforts.first())
+    }
+}
+
+fn efforts<'a>(levels: impl Iterator<Item = &'a str>, model: &str) -> Vec<Effort> {
+    let mut efforts: Vec<_> = levels
+        .map(|level| Effort {
+            level: level.into(),
+            model: model.into(),
+        })
+        .collect();
+    efforts.sort_by_key(|effort| height(&effort.level));
+    efforts
 }
 
 pub async fn read(agents: &Agents, provider: Provider) -> Result<Vec<Model>> {
@@ -33,8 +77,14 @@ async fn ask(agents: &Agents, provider: Provider) -> Result<Vec<Model>> {
             Ok(claude(&answer["models"]))
         }
         Provider::Chatgpt => {
-            let answer = codex_talk(command, "model/list", json!({})).await?;
-            Ok(chatgpt(&answer["data"]))
+            let config = helper(agents, provider)?;
+            let (answer, config) = tokio::join!(
+                codex_talk(command, "model/list", json!({})),
+                codex_talk(config, "config/read", json!({})),
+            );
+            let config = config.unwrap_or_default();
+            let chosen = config["config"]["model_reasoning_effort"].as_str();
+            Ok(chatgpt(&answer?["data"], chosen))
         }
         Provider::Gemini => {
             let mut command = command;
@@ -64,38 +114,68 @@ fn claude(models: &Value) -> Vec<Model> {
     let all = models.as_array().into_iter().flatten();
     all.filter(|m| m["value"] != "default")
         .filter_map(|m| {
+            let id = m["value"].as_str()?;
+            let levels = m["supportedEffortLevels"].as_array().into_iter().flatten();
             Some(Model {
-                id: m["value"].as_str()?.into(),
+                id: id.into(),
                 name: m["displayName"].as_str()?.into(),
                 own: false,
+                efforts: efforts(levels.filter_map(Value::as_str), id),
+                own_effort: None,
             })
         })
         .collect()
 }
 
-fn chatgpt(models: &Value) -> Vec<Model> {
+fn chatgpt(models: &Value, chosen: Option<&str>) -> Vec<Model> {
     let all = models.as_array().into_iter().flatten();
     all.filter(|m| m["hidden"] != true)
         .filter_map(|m| {
+            let id = m["model"].as_str()?;
+            let levels = m["supportedReasoningEfforts"].as_array();
+            let levels = levels.into_iter().flatten();
+            let levels = levels.filter_map(|level| level["reasoningEffort"].as_str());
+            let own_effort = chosen.or(m["defaultReasoningEffort"].as_str());
             Some(Model {
-                id: m["model"].as_str()?.into(),
+                id: id.into(),
                 name: m["displayName"].as_str()?.into(),
                 own: m["isDefault"] == true,
+                efforts: efforts(levels, id),
+                own_effort: own_effort.map(String::from),
             })
         })
         .collect()
 }
 
 fn gemini(text: &str) -> Vec<Model> {
-    let rows = text.lines().filter_map(|line| {
-        let (id, name) = line.split_once('\t')?;
-        Some(Model {
-            id: id.trim().into(),
-            name: name.trim().into(),
-            own: false,
-        })
-    });
-    rows.collect()
+    let mut models: Vec<Model> = Vec::new();
+    for (id, name) in text.lines().filter_map(|line| line.split_once('\t')) {
+        let (id, name) = (id.trim(), name.trim());
+        let apart = name
+            .strip_suffix(')')
+            .and_then(|name| name.rsplit_once(" ("));
+        let apart = apart.map(|(name, level)| (name, level.to_lowercase()));
+        let apart = apart.filter(|(_, level)| LEVELS.contains(&level.as_str()));
+        let (name, level) = match &apart {
+            Some((name, level)) => (*name, Some(level.as_str())),
+            None => (name, None),
+        };
+        let more = efforts(level.into_iter(), id);
+        match models.iter_mut().find(|model| model.name == name) {
+            Some(model) if level.is_some() => {
+                model.efforts.extend(more);
+                model.efforts.sort_by_key(|effort| height(&effort.level));
+            }
+            _ => models.push(Model {
+                id: id.into(),
+                name: name.into(),
+                own: false,
+                efforts: more,
+                own_effort: None,
+            }),
+        }
+    }
+    models
 }
 
 #[cfg(test)]
@@ -106,21 +186,36 @@ mod tests {
     fn reads_what_each_agent_offers() {
         let models = claude(&json!([
             { "value": "default", "resolvedModel": "o", "displayName": "Default" },
-            { "value": "opus", "resolvedModel": "o", "displayName": "Opus" },
+            { "value": "opus", "resolvedModel": "o", "displayName": "Opus", "supportedEffortLevels": ["low", "medium", "high", "max"] },
             { "value": "haiku", "resolvedModel": "h", "displayName": "Haiku" },
         ]));
         let ids: Vec<_> = models.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, ["opus", "haiku"]);
+        let level = |model: &Model, wanted| model.effort(wanted).map(|e| e.level.clone());
+        assert_eq!(level(&models[0], "").as_deref(), Some("medium"));
+        assert_eq!(level(&models[0], "xhigh").as_deref(), Some("high"));
+        assert_eq!(level(&models[1], "high"), None);
 
-        let models = chatgpt(&json!([
-            { "model": "a", "displayName": "A", "hidden": false, "isDefault": true },
-            { "model": "b", "displayName": "B", "hidden": false, "isDefault": false },
-        ]));
+        let models = chatgpt(
+            &json!([
+                { "model": "a", "displayName": "A", "hidden": false, "isDefault": true,
+                  "defaultReasoningEffort": "low",
+                  "supportedReasoningEfforts": [{ "reasoningEffort": "low" }, { "reasoningEffort": "high" }] },
+                { "model": "b", "displayName": "B", "hidden": false, "isDefault": false },
+            ]),
+            Some("high"),
+        );
+        assert_eq!(level(&models[0], "").as_deref(), Some("high"));
         assert_eq!(models.len(), 2);
         assert!(models[0].own && !models[1].own);
 
-        let models = gemini("Fetching available models...\nneon-low\tNeon (Low)\n");
-        assert_eq!((models.len(), models[0].name.as_str()), (1, "Neon (Low)"));
+        let models = gemini(
+            "Fetching...\nneon-high\tNeon (High)\nneon-low\tNeon (Low)\nlead\tLead (Neon)\n",
+        );
+        let names: Vec<_> = models.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["Neon", "Lead (Neon)"]);
+        assert!(models[0].is("neon-low") && models[1].efforts.is_empty());
+        assert_eq!(models[0].effort("medium").unwrap().model, "neon-low");
 
         assert_eq!(label("claude-opus-5-6"), "Opus 5.6");
         assert_eq!(label("claude-haiku-4-5-20251001"), "Haiku 4.5");

@@ -2320,13 +2320,9 @@ impl Workspace {
                     .child(provider.name()),
             )
             .when(!state.narrow && !answer.model.is_empty(), |this| {
-                this.child(
-                    div()
-                        .flex_shrink_0()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(self.model_name(provider, &answer.model)),
-                )
+                this.child(div().flex_shrink_0().text_xs().text_color(muted).child(
+                    to_user::with_effort(&self.model_name(provider, &answer.model), &answer.effort),
+                ))
             })
             .when(answer.reads && status.is_none() && !state.narrow, |this| {
                 this.child(

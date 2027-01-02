@@ -13,7 +13,9 @@ use gpui_kit::{
 
 const ARRIVE: Duration = Duration::from_millis(180);
 const ROW: f32 = 36.;
-const HEIGHT: f32 = 252.;
+/// The same for both pages: the mouse must not end up outside on the way back.
+const HEIGHT: f32 = 326.;
+const EFFORTS: f32 = 64.;
 
 impl Workspace {
     fn short_model(&self, provider: Provider) -> String {
@@ -21,13 +23,15 @@ impl Workspace {
         match self.has_agent(provider) {
             false => to_user::NOT_INSTALLED.into(),
             true if id.is_empty() => to_user::NO_MODEL.into(),
-            true => self.model_name(provider, &id),
+            true => {
+                let name = self.model_name(provider, &id);
+                to_user::with_effort(&name, &self.engine(provider).effort)
+            }
         }
     }
 
     pub(super) fn model_name(&self, provider: Provider, id: &str) -> String {
-        let known = self.models.get(&provider).and_then(|m| m.as_ref().ok());
-        let known = known.into_iter().flatten().find(|m| m.id == id);
+        let known = self.known_model(provider, id);
         let name = known.map_or_else(|| models::label(id), |m| m.name.clone());
         let short = name.strip_prefix(provider.name()).map(str::trim_start);
         short.map_or(name.clone(), String::from)
@@ -55,7 +59,7 @@ impl Workspace {
                             .child(to_user::who_answers(targets, way)),
                     )
                     .children(model.flatten().map(|model| {
-                        let model = div().min_w_0().max_w(px(150.)).truncate().child(model);
+                        let model = div().min_w_0().max_w(px(190.)).truncate().child(model);
                         model.text_color(muted)
                     }))
                     .children(full.map(|used| {
@@ -132,6 +136,7 @@ impl Workspace {
                     .child(limits),
             )
             .children(agents)
+            .children(writer.map(|writer| self.efforts(writer, cx)))
             .child(div().my_2().h_px().bg(cx.theme().border))
             .child(title(to_user::SECOND_AGENT))
             .child(h_flex().px_1().pt_1p5().gap_1().children(others))
@@ -159,7 +164,7 @@ impl Workspace {
             })
             .child(
                 div()
-                    .max_w(px(130.))
+                    .max_w(px(180.))
                     .truncate()
                     .child(self.short_model(provider)),
             )
@@ -237,7 +242,7 @@ impl Workspace {
         let models = self.models.get(&provider).and_then(|m| m.as_ref().ok());
         let rows = models.into_iter().flatten().map(|model| {
             let id = model.id.clone();
-            let on = id == chosen;
+            let on = model.is(&chosen);
             view::menu_row(
                 SharedString::from(format!("model-{}-{id}", provider.name())),
                 &model.name,
@@ -281,6 +286,64 @@ impl Workspace {
                     .overflow_y_scroll()
                     .children(rows),
             )
+            .child(div().h_px().bg(cx.theme().border))
+            .child(self.efforts(provider, cx))
+    }
+
+    fn efforts(&self, provider: Provider, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let model = self.known_model(provider, &self.settings.model(provider));
+        let efforts = model.map(|model| model.efforts.clone());
+        let muted = cx.theme().muted_foreground;
+        let now = self.engine(provider).effort;
+        let levels = efforts.iter().flatten().map(|effort| {
+            let (level, on) = (effort.level.clone(), effort.level == now);
+            let label = to_user::effort(&level);
+            div()
+                .id(SharedString::from(format!("effort-{level}")))
+                .debug_selector({
+                    let level = level.clone();
+                    move || format!("effort-{level}")
+                })
+                .role(Role::Button)
+                .aria_label(label.clone())
+                .flex_auto()
+                .text_center()
+                .py_1()
+                .rounded(cx.theme().radius)
+                .text_xs()
+                .cursor_pointer()
+                .map(|this| match on {
+                    true => this.bg(provider_color(provider).opacity(0.3)),
+                    false => this
+                        .text_color(muted)
+                        .hover(|this| this.text_color(cx.theme().foreground)),
+                })
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.choose_effort(provider, level.clone(), cx)
+                }))
+        });
+        let levels: Vec<_> = levels.collect();
+        let title = match efforts.is_some() && levels.is_empty() {
+            true => to_user::NO_EFFORT,
+            false => to_user::EFFORT,
+        };
+        v_flex()
+            .flex_shrink_0()
+            .h(px(EFFORTS))
+            .pt_2()
+            .gap_1p5()
+            .child(div().px_2().text_xs().text_color(muted).child(title))
+            .when(!levels.is_empty(), |this| {
+                this.child(
+                    h_flex()
+                        .p_0p5()
+                        .rounded(cx.theme().radius)
+                        .bg(cx.theme().secondary)
+                        .children(levels),
+                )
+            })
     }
 
     /// Visible even without a second agent, so that nothing moves when one is added.

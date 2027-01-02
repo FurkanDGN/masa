@@ -130,10 +130,19 @@ impl Step {
     }
 }
 
+/// What an agent is started with.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Engine {
+    pub model: String,
+    pub effort: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Answer {
     pub provider: Provider,
     pub model: String,
+    #[serde(default)]
+    pub effort: String,
     pub text: String,
     pub status: AnswerStatus,
     #[serde(default)]
@@ -153,10 +162,11 @@ pub struct Answer {
 }
 
 impl Answer {
-    pub fn running(provider: Provider, model: String) -> Self {
+    pub fn running(provider: Provider, engine: Engine) -> Self {
         Self {
             provider,
-            model,
+            model: engine.model,
+            effort: engine.effort,
             text: String::new(),
             status: AnswerStatus::Running,
             error: None,
@@ -498,7 +508,7 @@ mod tests {
         Answer {
             text: text.into(),
             status,
-            ..Answer::running(provider, "m".into())
+            ..Answer::running(provider, Default::default())
         }
     }
 

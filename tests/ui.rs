@@ -489,7 +489,27 @@ fn the_models_stay_open_on_the_way_to_them(cx: &mut TestAppContext) {
         w.choose_model(chatgpt, "gpt-x".into(), cx);
         assert_eq!(w.settings.targets, [chatgpt], "tek ajan tek kalır");
     });
+    assert_eq!(rest(cx), Some(Menu::Agents), "effort da seçilebilsin");
+    workspace.update(cx, |w, cx| w.point_at_menu(false, cx));
     assert_eq!(rest(cx), None);
+}
+
+#[gpui_kit::test]
+fn a_chosen_effort_is_passed_on_and_kept(cx: &mut TestAppContext) {
+    const CLAUDE: &str = r#"echo "$*" >> "$(dirname "$0")/istek"
+read -r question
+echo '{"type":"result","subtype":"success","result":"evet"}'"#;
+    let (world, workspace, cx) = open(cx, CLAUDE, &[Provider::Claude]);
+    workspace.update(cx, |w, cx| {
+        w.choose_effort(Provider::Claude, "xhigh".into(), cx);
+        assert!(w.send("selam".into(), vec![Provider::Claude], cx));
+        assert_eq!(w.jobs()[0].turns[0].answers[0].effort, "xhigh");
+    });
+    settle(&workspace, cx);
+    let asked = fs::read_to_string(world.store.root().join("istek")).unwrap();
+    assert!(asked.contains("--effort xhigh"), "{asked}");
+    let saved = world.store.settings().unwrap();
+    assert_eq!(saved.effort(Provider::Claude), "xhigh");
 }
 
 #[gpui_kit::test]

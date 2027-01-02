@@ -25,7 +25,7 @@ use crate::{
     login,
     mascot::{self, Mood},
     model::{
-        Answer, AnswerStatus, Drawing, Job, Provider, Session, Step, Tool, Turn, Waiting,
+        Answer, AnswerStatus, Drawing, Engine, Job, Provider, Session, Step, Tool, Turn, Waiting,
         now_millis, title_from,
     },
     models::{self, Model},
@@ -1045,15 +1045,20 @@ impl Workspace {
                 let models = models.map_err(|error: anyhow::Error| format!("{error:#}"));
                 this.update(cx, |this, cx| {
                     let own = models.iter().flatten().find(|model| model.own);
-                    if let Some(own) = own.filter(|_| this.settings.model(provider).is_empty()) {
-                        this.set_model(provider, own.id.clone(), cx);
-                    }
+                    let own = own.map(|own| own.id.clone());
                     if models.is_ok() || !matches!(this.models.get(&provider), Some(Ok(_))) {
                         if let Some((page, _)) = &this.settings_page {
                             let models = models.clone();
                             page.update(cx, |page, cx| page.set_models(provider, models, cx));
                         }
                         this.models.insert(provider, models);
+                    }
+                    if let Some(own) = own.filter(|_| this.settings.model(provider).is_empty()) {
+                        this.set_model(provider, own, cx);
+                    }
+                    let effort = this.engine(provider).effort;
+                    if this.settings.effort(provider).is_empty() && !effort.is_empty() {
+                        this.set_effort(provider, effort, cx);
                     }
                     cx.notify();
                 })
@@ -1192,17 +1197,68 @@ impl Workspace {
         if !self.settings.targets.contains(&provider) {
             self.set_worker(provider, cx);
         }
-        self.close_menu();
         self.set_model(provider, id, cx);
     }
 
+    pub fn choose_effort(&mut self, provider: Provider, level: String, cx: &mut Context<Self>) {
+        if !self.settings.targets.contains(&provider) {
+            self.set_worker(provider, cx);
+        }
+        self.set_effort(provider, level, cx);
+    }
+
     fn set_model(&mut self, provider: Provider, id: String, cx: &mut Context<Self>) {
+        let wanted = self.engine(provider).effort;
+        let effort = self.known_model(provider, &id);
+        let effort = effort.and_then(|model| model.effort(&wanted).cloned());
+        let id = effort.map_or(id, |effort| effort.model);
         match id.is_empty() {
             true => drop(self.settings.models.remove(&provider)),
             false => drop(self.settings.models.insert(provider, id)),
         }
+        self.engine_changed(provider, cx);
+    }
+
+    fn set_effort(&mut self, provider: Provider, level: String, cx: &mut Context<Self>) {
+        let model = self.known_model(provider, &self.settings.model(provider));
+        let effort = model.and_then(|model| model.effort(&level).cloned());
+        if let Some(effort) = effort {
+            self.settings.models.insert(provider, effort.model);
+        }
+        self.settings.efforts.insert(provider, level);
+        self.engine_changed(provider, cx);
+    }
+
+    fn engine_changed(&mut self, provider: Provider, cx: &mut Context<Self>) {
         self.save_settings(cx);
+        let engine = self.engine(provider);
+        if let Some((page, _)) = &self.settings_page {
+            page.update(cx, |page, cx| page.set_engine(provider, engine, cx));
+        }
         cx.notify();
+    }
+
+    fn known_model(&self, provider: Provider, id: &str) -> Option<&Model> {
+        let models = self.models.get(&provider)?.as_ref().ok()?;
+        models.iter().find(|model| model.is(id))
+    }
+
+    fn engine(&self, provider: Provider) -> Engine {
+        let model = self.settings.model(provider);
+        let wanted = self.settings.effort(provider);
+        let effort = match self.known_model(provider, &model) {
+            // Gemini says the level in the name of the model.
+            Some(known) if provider == Provider::Gemini => {
+                let on = known.efforts.iter().find(|effort| effort.model == model);
+                on.map(|on| on.level.clone()).unwrap_or_default()
+            }
+            Some(known) => {
+                let on = known.effort(&wanted);
+                on.map(|on| on.level.clone()).unwrap_or_default()
+            }
+            None => wanted,
+        };
+        Engine { model, effort }
     }
 
     fn read_limits(&mut self, apart: u64, cx: &mut Context<Self>) {
@@ -1926,8 +1982,8 @@ impl Workspace {
         self.looking = true;
         self.save_follow(cx);
         let agents = self.backend.agents.clone();
-        let model = self.settings.model(provider);
-        let look = follow::look(agents, provider, model, brief);
+        let engine = self.engine(provider);
+        let look = follow::look(agents, provider, engine, brief);
         let work = self.backend.runtime.spawn(look);
         cx.spawn(async move |this, cx| {
             let found = work.await.map_err(Into::into).flatten();
@@ -2008,10 +2064,10 @@ impl Workspace {
         let seen = now_millis();
         let (follow, jobs) = (self.follow.clone(), self.jobs.clone());
         let (store, agents) = (self.backend.store.clone(), self.backend.agents.clone());
-        let model = self.settings.model(provider);
+        let engine = self.engine(provider);
         let work = self.backend.runtime.spawn(async move {
             let brief = tokio::task::spawn_blocking(move || follow.brief(&jobs, &store)).await?;
-            follow::look(agents, provider, model, brief).await
+            follow::look(agents, provider, engine, brief).await
         });
         cx.spawn(async move |this, cx| {
             let found = work.await.map_err(Into::into).flatten();
@@ -2309,7 +2365,7 @@ impl Workspace {
                 // Agents share the folder; only the first may write.
                 reads: ix > 0,
                 checks: ix > 0 && self.settings.others_check,
-                ..Answer::running(*p, self.settings.model(*p))
+                ..Answer::running(*p, self.engine(*p))
             })
             .collect();
         let labelled = label.is_some();
@@ -2402,6 +2458,7 @@ impl Workspace {
             return;
         };
         let (provider, model) = (answer.provider, answer.model.clone());
+        let effort = answer.effort.clone();
         let checked = self.checked_by(&key);
         let writer = self.writer_beside(&key).map(|a| a.provider);
         if checked.is_some_and(|a| a.status == AnswerStatus::Running) {
@@ -2464,6 +2521,7 @@ impl Workspace {
             job: job.id.clone(),
             provider,
             model,
+            effort,
             session: job.sessions.get(&provider).map(|s| s.id.clone()),
             system,
             files,
@@ -2739,12 +2797,15 @@ impl Workspace {
             return;
         }
         let talk = follow::talk_to_name(job);
-        let model = match provider {
-            Provider::Claude => "haiku".into(),
-            _ => self.settings.model(provider),
+        let engine = match provider {
+            Provider::Claude => Engine {
+                model: "haiku".into(),
+                effort: String::new(),
+            },
+            _ => self.engine(provider),
         };
         let agents = self.backend.agents.clone();
-        let work = follow::name(agents, provider, model, talk);
+        let work = follow::name(agents, provider, engine, talk);
         let work = self.backend.runtime.spawn(work);
         let id = id.to_string();
         self.being_named.insert(id.clone());
@@ -2784,7 +2845,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> bool {
         self.restore_if_trashed(id, cx);
-        let models = Provider::ALL.map(|p| (p, self.settings.model(p)));
+        let engines = Provider::ALL.map(|p| (p, self.engine(p)));
         let Some(job) = self.job_mut(id) else {
             return false;
         };
@@ -2803,8 +2864,9 @@ impl Workspace {
             let steps = steps.iter().map(|step| Step { at, ..step.clone() });
             answer.steps.extend(steps);
             answer.status = AnswerStatus::Running;
-            let model = models.iter().find(|(p, _)| *p == answer.provider);
-            answer.model = model.map(|(_, m)| m.clone()).unwrap_or_default();
+            let engine = engines.iter().find(|(p, _)| *p == answer.provider);
+            let engine = engine.map(|(_, e)| e.clone()).unwrap_or_default();
+            (answer.model, answer.effort) = (engine.model, engine.effort);
             (answer.error, answer.stopped_by, answer.saved) = (None, None, false);
         }
         if going.is_empty() {
@@ -2903,7 +2965,7 @@ impl Workspace {
             return;
         }
         self.restore_if_trashed(&key.0, cx);
-        let model = self.settings.model(provider);
+        let engine = self.engine(provider);
         if let Some(job) = self.job_mut(&key.0) {
             job.sessions.remove(&provider);
         }
@@ -2914,7 +2976,7 @@ impl Workspace {
             *answer = Answer {
                 reads: answer.reads,
                 checks: answer.checks,
-                ..Answer::running(provider, model)
+                ..Answer::running(provider, engine)
             };
             answer.steps = said;
         }
@@ -3151,6 +3213,9 @@ impl Workspace {
                 }
                 SettingsEvent::Model(provider, model) => {
                     this.set_model(*provider, model.clone(), cx);
+                }
+                SettingsEvent::Effort(provider, level) => {
+                    this.set_effort(*provider, level.clone(), cx);
                 }
                 SettingsEvent::Vault(vault) => {
                     this.set_vault(vault.clone(), cx);

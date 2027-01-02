@@ -132,7 +132,7 @@ mod tests {
             notes: vec![],
             answers: vec![Answer {
                 text: text.into(),
-                ..Answer::running(Provider::Claude, "m".into())
+                ..Answer::running(Provider::Claude, Default::default())
             }],
         };
         for (folder, prompt, text) in [
