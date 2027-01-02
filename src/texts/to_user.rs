@@ -383,6 +383,24 @@ pub fn let_go_on(stops: &[Provider], goes_on: &[Provider]) -> String {
 }
 
 pub const NO_MODEL: &str = "Model seç";
+pub const EFFORT: &str = "Effort";
+
+pub fn with_effort(model: &str, level: &str) -> String {
+    match level.is_empty() {
+        true => model.into(),
+        false => format!("{model} · {}", effort(level)),
+    }
+}
+
+pub const NO_EFFORT: &str = "Bu modelde effort ayarı yok";
+
+pub fn effort(level: &str) -> String {
+    if level == "xhigh" {
+        return "XHigh".into();
+    }
+    let (first, others) = level.split_at(level.len().min(1));
+    first.to_uppercase() + others
+}
 pub const HAND_OVER: &str = "Devret";
 pub const NO_SECOND: &str = "Bu Mac'te kurulu ikinci bir ajan yok";
 

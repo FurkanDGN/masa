@@ -85,6 +85,7 @@ pub struct Request {
     pub job: String,
     pub provider: Provider,
     pub model: String,
+    pub effort: String,
     pub session: Option<String>,
     pub system: String,
     pub prompt: String,
@@ -309,6 +310,9 @@ fi
         if !request.model.is_empty() {
             command.args(["--model", &request.model]);
         }
+        if !request.effort.is_empty() {
+            command.args(["--effort", &request.effort]);
+        }
         if let Some(session) = &request.session {
             command.args(["--resume", session]);
         }
@@ -352,6 +356,10 @@ fi
         }
         if !request.model.is_empty() {
             command.args(["-m", &request.model]);
+        }
+        if !request.effort.is_empty() {
+            let effort = format!("model_reasoning_effort={}", json!(request.effort));
+            command.args(["-c", &effort]);
         }
         if let Some(session) = &request.session {
             command.arg(session);

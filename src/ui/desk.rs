@@ -142,7 +142,7 @@ impl Workspace {
         let task = self.backend.runtime.spawn(follow::talk(
             self.backend.agents.clone(),
             provider,
-            self.settings.model(provider),
+            self.engine(provider),
             self.talk.session.clone(),
             to_model::to_helper(&state, &format!("{before}{asked}{text}")),
             tx,

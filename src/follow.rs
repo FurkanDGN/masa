@@ -2,7 +2,7 @@ use crate::texts::{to_model, to_user};
 use crate::{
     agents::{self, Agents, Event, Request},
     alarm::{self, Alarm},
-    model::{Job, Provider, Waiting, now_millis},
+    model::{Engine, Job, Provider, Waiting, now_millis},
     store::{Store, write_json},
     watch::Watch,
 };
@@ -450,7 +450,7 @@ pub fn state(jobs: &[Job], watches: &[Watch], alarms: &[Alarm], limits: &str) ->
 pub async fn talk(
     agents: Agents,
     provider: Provider,
-    model: String,
+    engine: Engine,
     session: Option<String>,
     prompt: String,
     events: async_channel::Sender<Event>,
@@ -462,7 +462,8 @@ pub async fn talk(
     let request = Request {
         job: "takip".into(),
         provider,
-        model,
+        model: engine.model,
+        effort: engine.effort,
         session,
         system,
         prompt,
@@ -478,10 +479,10 @@ pub async fn talk(
 pub async fn look(
     agents: Agents,
     provider: Provider,
-    model: String,
+    engine: Engine,
     brief: String,
 ) -> Result<Option<Reminder>> {
-    parse(&ask(agents, provider, model, brief, false, LIMIT).await?)
+    parse(&ask(agents, provider, engine, brief, false, LIMIT).await?)
 }
 
 const NAMING: Duration = Duration::from_secs(90);
@@ -490,11 +491,11 @@ const TOLD: usize = 1200;
 pub async fn name(
     agents: Agents,
     provider: Provider,
-    model: String,
+    engine: Engine,
     talk: String,
 ) -> Result<Option<String>> {
     let brief = to_model::name_job(&talk);
-    let text = ask(agents, provider, model, brief, true, NAMING).await?;
+    let text = ask(agents, provider, engine, brief, true, NAMING).await?;
     Ok(name_in(&text))
 }
 
@@ -526,7 +527,7 @@ pub fn talk_to_name(job: &Job) -> String {
 async fn ask(
     agents: Agents,
     provider: Provider,
-    model: String,
+    engine: Engine,
     brief: String,
     reads: bool,
     limit: Duration,
@@ -535,7 +536,8 @@ async fn ask(
     let request = Request {
         job: "takip".into(),
         provider,
-        model,
+        model: engine.model,
+        effort: engine.effort,
         session: None,
         system: to_model::HELPER.into(),
         prompt: brief,

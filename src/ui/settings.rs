@@ -5,7 +5,7 @@ use crate::{
     beyin,
     catalog::Catalog,
     login,
-    model::{Provider, now_millis},
+    model::{Engine, Provider, now_millis},
     models::Model,
     permits::{Permit, Permits},
     store::Settings,
@@ -40,6 +40,7 @@ pub enum SettingsEvent {
     Scans((bool, u32), (bool, u64)),
     Permit(Permit, bool),
     Model(Provider, String),
+    Effort(Provider, String),
     Vault(Option<PathBuf>),
     InstallVault,
     SignIn(String, String),
@@ -52,7 +53,7 @@ pub type Offer = Result<Vec<Model>, String>;
 
 struct Row {
     provider: Provider,
-    model: String,
+    engine: Engine,
     models: Option<Offer>,
     found: bool,
 }
@@ -146,7 +147,10 @@ impl SettingsPage {
             .into_iter()
             .map(|provider| Row {
                 provider,
-                model: settings.model(provider),
+                engine: Engine {
+                    model: settings.model(provider),
+                    effort: settings.effort(provider),
+                },
                 models: models.get(&provider).cloned(),
                 found: agents.has(provider),
             })
@@ -324,11 +328,10 @@ impl SettingsPage {
         cx.notify();
     }
 
-    fn choose(&mut self, provider: Provider, model: String, cx: &mut Context<Self>) {
+    pub fn set_engine(&mut self, provider: Provider, engine: Engine, cx: &mut Context<Self>) {
         if let Some(row) = self.rows.iter_mut().find(|row| row.provider == provider) {
-            row.model = model.clone();
+            row.engine = engine;
         }
-        cx.emit(SettingsEvent::Model(provider, model));
         cx.notify();
     }
 
@@ -385,7 +388,11 @@ impl SettingsPage {
             .child(dot(provider_color(provider)))
             .child(provider.name());
         let model = match row.found {
-            true => self.model_menu(row, cx).into_any_element(),
+            true => h_flex()
+                .gap_1()
+                .child(self.model_menu(row, cx))
+                .children(self.effort_menu(row, cx))
+                .into_any_element(),
             false => div()
                 .text_sm()
                 .text_color(cx.theme().danger)
@@ -443,6 +450,33 @@ impl SettingsPage {
             )
     }
 
+    fn effort_menu(&self, row: &Row, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let (provider, chosen) = (row.provider, row.engine.effort.clone());
+        let models = row.models.as_ref()?.as_ref().ok()?;
+        let model = models.iter().find(|m| m.is(&row.engine.model))?;
+        let efforts = model.efforts.clone();
+        if efforts.is_empty() {
+            return None;
+        }
+        let page = cx.entity().downgrade();
+        let button = Button::new(SharedString::from(format!("effort-{}", provider.name())))
+            .ghost()
+            .label(format!("{}: {}", to_user::EFFORT, to_user::effort(&chosen)))
+            .dropdown_caret(true);
+        Some(
+            button.dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                efforts.iter().fold(menu, |menu, effort| {
+                    let (page, level) = (page.clone(), effort.level.clone());
+                    let item = PopupMenuItem::new(to_user::effort(&level));
+                    menu.item(item.checked(level == chosen).on_click(move |_, _, cx| {
+                        let event = SettingsEvent::Effort(provider, level.clone());
+                        page.update(cx, |_, cx| cx.emit(event)).ok();
+                    }))
+                })
+            }),
+        )
+    }
+
     fn model_menu(&self, row: &Row, cx: &mut Context<Self>) -> impl IntoElement {
         let provider = row.provider;
         let (models, note) = match &row.models {
@@ -450,8 +484,8 @@ impl SettingsPage {
             Some(Err(error)) => (Vec::new(), Some(error.clone())),
             None => (Vec::new(), Some(to_user::ASKING_MODELS.to_string())),
         };
-        let chosen = row.model.clone();
-        let known = models.iter().find(|model| model.id == chosen);
+        let chosen = row.engine.model.clone();
+        let known = models.iter().find(|model| model.is(&chosen));
         let label = match known {
             Some(model) => model.name.clone(),
             None if chosen.is_empty() => to_user::NO_MODEL.into(),
@@ -474,10 +508,12 @@ impl SettingsPage {
                 };
                 models.iter().fold(menu, |menu, model| {
                     let (page, id) = (page.clone(), model.id.clone());
-                    let item = PopupMenuItem::new(model.name.clone()).checked(id == chosen);
+                    let item = PopupMenuItem::new(model.name.clone()).checked(model.is(&chosen));
                     menu.item(item.on_click(move |_, _, cx| {
-                        page.update(cx, |page, cx| page.choose(provider, id.clone(), cx))
-                            .ok();
+                        page.update(cx, |_, cx| {
+                            cx.emit(SettingsEvent::Model(provider, id.clone()))
+                        })
+                        .ok();
                     }))
                 })
             })

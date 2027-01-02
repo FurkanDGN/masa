@@ -21,6 +21,7 @@ pub struct Settings {
     pub vault: Option<PathBuf>,
     pub vault_off: bool,
     pub models: BTreeMap<Provider, String>,
+    pub efforts: BTreeMap<Provider, String>,
     pub targets: Vec<Provider>,
     pub others_check: bool,
     pub folder: Option<PathBuf>,
@@ -53,6 +54,7 @@ impl Default for Settings {
             vault: None,
             vault_off: false,
             models: BTreeMap::new(),
+            efforts: BTreeMap::new(),
             targets: vec![Provider::Claude],
             others_check: true,
             folder: None,
@@ -99,6 +101,10 @@ impl Settings {
             Provider::Claude => "opus".into(),
             _ => String::new(),
         })
+    }
+
+    pub fn effort(&self, provider: Provider) -> String {
+        self.efforts.get(&provider).cloned().unwrap_or_default()
     }
 
     pub fn patience(&self) -> Option<u32> {
@@ -318,7 +324,7 @@ mod tests {
             prompt: "merhaba".into(),
             label: None,
             notes: vec![],
-            answers: vec![Answer::running(Provider::Claude, "m".into())],
+            answers: vec![Answer::running(Provider::Claude, Default::default())],
         });
         store.save_job(&job).unwrap();
         fs::write(dir.path().join("jobs/bozuk.json"), "{").unwrap();
