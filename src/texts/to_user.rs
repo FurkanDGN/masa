@@ -189,6 +189,10 @@ pub const DROP_COPY: &str = "kopyala";
 
 pub const PROMPT: &str = "Mesaj yaz";
 pub const SEND: &str = "Gönder";
+
+pub fn recommended(choice: &str) -> String {
+    format!("{choice} (Önerilen)")
+}
 pub const STOP: &str = "Durdur";
 pub const PARK: &str = "Ertele";
 pub const CLOSE: &str = "Kapat";

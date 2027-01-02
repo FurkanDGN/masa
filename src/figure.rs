@@ -1,5 +1,5 @@
 //! Parses ```cizim blocks and lays them out.
-use crate::icons;
+use crate::{icons, texts::to_user};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use std::{
@@ -62,23 +62,102 @@ pub fn split(text: &str, growing: bool) -> Vec<Part<'_>> {
         None => parts.push(Part::Text(&text[start..])),
     }
     parts.retain(|part| !matches!(part, Part::Text(text) if text.trim().is_empty()));
+    if !growing && let Some(Part::Text(text)) = parts.last() {
+        let text = *text;
+        parts.pop();
+        parts.extend(cut_questions(text));
+        parts.retain(|part| !matches!(part, Part::Text(text) if text.trim().is_empty()));
+    }
     parts
 }
 
-pub fn choices(text: &str) -> Vec<String> {
-    if !text.contains(CHOICES) {
+/// The end of a list of numbered answers that directly follows a question, as some agents write
+/// what they ask with their own tool.
+fn listed_answers(text: &str) -> usize {
+    let (mut at, mut count) = (0, 0);
+    for line in text.split_inclusive('\n') {
+        let number = format!("- [{}] ", count + 1);
+        if !line.trim_start().starts_with(&number) {
+            break;
+        }
+        (at, count) = (at + line.len(), count + 1);
+    }
+    if count > 1 { at } else { 0 }
+}
+
+/// Cuts the questions out of a text that ends with their answers.
+fn cut_questions(text: &str) -> Vec<Part<'_>> {
+    let (mut parts, mut start, mut at) = (Vec::new(), 0, 0);
+    let mut asked = false;
+    while at < text.len() {
+        let end = text[at..].find('\n').map_or(text.len(), |end| at + end + 1);
+        let listed = if asked {
+            listed_answers(&text[at..])
+        } else {
+            0
+        };
+        if listed > 0 {
+            parts.push(Part::Text(&text[start..at]));
+            parts.push(Part::Choices(&text[at..at + listed]));
+            (at, asked) = (at + listed, false);
+            start = at;
+            continue;
+        }
+        let line = text[at..end].trim();
+        asked = line.ends_with('?') || asked && line.is_empty();
+        at = end;
+    }
+    match text[start..].trim().is_empty() && !parts.is_empty() {
+        true => parts,
+        false => vec![Part::Text(text)],
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Asked {
+    pub question: String,
+    pub choices: Vec<String>,
+}
+
+/// What an answer asks at its end.
+pub fn asked(text: &str) -> Vec<Asked> {
+    let parts = split(text, false);
+    if !matches!(parts.last(), Some(Part::Choices(_))) {
         return Vec::new();
     }
-    let Some(Part::Choices(lines)) = split(text, false).pop() else {
-        return Vec::new();
-    };
-    choice_lines(lines)
+    let mut question = "";
+    let mut asked = Vec::new();
+    for part in parts {
+        match part {
+            Part::Text(text) => {
+                question = text.trim().lines().next_back().unwrap_or_default().trim();
+            }
+            Part::Choices(lines) => asked.push(Asked {
+                question: std::mem::take(&mut question).into(),
+                choices: choice_lines(lines),
+            }),
+            _ => {}
+        }
+    }
+    asked.retain(|asked| !asked.choices.is_empty());
+    asked
 }
 
 pub fn choice_lines(lines: &str) -> Vec<String> {
-    let lines = lines.lines().map(|l| l.trim().trim_start_matches("- "));
-    let lines = lines.filter(|l| !l.is_empty()).take(4);
-    lines.map(String::from).collect()
+    let lines = lines.lines().map(|line| {
+        let line = line.trim().trim_start_matches("- ");
+        let numbered = line
+            .strip_prefix('[')
+            .and_then(|line| line.split_once("] "));
+        let line = match numbered {
+            Some((number, rest)) if number.parse::<u8>().is_ok() => rest.trim(),
+            _ => line,
+        };
+        const BEST: &str = "(Recommended)";
+        let best = line.strip_prefix(BEST).or(line.strip_suffix(BEST));
+        best.map_or(line.into(), |line| to_user::recommended(line.trim()))
+    });
+    lines.filter(|line| !line.is_empty()).take(6).collect()
 }
 
 pub fn plain_text(text: &str) -> String {
@@ -1474,10 +1553,30 @@ mod tests {
         assert_eq!(split("a\n```ciz", true), [Part::Text("a\n")]);
         assert_eq!(split("a\n```secenek\nEv", true), [Part::Text("a\n")]);
         let asked = "Alayım mı?\n```secenek\n- Evet\nHayır\n```";
-        assert_eq!(choices(asked), ["Evet", "Hayır"]);
-        assert!(choices(&format!("{asked}\n\nAldım.")).is_empty());
+        let one = super::asked(asked);
+        assert_eq!(one[0].question, "Alayım mı?");
+        assert_eq!(one[0].choices, ["Evet", "Hayır"]);
+        assert!(super::asked(&format!("{asked}\n\nAldım.")).is_empty());
         let growing = split("a\n```cizim\n{\"tur", true);
         assert_eq!(growing, [Part::Text("a\n"), Part::Unfinished]);
+    }
+
+    #[test]
+    fn questions_written_as_numbered_lists_can_be_answered() {
+        let text = "\nHangi dil?\n- [1] (Recommended) C (kurulu)\n- [2] Rust\n\nKurayım mı?\n\n- [1] Evet\n- [2] Hayır\n";
+        let asked = asked(text);
+        assert_eq!(asked.len(), 2);
+        assert_eq!(asked[0].question, "Hangi dil?");
+        assert_eq!(asked[0].choices, ["C (kurulu) (Önerilen)", "Rust"]);
+        assert_eq!(asked[1].choices, ["Evet", "Hayır"]);
+        for text in [
+            "Kaynaklar\n- [1] a\n- [2] b",
+            "Ne var?\n- [1] a\n- [2] b\n\nHepsi bu.",
+            "Ne var?\n- [x] a\n- [ ] b",
+        ] {
+            assert_eq!(split(text, false), [Part::Text(text)]);
+            assert!(super::asked(text).is_empty());
+        }
     }
 
     #[test]

@@ -93,7 +93,11 @@ impl Question {
             action: String::new(),
             kind: CHOICE,
             token: token(&[words]),
-            choices,
+            choices: if choices.len() > 4 {
+                Vec::new()
+            } else {
+                choices
+            },
         }
     }
 }

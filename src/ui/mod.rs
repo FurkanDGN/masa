@@ -49,7 +49,7 @@ use settings::{SettingsEvent, SettingsPage};
 use show::Show;
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
@@ -384,6 +384,7 @@ pub struct Workspace {
     show_limits: bool,
     attached: Vec<PathBuf>,
     written: HashMap<AnswerKey, Vec<Piece>>,
+    picks: HashMap<AnswerKey, BTreeMap<usize, usize>>,
     shows: HashMap<DrawingKey, Entity<Show>>,
     floor: show::Floor,
     running: HashMap<AnswerKey, Running>,
@@ -593,6 +594,7 @@ impl Workspace {
             looking_at: HashSet::new(),
             show_limits: false,
             written: HashMap::new(),
+            picks: HashMap::new(),
             shows: HashMap::new(),
             floor: Default::default(),
             running: HashMap::new(),
@@ -2636,8 +2638,7 @@ impl Workspace {
         let Some(answer) = turn.answers.get(done.2).filter(|a| !a.reads) else {
             return;
         };
-        let ready =
-            answer.status == AnswerStatus::Done && crate::figure::choices(&answer.text).is_empty();
+        let ready = answer.status == AnswerStatus::Done && answer.asked().is_empty();
         for ix in 0..turn.answers.len() {
             let key = (done.0.clone(), done.1, ix);
             let held = self.to_check.remove(&key);
