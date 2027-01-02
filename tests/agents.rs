@@ -860,8 +860,12 @@ async fn sub_agents_work_while_their_chief_goes_on() {
     }
     let mut chief = door(dir.path());
     let work = json!({ "isler": [{ "ad": "Testler", "gorev": "testleri oku", "kim": "Gemini" }] });
+    let swarm = json!({ "hedef": "testleri düzelt", "claude": 2 });
     assert!(chief.call("ajan", &work).await.is_err());
+    assert!(chief.call("swarm_oner", &swarm).await.is_err());
     chief.leads = true;
+    assert!(chief.call("swarm_oner", &swarm).await.is_ok());
+    assert!(chief.call("swarm_oner", &json!({})).await.is_err());
     let chief = Arc::new(chief);
     let told = chief.call_or_leave("ajan", &work).await.unwrap();
     let id = behind::moved(&told).unwrap();

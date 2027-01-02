@@ -1816,7 +1816,9 @@ impl Workspace {
             _ => steps.len(),
         };
         let rows = steps.iter().enumerate();
-        let errand = |step: &Step| to_user::names_of_sub_agents(&step.what).is_some();
+        let errand = |step: &Step| {
+            to_user::names_of_sub_agents(&step.what).is_some() || team::suggestion(step).is_some()
+        };
         let thought = steps.iter().rposition(thinks).filter(|_| live);
         let rows = rows.filter(|(ix, step)| {
             *ix >= shown || step.running || errand(step) || thought == Some(*ix)
@@ -1824,6 +1826,9 @@ impl Workspace {
         let rows = rows.map(|(ix, step)| {
             if let Some(team) = self.sub_agents_view(key, step, cx) {
                 return team;
+            }
+            if let Some(card) = self.suggestion_view(key, step, cx) {
+                return card;
             }
             let one = (key.clone(), start + ix, false);
             let open = self.open_steps.contains(&one);
@@ -2579,6 +2584,9 @@ impl Workspace {
             .collect();
         let others = (!state.narrow).then(|| self.other_sub_agents(&key, cx));
         pieces.extend(others.flatten());
+        if !state.narrow {
+            pieces.extend(self.swarms_from(&key, cx));
+        }
         let held = self.to_check.contains_key(&key);
         let status = match answer.status {
             AnswerStatus::Running if held => {

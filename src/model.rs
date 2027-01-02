@@ -374,6 +374,9 @@ pub struct Swarm {
     pub goal: String,
     pub minutes: u64,
     pub ends_at: u64,
+    /// The chat it was started from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<Under>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -538,6 +541,19 @@ impl Job {
         others
             .map(|a| to_model::answer(a.provider, &a.told()) + "\n\n")
             .collect()
+    }
+
+    /// Everything said so far, for agents that were not there.
+    pub fn whole_story(&self) -> String {
+        let mut job = self.clone();
+        job.sessions.clear();
+        job.turns.push(Turn {
+            prompt: String::new(),
+            label: None,
+            notes: Vec::new(),
+            answers: Vec::new(),
+        });
+        job.news(Provider::Claude).trim().into()
     }
 
     pub fn news(&self, provider: Provider) -> String {

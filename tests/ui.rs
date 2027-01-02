@@ -2477,3 +2477,48 @@ fn the_limits_open_from_the_ring_and_close_with_escape(cx: &mut TestAppContext) 
     cx.simulate_keystrokes("cmd-shift-l");
     workspace.read_with(cx, |w, _| assert_eq!(w.menu(), Some(ui::Menu::Limits)));
 }
+
+#[gpui_kit::test]
+fn a_suggested_swarm_starts_from_its_chat_and_reports_back(cx: &mut TestAppContext) {
+    const AGENT: &str = r#"said=$(cat)
+echo "$said" >> "$(dirname "$0")/duyulan"
+echo '{"type":"thread.started","thread_id":"t1"}'
+case "$said" in
+*"Bir swarm"*) ;;
+*öner*) echo '{"type":"item.started","item":{"id":"s","type":"mcp_tool_call","server":"masa","tool":"swarm_oner","arguments":{"hedef":"testleri düzelt","chatgpt":3}}}'
+echo '{"type":"item.completed","item":{"id":"s","type":"mcp_tool_call","server":"masa","tool":"swarm_oner","result":{"content":[{"type":"text","text":"gösterildi"}]},"status":"completed"}}';;
+esac
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"merhaba"}}'
+echo '{"type":"turn.completed"}'"#;
+    let (world, workspace, cx) = open(cx, AGENT, &[Provider::Chatgpt]);
+    workspace.update(cx, |w, cx| {
+        assert!(w.send("swarm öner".into(), vec![Provider::Chatgpt], cx))
+    });
+    settle(&workspace, cx);
+    let chat = workspace.read_with(cx, |w, _| w.selected().unwrap().to_string());
+    assert!(cx.debug_bounds("swarm").is_some());
+    click(cx, "start-suggested");
+    workspace.read_with(cx, |w, _| {
+        assert_ne!(w.selected(), Some(chat.as_str()));
+        let swarm = w.jobs().iter().find_map(|job| job.swarm.as_ref()).unwrap();
+        assert_eq!(swarm.goal, "testleri düzelt");
+        assert_eq!(swarm.from.as_ref().unwrap().job, chat);
+        assert_eq!(w.jobs().iter().filter(|j| j.under.is_some()).count(), 3);
+    });
+    settle(&workspace, cx);
+    until(&workspace, cx, |w| {
+        let chat = w.jobs().iter().find(|job| job.id == chat).unwrap();
+        chat.untold
+            .iter()
+            .any(|text| text.contains("testleri düzelt"))
+    });
+    let heard = fs::read_to_string(world.store.root().join("duyulan")).unwrap();
+    assert!(heard.contains("BU HEDEFİN ÇIKTIĞI SOHBET"), "{heard}");
+    assert!(heard.contains("swarm öner"));
+    cx.update(|window, cx| workspace.update(cx, |w, cx| w.select(Some(chat.clone()), window, cx)));
+    click(cx, "start-suggested");
+    workspace.read_with(cx, |w, _| {
+        assert_ne!(w.selected(), Some(chat.as_str()));
+        assert_eq!(w.jobs().iter().filter(|j| j.swarm.is_some()).count(), 1);
+    });
+}

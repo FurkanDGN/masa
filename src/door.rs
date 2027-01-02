@@ -381,7 +381,7 @@ impl Door {
         let mut tools = tools(self.agent == Provider::Claude.name());
         let more = match (&self.seat, self.leads) {
             (Some(_), _) => board_tools(),
-            (None, true) => vec![leading_tool()],
+            (None, true) => vec![leading_tool(), suggesting_tool()],
             (None, false) => vec![],
         };
         if let Some(list) = tools["tools"].as_array_mut() {
@@ -439,6 +439,11 @@ impl Door {
             }
             "izle" => self.watch(input).await,
             "ajan" if self.leads => self.give_work(input, began).await,
+            "swarm_oner" if self.leads => match text("hedef").len() {
+                0 => bail!(to_model::SWARM_NEEDS_GOAL),
+                GOAL.. => bail!(to_model::SWARM_GOAL_LONG),
+                _ => Ok(to_model::SWARM_SUGGESTED.into()),
+            },
             "pano_yaz" | "pano_oku" | "gorev" if self.seat.is_some() => {
                 let seat = self.seat.as_ref().context(to_model::NO_COMMAND)?;
                 self.use_board(seat, tool, input).await
@@ -910,6 +915,9 @@ fn reads_cluster(command: &str) -> bool {
     }
 }
 
+/// A longer goal would be cut in the kept step.
+const GOAL: usize = 3000;
+
 fn text_field(description: &str) -> Value {
     json!({ "type": "string", "description": description })
 }
@@ -938,6 +946,18 @@ fn leading_tool() -> Value {
     });
     let fields = json!({ "isler": { "type": "array", "items": task } });
     tool("ajan", to_model::SUB_AGENTS, fields, &["isler"])
+}
+
+fn suggesting_tool() -> Value {
+    let number = |description: &str| json!({ "type": "integer", "description": description });
+    let fields = json!({
+        "hedef": text_field(to_model::SWARM_GOAL),
+        "claude": number(to_model::SWARM_COUNT),
+        "chatgpt": number(to_model::SWARM_COUNT),
+        "gemini": number(to_model::SWARM_COUNT),
+        "dakika": number(to_model::SWARM_MINUTES),
+    });
+    tool("swarm_oner", to_model::SUGGEST_SWARM, fields, &["hedef"])
 }
 
 fn board_tools() -> Vec<Value> {
@@ -1089,5 +1109,6 @@ mod tests {
     fn the_door_stays_small() {
         assert!(tools(false).to_string().len() < 3300);
         assert!(leading_tool().to_string().len() < 900);
+        assert!(suggesting_tool().to_string().len() < 1000);
     }
 }
