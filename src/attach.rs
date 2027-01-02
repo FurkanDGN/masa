@@ -51,6 +51,28 @@ fn has_extension(file: &Path, known: &[&str]) -> bool {
     known.contains(&extension.to_lowercase().as_str())
 }
 
+const LISTED: usize = 50;
+
+/// `None` when the folder cannot be read.
+pub fn newest(folder: &Path) -> Option<Vec<(PathBuf, u64)>> {
+    let mut files: Vec<_> = fs::read_dir(folder)
+        .ok()?
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                return None;
+            }
+            let about = fs::metadata(entry.path()).ok().filter(|m| m.is_file())?;
+            let at = about.modified().ok().max(about.created().ok())?;
+            let at = at.duration_since(std::time::UNIX_EPOCH).ok()?;
+            Some((entry.path(), at.as_millis() as u64))
+        })
+        .collect();
+    files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    files.truncate(LISTED);
+    Some(files)
+}
+
 pub fn is_shown(file: &Path) -> bool {
     has_extension(
         file,

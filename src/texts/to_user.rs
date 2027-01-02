@@ -180,6 +180,7 @@ pub const SEND: &str = "Gönder";
 pub const STOP: &str = "Durdur";
 pub const PARK: &str = "Ertele";
 pub const CLOSE: &str = "Kapat";
+pub const OTHER_FOLDER: &str = "Başka klasör seç";
 pub const NO_FOLDER: &str = "Klasör yok";
 pub const PICK_OR_DROP_FOLDER: &str = "Klasör seç veya sürükle";
 pub const PICK: &str = "Seç";
@@ -613,6 +614,14 @@ pub fn about_going_on(on: bool) -> &'static str {
 }
 
 pub const ATTACH: &str = "Dosya ekle";
+pub const OTHER_FILE: &str = "Başka dosya seç";
+pub const CHANGE_FOLDERS: &str = "Klasörleri değiştir";
+pub const NO_FILES: &str = "Dosya yok";
+pub const FOLDER_UNREADABLE: &str = "Klasör okunamadı";
+pub const READING_FILES: &str = "Yükleniyor";
+pub const NO_FILE_FOLDERS: &str = "Listelenecek klasör seçilmedi.";
+pub const FILE_FOLDERS: &str = "Dosya ekle menüsündeki klasörler";
+pub const ADD_FOLDER: &str = "Klasör ekle";
 pub const ATTACH_KEY: &str = "Resim, dosya ekle  ⌘U";
 pub const DETACH: &str = "Çıkar";
 

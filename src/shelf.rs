@@ -76,6 +76,16 @@ pub struct Places<'a> {
     folders: HashMap<&'a Path, Spot>,
 }
 
+impl Shelf {
+    pub fn folders(&self) -> Vec<(String, Vec<PathBuf>)> {
+        let of = |area: &Area| {
+            let all = area.projects.iter().flat_map(|p| p.folders.clone());
+            (area.name.clone(), all.filter(|f| f.is_dir()).collect())
+        };
+        self.areas.iter().map(of).collect()
+    }
+}
+
 impl Places<'_> {
     pub fn of(&self, job: &Job) -> Option<Spot> {
         let by_hand = self.moved.get(&job.id);

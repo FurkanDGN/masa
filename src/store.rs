@@ -33,6 +33,7 @@ pub struct Settings {
     pub scan_depth: u32,
     pub stop_table_scans: bool,
     pub scan_rows: u64,
+    pub file_folders: Vec<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -64,6 +65,14 @@ impl Default for Settings {
             scan_depth: 3,
             stop_table_scans: true,
             scan_rows: 1000,
+            file_folders: [
+                dirs::download_dir(),
+                dirs::desktop_dir(),
+                dirs::document_dir(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
         }
     }
 }

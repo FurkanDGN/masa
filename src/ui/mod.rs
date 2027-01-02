@@ -44,7 +44,7 @@ use show::Show;
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -268,6 +268,14 @@ fn note_id(key: &AnswerKey) -> String {
     format!("masa-{}-{}-{}", key.0, key.1, key.2)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Menu {
+    Folders,
+    Files,
+}
+
+type Listed = (PathBuf, Option<Vec<(PathBuf, u64)>>);
+
 /// Job id, turn index, answer index.
 type AnswerKey = (String, usize, usize);
 type DrawingKey = (AnswerKey, usize);
@@ -319,6 +327,14 @@ pub struct Workspace {
     models: HashMap<Provider, Result<Vec<Model>, String>>,
     models_read_at: u64,
     choosing: Option<Provider>,
+    menu: Option<Menu>,
+    over_button: Option<Menu>,
+    over_menu: bool,
+    menu_waits: Option<Task<()>>,
+    folder_choices: Vec<(String, Vec<PathBuf>)>,
+    recent_files: Option<Vec<Listed>>,
+    /// Pictures are attached as a copy, so the listed file is kept with it.
+    picked: HashMap<PathBuf, PathBuf>,
     over_agent: Option<Provider>,
     over_models: bool,
     pointing: Option<Task<()>>,
@@ -508,6 +524,13 @@ impl Workspace {
             models: HashMap::new(),
             models_read_at: 0,
             choosing: None,
+            menu: None,
+            over_button: None,
+            over_menu: false,
+            menu_waits: None,
+            folder_choices: Vec::new(),
+            recent_files: None,
+            picked: HashMap::new(),
             over_agent: None,
             over_models: false,
             pointing: None,
@@ -1034,6 +1057,106 @@ impl Workspace {
         }));
     }
 
+    pub fn point_at_button(&mut self, menu: Menu, over: bool, cx: &mut Context<Self>) {
+        if over {
+            self.over_button = Some(menu);
+        } else if self.over_button == Some(menu) {
+            self.over_button = None;
+        }
+        self.update_menu(cx);
+    }
+
+    pub fn point_at_menu(&mut self, over: bool, cx: &mut Context<Self>) {
+        self.over_menu = over;
+        self.update_menu(cx);
+    }
+
+    fn update_menu(&mut self, cx: &mut Context<Self>) {
+        self.menu_waits = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(HOVER).await;
+            this.update(cx, |this, cx| {
+                let open = this.menu.filter(|_| this.over_menu);
+                let open = this.over_button.or(open);
+                if this.menu != open {
+                    this.menu = open;
+                    this.over_menu = false;
+                    match open {
+                        Some(Menu::Folders) => this.folder_choices = this.shelf.folders(),
+                        Some(Menu::Files) => this.read_recent_files(cx),
+                        None => {}
+                    }
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+    }
+
+    fn read_recent_files(&mut self, cx: &mut Context<Self>) {
+        let folders = self.settings.file_folders.clone();
+        let known = self.recent_files.iter().flatten().map(|(f, _)| f);
+        if !known.eq(&folders) {
+            self.recent_files = None;
+        }
+        let work = self.backend.runtime.spawn_blocking(move || {
+            let read = folders.into_iter().map(|folder| {
+                let files = attach::newest(&folder);
+                (folder, files)
+            });
+            read.collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(files) = work.await {
+                this.update(cx, |this, cx| {
+                    this.recent_files = Some(files);
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn close_menu(&mut self) {
+        (self.menu, self.menu_waits) = (None, None);
+        (self.over_button, self.over_menu) = (None, false);
+    }
+
+    pub fn menu(&self) -> Option<Menu> {
+        self.menu
+    }
+
+    pub fn folder_choices(&self) -> &[(String, Vec<PathBuf>)] {
+        &self.folder_choices
+    }
+
+    pub fn recent_files(&self) -> Option<&Vec<Listed>> {
+        self.recent_files.as_ref()
+    }
+
+    pub fn choose_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        self.close_menu();
+        self.set_folder(folder, cx);
+    }
+
+    pub fn is_picked(&self, file: &Path) -> bool {
+        let kept = self.picked.get(file).map_or(file, |kept| kept);
+        self.attached.iter().any(|attached| attached == kept)
+    }
+
+    pub fn toggle_file(&mut self, file: PathBuf, cx: &mut Context<Self>) {
+        if self.is_picked(&file) {
+            let kept = self.picked.remove(&file).unwrap_or(file);
+            self.detach(&kept, cx);
+            return;
+        }
+        let kept = attach::keep(self.backend.store.root(), &file);
+        if let Ok(kept) = &kept {
+            self.picked.insert(file, kept.clone());
+        }
+        self.attach(kept, cx);
+    }
+
     pub fn choosing(&self) -> Option<Provider> {
         self.choosing
     }
@@ -1259,6 +1382,7 @@ impl Workspace {
     }
 
     fn pick_files(&mut self, cx: &mut Context<Self>) {
+        self.close_menu();
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -1274,6 +1398,7 @@ impl Workspace {
     }
 
     fn pick_folder(&mut self, cx: &mut Context<Self>) {
+        self.close_menu();
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -2932,7 +3057,15 @@ impl Workspace {
         self.select(selected, window, cx);
     }
 
+    fn change_file_folders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(window, cx);
+        if let Some((page, _)) = &self.settings_page {
+            page.update(cx, |page, cx| page.show_window_tab(cx));
+        }
+    }
+
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_menu();
         self.read_models(cx);
         let page = cx.new(|cx| {
             SettingsPage::new(
@@ -2964,6 +3097,10 @@ impl Workspace {
                 }
                 SettingsEvent::SideAfter(after) => {
                     this.settings.side_after = *after;
+                    this.save_settings(cx);
+                }
+                SettingsEvent::FileFolders(folders) => {
+                    this.settings.file_folders = folders.clone();
                     this.save_settings(cx);
                 }
                 SettingsEvent::GoOnAtReset(on) => {
