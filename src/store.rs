@@ -23,7 +23,10 @@ pub struct Settings {
     /// The user removed the vault, so it is not picked again automatically.
     pub vault_off: bool,
     pub models: BTreeMap<Provider, String>,
+    /// Who answers; the first one does the work.
     pub targets: Vec<Provider>,
+    /// Whether the others check the first one's answer instead of answering by themselves.
+    pub others_check: bool,
     /// Folder of the last job; new jobs start there.
     pub folder: Option<PathBuf>,
     /// Whether agents wait for a yes before they reach outside their folder.
@@ -50,6 +53,7 @@ impl Default for Settings {
             vault_off: false,
             models: BTreeMap::new(),
             targets: vec![Provider::Claude],
+            others_check: true,
             folder: None,
             ask_first: false,
             to_background: true,

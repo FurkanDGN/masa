@@ -44,7 +44,7 @@ pub const SHORTCUTS: [(&str, &[(&str, &str)]); 4] = [
         "Cevaplar",
         &[
             ("⌃1  ⌃2  ⌃3", "Kartı büyüt, küçült"),
-            ("⌥⌘1  ⌥⌘2  ⌥⌘3", "Claude, ChatGPT, Gemini kontrol etsin"),
+            ("⌥⌘1  ⌥⌘2  ⌥⌘3", "Claude, ChatGPT, Gemini denetlesin"),
             ("⌘D", "Çizimi büyüt, küçült"),
             ("←  →", "Çizimde önceki, sonraki adım"),
             ("⌘B", "Hepsini birleştir"),
@@ -145,15 +145,13 @@ pub const DRAWING: &str = "Çiziyor…";
 pub const BROKEN_FIGURE: &str = "Buradaki çizim bozuk geldi, gösteremiyorum.";
 pub const SHRINK: &str = "Küçült";
 pub const ENLARGE: &str = "Büyüt";
-pub const LET_CHECK: &str = "Kontrol etsin:";
 pub const MERGE: &str = "Birleştir";
-pub const MERGE_ALL: &str = "Hepsini birleştir";
 pub const RETRY: &str = "Tekrar dene";
 pub const COPY: &str = "Kopyala";
 pub const COPIED: &str = "Kopyalandı.";
 pub const SAVED_TO_NOTES: &str = "Beyin'e kaydedildi";
 pub const SAVE_TO_NOTES: &str = "Beyin'e kaydet";
-pub const SHOULD_CHECK: &str = "kontrol etsin";
+pub const SHOULD_CHECK: &str = "denetlesin";
 pub const NOTES: &str = "Beyin";
 pub const KEEP: &str = "sakla";
 pub const CLIPBOARD: &str = "Pano";
@@ -353,8 +351,60 @@ pub fn let_go_on(agents: &[Provider]) -> String {
     format!("{} devam etsin", names.join(" ve "))
 }
 
+pub const ONE_DOES: &str = "Biri yapsın, öbürü denetlesin";
+pub const EACH_ANSWERS: &str = "Her biri ayrı cevaplasın";
+pub const WHO_DOES: &str = "İşi yapan:";
+pub const WHO_CHANGES: &str = "Dosyaları değiştiren:";
+pub const SAY_NOW: &str = "Araya ekle";
+pub const SAY_AFTER: &str = "Sıraya koy";
+pub const ENTER_SAYS_NOW: &str = "Çalışan ajan bunu işini bırakmadan okur.";
+pub const ENTER_SAYS_AFTER: &str = "Şimdiki cevap bitince gider.";
+pub const CHECK_TIP: &str = "Yeni bölüm açar, bu cevabın yanlışını arar";
+pub const MERGE_TIP: &str = "Yeni bölüm açar, bütün cevaplardan tek cevap yazar · ⌘B";
+
+fn names(agents: &[Provider]) -> String {
+    let names: Vec<_> = agents.iter().map(|agent| agent.name()).collect();
+    match names.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} ve {last}", rest.join(", ")),
+        _ => names.join(""),
+    }
+}
+
+/// What will happen with the question, told before it is sent.
+pub fn plan(doer: Provider, others: &[Provider], check: bool) -> String {
+    let (doer, others) = (doer.name(), names(others));
+    match check {
+        true => format!(
+            "{doer} işi yapar, dosyaları değiştirebilir. Bitince {others} cevabın yanlışını arar, dosyalara dokunmaz."
+        ),
+        false => format!(
+            "{doer} ve {others} aynı anda, birbirini görmeden cevaplar. Dosyaları yalnız {doer} değiştirebilir."
+        ),
+    }
+}
+
+pub fn plan_handing_over(stops: &[Provider], goes_on: &[Provider]) -> String {
+    format!("{} durur, işi {} sürdürür.", names(stops), names(goes_on))
+}
+
+pub fn send_to(agent: Provider) -> &'static str {
+    match agent {
+        Provider::Claude => "Claude'a gönder",
+        Provider::Chatgpt => "ChatGPT'ye gönder",
+        Provider::Gemini => "Gemini'ye gönder",
+    }
+}
+
+pub fn waits_to_check(writer: Provider) -> String {
+    format!("{} bitince denetleyecek", writer.name())
+}
+
+pub fn let_merge(by: Provider) -> String {
+    format!("{} tek cevapta birleştirsin", by.name())
+}
+
 pub fn let_check(checker: Provider) -> String {
-    format!("{} kontrol etsin", checker.name())
+    format!("{} denetlesin", checker.name())
 }
 
 pub fn asks_permission(agent: &str) -> String {
@@ -759,9 +809,10 @@ pub fn could_not_open(path: &str) -> String {
 }
 
 // Several agents on one question
-pub const WRITES: &str = "değiştirir";
-pub const READS: &str = "okur";
 pub const ONLY_READ: &str = "yalnız okudu";
+pub const CHECKED: &str = "denetledi";
+pub const CHECKING: &str = "denetliyor";
+pub const NOT_CHECKED: &str = "denetlemedi";
 
 pub fn step_output(output: &str) -> String {
     if let Some(rest) = super::to_model::after_watch_set(output) {

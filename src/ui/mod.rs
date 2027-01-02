@@ -356,6 +356,8 @@ pub struct Workspace {
     running: HashMap<AnswerKey, Running>,
     /// Groups of steps, and single steps, the user opened; by the step they start with.
     open_steps: HashSet<(AnswerKey, usize, bool)>,
+    /// Checks that wait for the answer they look at, with what the agent reads when it goes on.
+    to_check: HashMap<AnswerKey, Option<String>>,
     /// Jobs whose title is being thought of.
     being_named: HashSet<String>,
     /// How far down the user is in each answer on the screen.
@@ -565,6 +567,7 @@ impl Workspace {
             floor: Default::default(),
             running: HashMap::new(),
             open_steps: HashSet::new(),
+            to_check: HashMap::new(),
             being_named: HashSet::new(),
             places: HashMap::new(),
             picked_in: None,
@@ -2130,9 +2133,24 @@ impl Workspace {
             targets.remove(ix);
         } else {
             targets.push(provider);
-            targets.sort();
         }
         self.picked_in = self.selected.clone();
+        self.save_settings(cx);
+        cx.notify();
+    }
+
+    /// Picks who does the work; the others check it or only read.
+    pub fn let_do(&mut self, provider: Provider, cx: &mut Context<Self>) {
+        let targets = &mut self.settings.targets;
+        if let Some(ix) = targets.iter().position(|p| *p == provider) {
+            targets[..=ix].rotate_right(1);
+        }
+        self.save_settings(cx);
+        cx.notify();
+    }
+
+    pub fn let_others_check(&mut self, check: bool, cx: &mut Context<Self>) {
+        self.settings.others_check = check;
         self.save_settings(cx);
         cx.notify();
     }
@@ -2234,8 +2252,9 @@ impl Workspace {
             .iter()
             .enumerate()
             .map(|(ix, p)| Answer {
-                // They share one folder, so only the first may change it.
+                // They share one folder, so only the first may change it; the others check it.
                 reads: ix > 0,
+                checks: ix > 0 && self.settings.others_check,
                 ..Answer::running(*p, self.settings.model(*p))
             })
             .collect();
@@ -2332,6 +2351,13 @@ impl Workspace {
             return;
         };
         let (provider, model) = (answer.provider, answer.model.clone());
+        let checked = self.checked_by(&key);
+        let writer = self.writer_beside(&key).map(|a| a.provider);
+        if checked.is_some_and(|a| a.status == AnswerStatus::Running) {
+            self.to_check.insert(key, more);
+            return;
+        }
+        let checked = checked.map(|a| (a.provider, a.told()));
         // Whoever goes on, or was left out of a newer question, no longer waits for its limit.
         let beside: Vec<_> = self
             .job(&key.0)
@@ -2365,15 +2391,10 @@ impl Workspace {
             true => prompt,
             false => to_model::with_untold(&untold, &prompt),
         };
-        let answers = job.turns.get(key.1).map(|t| t.answers.as_slice());
-        let writer = answers.unwrap_or_default();
-        let writer = match writer.get(key.2).is_some_and(|a| a.reads) {
-            true => writer.iter().find(|a| !a.reads).map(|a| a.provider),
-            false => None,
-        };
-        let prompt = match writer {
-            Some(writer) => to_model::reads_beside(writer, &prompt),
-            None => prompt,
+        let prompt = match (&checked, writer) {
+            (Some((writer, told)), _) => to_model::checks(*writer, told, &prompt),
+            (None, Some(writer)) => to_model::reads_beside(writer, &prompt),
+            (None, None) => prompt,
         };
         let prompt = with_alarms(prompt, &alarm::known(self.backend.store.root()));
         let system = to_model::system(provider, self.settings.stop_disk_scans);
@@ -2451,6 +2472,47 @@ impl Workspace {
             }
         })
         .detach();
+    }
+
+    /// The one that may change things, for an answer that only reads.
+    fn writer_beside(&self, key: &AnswerKey) -> Option<&Answer> {
+        let answers = &self.job(&key.0)?.turns.get(key.1)?.answers;
+        answers.get(key.2).filter(|a| a.reads)?;
+        answers.iter().find(|a| !a.reads)
+    }
+
+    /// The answer that this one looks at.
+    fn checked_by(&self, key: &AnswerKey) -> Option<&Answer> {
+        let answers = &self.job(&key.0)?.turns.get(key.1)?.answers;
+        answers.get(key.2).filter(|a| a.checks)?;
+        self.writer_beside(key)
+    }
+
+    /// Starts the checks that waited for this answer, unless it left nothing to check.
+    fn let_check(&mut self, done: &AnswerKey, cx: &mut Context<Self>) {
+        let Some(turn) = self.job(&done.0).and_then(|job| job.turns.get(done.1)) else {
+            return;
+        };
+        let Some(answer) = turn.answers.get(done.2).filter(|a| !a.reads) else {
+            return;
+        };
+        let ready =
+            answer.status == AnswerStatus::Done && crate::figure::choices(&answer.text).is_empty();
+        for ix in 0..turn.answers.len() {
+            let key = (done.0.clone(), done.1, ix);
+            let held = self.to_check.remove(&key);
+            let Some(answer) = self.answer_mut(&key) else {
+                continue;
+            };
+            if held.is_none() && !answer.has_not_begun() {
+                continue;
+            }
+            answer.status = match ready {
+                true => AnswerStatus::Running,
+                false => AnswerStatus::Stopped,
+            };
+            self.start_answer(key, held.flatten(), cx);
+        }
     }
 
     /// A stopped run may still speak after the same answer has gone on with a new one.
@@ -2589,6 +2651,7 @@ impl Workspace {
 
     fn finish(&mut self, key: &AnswerKey, cx: &mut Context<Self>) {
         self.running.remove(key);
+        self.let_check(key, cx);
         if !self.job(&key.0).is_some_and(Job::is_running) {
             self.drop_questions(&key.0);
         }
@@ -2752,12 +2815,15 @@ impl Workspace {
 
     /// Whether the agent at work can be spoken to: not ChatGPT, and nobody beside it.
     fn is_heard(&self, id: &str) -> bool {
-        let last = self.job(id).and_then(|job| job.turns.last());
-        let answers = last.into_iter().flat_map(|turn| &turn.answers);
-        let mut working = answers.filter(|a| a.status == AnswerStatus::Running);
+        let turns = self.job(id).map_or(&[][..], |job| &job.turns);
+        let answers = turns.last().into_iter().flat_map(|turn| &turn.answers);
+        let mut working = answers.enumerate().filter(|(ix, answer)| {
+            let key = (id.to_string(), turns.len() - 1, *ix);
+            answer.status == AnswerStatus::Running && !self.to_check.contains_key(&key)
+        });
         working
             .next()
-            .is_some_and(|a| a.provider != Provider::Chatgpt)
+            .is_some_and(|(_, a)| a.provider != Provider::Chatgpt)
             && working.next().is_none()
     }
 
@@ -2771,6 +2837,7 @@ impl Workspace {
             }
             key.0 != id
         });
+        self.to_check.retain(|key, _| key.0 != id);
         self.drop_questions(&id);
         if let Some(job) = self.job_mut(&id) {
             for answer in job.turns.iter_mut().flat_map(|t| &mut t.answers) {
@@ -2811,6 +2878,7 @@ impl Workspace {
             said.iter_mut().for_each(|step| step.at = 0);
             *answer = Answer {
                 reads: answer.reads,
+                checks: answer.checks,
                 ..Answer::running(provider, model)
             };
             answer.steps = said;

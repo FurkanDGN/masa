@@ -154,9 +154,12 @@ pub struct Answer {
     pub error: Option<String>,
     #[serde(default)]
     pub saved: bool,
-    /// Another agent of the same question did the changes.
+    /// Another agent of the same question may change things, this one only reads.
     #[serde(default)]
     pub reads: bool,
+    /// It looks for mistakes in the answer of the one that did the changes.
+    #[serde(default)]
+    pub checks: bool,
     #[serde(default)]
     pub drawings: Vec<Drawing>,
     /// The key or button that stopped it.
@@ -177,6 +180,7 @@ impl Answer {
             error: None,
             saved: false,
             reads: false,
+            checks: false,
             drawings: Vec::new(),
             stopped_by: None,
             steps: Vec::new(),
@@ -247,6 +251,12 @@ impl Answer {
     fn has_happened(&self) -> bool {
         let empty = self.text.trim().is_empty() && self.steps.is_empty();
         self.status != AnswerStatus::Running && !empty
+    }
+
+    /// A check that never began, because there was no finished answer to look at.
+    pub fn has_not_begun(&self) -> bool {
+        let empty = self.text.is_empty() && self.steps.iter().all(|step| step.tool.is_none());
+        self.checks && empty && self.status == AnswerStatus::Stopped && self.stopped_by.is_none()
     }
 
     pub fn is_shareable(&self) -> bool {

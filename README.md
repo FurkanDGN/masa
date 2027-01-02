@@ -34,7 +34,7 @@ Masa bu dağınıklıktan doğdu. Aynı anda çok iş açan ve yarısını unuta
 
 ### Üçüne birden sor
 
-Aynı soruyu üç ajana birden gönder, cevapları yan yana oku. Klasörü yalnız biri değiştirir, öbürleri okur; böylece birbirlerinin işini bozmazlar. Beğendiğin cevabı bir başkasına kontrol ettirebilir ya da hepsini birleştirebilirsin.
+Birden çok ajan seç, nasıl çalışacaklarına göndermeden karar ver: biri işi yapıp öbürü denetlesin ya da her biri ayrı cevaplasın. Masa ne olacağını sen göndermeden önce yazar. Klasörü yalnız biri değiştirir, böylece birbirlerinin işini bozmazlar.
 
 ![Aynı soruya Claude, ChatGPT ve Gemini'nin yan yana cevabı](docs/gorseller/uclu.webp)
 
